@@ -1,0 +1,648 @@
+#include "net_client.h"
+
+#include <arpa/inet.h>
+#include <chrono>
+#include <cstdlib>
+#include <cstring>
+#include <netdb.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+BackendClient g_backend("127.0.0.1", 3003);
+
+BackendClient::BackendClient(std::string host, int port)
+    : host_(std::move(host)), port_(port) {}
+
+BackendClient::~BackendClient() {
+    stop();
+}
+
+void BackendClient::start(const std::string& project_root) {
+    if (running_.load()) return;
+    project_root_ = project_root;
+    ensure_backend_running();
+    running_.store(true);
+    poll_thread_ = std::thread(&BackendClient::poll_loop, this);
+    op_thread_ = std::thread(&BackendClient::op_loop, this);
+}
+
+void BackendClient::stop() {
+    if (!running_.exchange(false)) return;
+    op_cv_.notify_all();
+    if (poll_thread_.joinable()) poll_thread_.join();
+    if (op_thread_.joinable()) op_thread_.join();
+}
+
+void BackendClient::ensure_backend_running() {
+    HttpResponse probe = request_sync("GET", "/api/settings/app", "", 500);
+    if (probe.ok) return;
+
+    if (project_root_.empty()) return;
+    // Start Node.js daemon secara background terpisah bila PM2/server belum berjalan
+    std::string cmd = "cd '" + project_root_ + "' && nohup node server.js > /tmp/isanc-daemon.log 2>&1 < /dev/null &";
+    int rc = std::system(cmd.c_str());
+    (void)rc;
+    for (int i = 0; i < 15; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        if (request_sync("GET", "/api/settings/app", "", 400).ok) break;
+    }
+}
+
+BackendSnapshot BackendClient::snapshot() const {
+    std::lock_guard<std::mutex> lk(snap_mtx_);
+    return snap_;
+}
+
+void BackendClient::set_focus_bot(const std::string& bot_id, int world_y_offset, bool fetch_worldslice) {
+    std::lock_guard<std::mutex> lk(focus_mtx_);
+    focus_bot_id_ = bot_id;
+    world_y_offset_ = world_y_offset;
+    fetch_worldslice_ = fetch_worldslice;
+}
+
+void BackendClient::trigger_refresh() {
+    refresh_now_.store(true);
+}
+
+void BackendClient::post_async(const std::string& path, const mini_json::Value& body,
+                               std::function<void(const HttpResponse&)> cb) {
+    std::string payload = mini_json::dump(body);
+    {
+        std::lock_guard<std::mutex> lk(op_mtx_);
+        op_queue_.push(QueuedOp{ "POST", path, std::move(payload), std::move(cb) });
+    }
+    op_cv_.notify_one();
+}
+
+void BackendClient::del_async(const std::string& path, std::function<void(const HttpResponse&)> cb) {
+    {
+        std::lock_guard<std::mutex> lk(op_mtx_);
+        op_queue_.push(QueuedOp{ "DELETE", path, "", std::move(cb) });
+    }
+    op_cv_.notify_one();
+}
+
+static std::string decode_chunked(const std::string& in) {
+    std::string out;
+    size_t pos = 0;
+    while (pos < in.size()) {
+        size_t eol = in.find("\r\n", pos);
+        if (eol == std::string::npos) break;
+        std::string hex = in.substr(pos, eol - pos);
+        size_t semi = hex.find(';');
+        if (semi != std::string::npos) hex.resize(semi);
+        unsigned long chunk_len = std::strtoul(hex.c_str(), nullptr, 16);
+        pos = eol + 2;
+        if (chunk_len == 0) break;
+        if (pos + chunk_len > in.size()) {
+            out.append(in, pos, in.size() - pos);
+            break;
+        }
+        out.append(in, pos, chunk_len);
+        pos += chunk_len + 2;
+    }
+    return out;
+}
+
+HttpResponse BackendClient::request_sync(const std::string& method, const std::string& path,
+                                         const std::string& body, int timeout_ms) {
+    HttpResponse res;
+    int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) {
+        res.error = "socket() gagal";
+        return res;
+    }
+
+    struct timeval tv;
+    tv.tv_sec = timeout_ms / 1000;
+    tv.tv_usec = (timeout_ms % 1000) * 1000;
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(static_cast<uint16_t>(port_));
+    if (::inet_pton(AF_INET, host_.c_str(), &addr.sin_addr) <= 0) {
+        ::close(fd);
+        res.error = "Alamat loopback invalid";
+        return res;
+    }
+
+    if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
+        ::close(fd);
+        res.error = "Daemon offline";
+        return res;
+    }
+
+    std::string req = method + " " + path + " HTTP/1.1\r\n";
+    req += "Host: " + host_ + ":" + std::to_string(port_) + "\r\n";
+    req += "Connection: close\r\n";
+    if (!body.empty() || method == "POST") {
+        req += "Content-Type: application/json\r\n";
+        req += "Content-Length: " + std::to_string(body.size()) + "\r\n";
+    }
+    req += "\r\n";
+    if (!body.empty()) req += body;
+
+    size_t sent = 0;
+    while (sent < req.size()) {
+        ssize_t n = ::send(fd, req.data() + sent, req.size() - sent, 0);
+        if (n <= 0) {
+            ::close(fd);
+            res.error = "Gagal kirim HTTP";
+            return res;
+        }
+        sent += static_cast<size_t>(n);
+    }
+
+    std::string raw;
+    char buf[8192];
+    while (true) {
+        ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+        if (n <= 0) break;
+        raw.append(buf, static_cast<size_t>(n));
+    }
+    ::close(fd);
+
+    size_t hdr_end = raw.find("\r\n\r\n");
+    if (hdr_end == std::string::npos) {
+        res.error = "Respons HTTP tidak lengkap";
+        return res;
+    }
+
+    std::string hdrs = raw.substr(0, hdr_end);
+    std::string payload = raw.substr(hdr_end + 4);
+
+    size_t sp1 = hdrs.find(' ');
+    if (sp1 != std::string::npos) {
+        res.status = std::atoi(hdrs.c_str() + sp1 + 1);
+    }
+    if (hdrs.find("Transfer-Encoding: chunked") != std::string::npos ||
+        hdrs.find("transfer-encoding: chunked") != std::string::npos) {
+        payload = decode_chunked(payload);
+    }
+
+    res.body = std::move(payload);
+    res.ok = (res.status >= 200 && res.status < 300);
+    if (!res.ok && res.error.empty()) {
+        mini_json::Value j;
+        if (mini_json::parse(res.body, j)) {
+            res.error = j.get("error").as_str("HTTP " + std::to_string(res.status));
+        } else {
+            res.error = "HTTP " + std::to_string(res.status);
+        }
+    }
+    return res;
+}
+
+void BackendClient::op_loop() {
+    while (running_.load()) {
+        QueuedOp op;
+        {
+            std::unique_lock<std::mutex> lk(op_mtx_);
+            op_cv_.wait(lk, [&] { return !running_.load() || !op_queue_.empty(); });
+            if (!running_.load()) break;
+            op = std::move(op_queue_.front());
+            op_queue_.pop();
+        }
+        int tmo = (op.path.find("test") != std::string::npos || op.path.find("scan") != std::string::npos) ? 15000 : 4000;
+        HttpResponse r = request_sync(op.method, op.path, op.body, tmo);
+        if (op.cb) op.cb(r);
+        refresh_now_.store(true);
+    }
+}
+
+void BackendClient::poll_loop() {
+    int tick = 0;
+    while (running_.load()) {
+        BackendSnapshot next = snapshot();
+        HttpResponse bots_r = request_sync("GET", "/api/bots", "", 1500);
+        if (bots_r.ok) {
+            next.backendOnline = true;
+            next.lastError.clear();
+            parse_bots_json(bots_r.body, next.bots);
+        } else {
+            next.backendOnline = false;
+            next.lastError = bots_r.error;
+        }
+
+        if (next.backendOnline) {
+            std::string fbot;
+            int yoff = 0;
+            bool need_ws = false;
+            {
+                std::lock_guard<std::mutex> lk(focus_mtx_);
+                fbot = focus_bot_id_;
+                yoff = world_y_offset_;
+                need_ws = fetch_worldslice_;
+            }
+            if (need_ws && !fbot.empty()) {
+                std::string url = "/api/bot/" + fbot + "/worldslice?halfSize=18&yOffset=" + std::to_string(yoff);
+                HttpResponse ws_r = request_sync("GET", url, "", 1200);
+                if (ws_r.ok) parse_worldslice_json(ws_r.body, fbot, next.worldSlice);
+            }
+
+            if (tick % 4 == 0 || refresh_now_.exchange(false)) {
+                HttpResponse px_r = request_sync("GET", "/api/proxies", "", 1500);
+                if (px_r.ok) parse_proxies_json(px_r.body, next.proxies);
+
+                HttpResponse pr_r = request_sync("GET", "/api/profiles", "", 1500);
+                if (pr_r.ok) parse_profiles_json(pr_r.body, next.profiles);
+
+                HttpResponse sc_r = request_sync("GET", "/api/scripts", "", 1500);
+                if (sc_r.ok) parse_scripts_json(sc_r.body, next);
+
+                HttpResponse ec_r = request_sync("GET", "/api/economy?hours=24", "", 1500);
+                if (ec_r.ok) parse_economy_json(ec_r.body, next.economy);
+
+                HttpResponse cfg_r = request_sync("GET", "/api/settings/app", "", 1500);
+                if (cfg_r.ok) parse_app_config_json(cfg_r.body, next.appConfig);
+
+                HttpResponse sch_r = request_sync("GET", "/api/schematics", "", 1500);
+                if (sch_r.ok) parse_schematics_json(sch_r.body, next.schematicFiles);
+            }
+        }
+
+        {
+            std::lock_guard<std::mutex> lk(snap_mtx_);
+            snap_ = std::move(next);
+        }
+
+        tick++;
+        for (int i = 0; i < 4; ++i) {
+            if (!running_.load() || refresh_now_.load()) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(60));
+        }
+    }
+}
+
+bool BackendClient::parse_bots_json(const std::string& body, std::vector<BotSnapshot>& out) {
+    mini_json::Value root;
+    if (!mini_json::parse(body, root) || !root.is_array()) return false;
+    out.clear();
+    for (const auto& b : root.arr) {
+        BotSnapshot s;
+        s.id = b.get("id").as_str();
+        const auto& cfg = b.get("config");
+        s.username = cfg.get("username").as_str();
+        s.host = cfg.get("host").as_str();
+        s.port = cfg.get("port").as_int(19132);
+        s.version = cfg.get("version").as_str();
+        s.offline = cfg.get("offline").as_bool();
+
+        s.status = b.get("status").as_str();
+        s.paused = b.get("paused").as_bool();
+        s.error = b.get("error").as_str();
+        s.kickReason = b.get("kickReason").as_str();
+        const auto& msa = b.get("msaCode");
+        if (msa.is_object()) {
+            s.msaCode = msa.get("user_code").as_str();
+            s.msaUrl = msa.get("verification_uri").as_str();
+        }
+        s.proxyId = b.get("proxyId").as_str();
+        s.proxyLabel = b.get("proxyLabel").as_str("Direct");
+        s.pingMs = b.get("pingMs").is_number() ? b.get("pingMs").as_int(-1) : -1;
+        s.renderDistance = b.get("renderDistance").as_int(0);
+        s.uptimeSec = b.get("uptimeSec").as_int(0);
+
+        const auto& pos = b.get("position");
+        if (pos.is_object()) {
+            s.posX = pos.get("x").as_double(0);
+            s.posY = pos.get("y").as_double(64);
+            s.posZ = pos.get("z").as_double(0);
+        }
+        s.yaw = static_cast<float>(b.get("yaw").as_double(0));
+        s.pitch = static_cast<float>(b.get("pitch").as_double(0));
+        s.onGround = b.get("onGround").as_bool(true);
+        s.health = b.get("health").as_double(20.0);
+        s.food = b.get("food").as_double(20.0);
+
+        s.autoEat = b.get("autoEat").as_bool(true);
+        s.afk = b.get("afk").as_bool();
+        s.autoSell = b.get("autoSell").as_bool();
+        s.autoPay = b.get("autoPay").as_bool();
+        s.autoPayTarget = b.get("autoPayTarget").as_str();
+        s.autoReconnect = b.get("autoReconnect").as_bool(true);
+        s.selectedHotbarSlot = b.get("selectedHotbarSlot").as_int(0);
+
+        for (const auto& sl : b.get("inventory").arr) {
+            InvSlot is;
+            if (sl.is_object()) {
+                is.empty = false;
+                is.name = sl.get("name").as_str();
+                is.count = sl.get("count").as_int(1);
+                is.durability = sl.get("durability").is_number() ? sl.get("durability").as_int(-1) : -1;
+                is.max_durability = sl.get("maxDurability").is_number() ? sl.get("maxDurability").as_int(-1) : -1;
+                is.durability_pct = sl.get("durabilityPercent").is_number() ? sl.get("durabilityPercent").as_int(-1) : -1;
+            }
+            s.inventory.push_back(std::move(is));
+        }
+
+        const auto& cont = b.get("container");
+        if (cont.is_object()) {
+            s.containerOpen = cont.get("open").as_bool();
+            s.containerType = cont.get("windowType").as_str();
+            for (const auto& sl : cont.get("slots").arr) {
+                InvSlot cs;
+                if (sl.is_object()) {
+                    cs.empty = false;
+                    cs.name = sl.get("name").as_str();
+                    cs.count = sl.get("count").as_int(1);
+                }
+                s.containerSlots.push_back(std::move(cs));
+            }
+        }
+
+        for (const auto& np : b.get("nearbyPlayers").arr) {
+            NearbyPlayer p;
+            p.name = np.get("name").as_str();
+            p.distance = np.get("distance").is_number() ? np.get("distance").as_double(-1.0) : -1.0;
+            s.nearbyPlayers.push_back(std::move(p));
+        }
+
+        const auto& pc = b.get("pacing");
+        if (pc.is_object()) {
+            s.pacing.sellMoveMinMs = pc.get("sellMoveMinMs").as_int(180);
+            s.pacing.sellMoveMaxMs = pc.get("sellMoveMaxMs").as_int(300);
+            s.pacing.sellMicroPauseProb = pc.get("sellMicroPauseProb").as_double(0.1);
+            s.pacing.sellPreConfirmMinMs = pc.get("sellPreConfirmMinMs").as_int(500);
+            s.pacing.sellPreConfirmMaxMs = pc.get("sellPreConfirmMaxMs").as_int(900);
+            s.pacing.sellPostConfirmMinMs = pc.get("sellPostConfirmMinMs").as_int(1000);
+            s.pacing.sellPostConfirmMaxMs = pc.get("sellPostConfirmMaxMs").as_int(1700);
+            s.pacing.reconnectDelayMs = pc.get("reconnectDelayMs").as_int(10000);
+        }
+
+        const auto& sf = b.get("safety");
+        if (sf.is_object()) {
+            for (const auto& w : sf.get("whitelist").arr) {
+                s.safety.whitelist.push_back(w.as_str());
+            }
+            s.safety.strangerAction = sf.get("strangerAction").as_str("alert");
+            s.safety.strangerRadius = sf.get("strangerRadius").as_int(24);
+            s.safety.homeCommand = sf.get("homeCommand").as_str("/home");
+            s.safety.minDurabilityStop = sf.get("minDurabilityStop").as_int(15);
+            s.safety.autoSwitchPickaxe = sf.get("autoSwitchPickaxe").as_bool(true);
+            s.safety.alertLowDurability = sf.get("alertLowDurability").as_bool(true);
+        }
+
+        const auto& au = b.get("automation");
+        if (au.is_object()) {
+            s.automation.afkMinerEnabled = au.get("afkMiner").get("enabled").as_bool();
+            s.automation.afkMinerIntervalMs = au.get("afkMiner").get("intervalMs").as_int(260);
+            s.automation.mobGrinderEnabled = au.get("mobGrinder").get("enabled").as_bool();
+            s.automation.mobGrinderRange = au.get("mobGrinder").get("range").as_double(4.0);
+            s.automation.mobGrinderMinMs = au.get("mobGrinder").get("minIntervalMs").as_int(650);
+            s.automation.mobGrinderMaxMs = au.get("mobGrinder").get("maxIntervalMs").as_int(1100);
+            s.automation.cmdSchedEnabled = au.get("commandScheduler").get("enabled").as_bool();
+            s.automation.cmdSchedCommand = au.get("commandScheduler").get("command").as_str("/bal");
+            s.automation.cmdSchedIntervalSec = au.get("commandScheduler").get("intervalSec").as_int(300);
+            s.automation.cmdSchedJitterSec = au.get("commandScheduler").get("jitterSec").as_int(30);
+            s.automation.autoPlaceEnabled = au.get("autoPlace").get("enabled").as_bool();
+            s.automation.autoPlaceIntervalMs = au.get("autoPlace").get("intervalMs").as_int(1200);
+            s.automation.autoPlaceSlot = au.get("autoPlace").get("hotbarSlot").as_int(0);
+        }
+
+        const auto& sc = b.get("schematic");
+        if (sc.is_object()) {
+            s.schematic.fileName = sc.get("fileName").as_str();
+            s.schematic.state = sc.get("state").as_str("idle");
+            s.schematic.rotation = sc.get("rotation").as_int(0);
+            s.schematic.cornerAnchor = sc.get("cornerAnchor").as_str("nw");
+            const auto& stats = sc.get("stats");
+            if (stats.is_object()) {
+                s.schematic.totalBlocks = stats.get("totalBlocks").as_int(0);
+                s.schematic.builtBlocks = stats.get("builtBlocks").as_int(0);
+            }
+            const auto& org = sc.get("origin");
+            if (org.is_object()) {
+                s.schematic.hasOrigin = true;
+                s.schematic.originX = org.get("x").as_int(0);
+                s.schematic.originY = org.get("y").as_int(-50);
+                s.schematic.originZ = org.get("z").as_int(0);
+            }
+            s.schematic.chestCount = static_cast<int>(sc.get("supplyChests").arr.size());
+        }
+
+        const auto& qr = b.get("quarry");
+        if (qr.is_object()) {
+            s.quarry.state = qr.get("state").as_str("idle");
+            s.quarry.pauseReason = qr.get("pauseReason").as_str();
+            s.quarry.currentSliceY = qr.get("currentSliceY").as_int(0);
+            const auto& qs = qr.get("stats");
+            if (qs.is_object()) {
+                s.quarry.brokenCount = qs.get("brokenCount").as_int(0);
+                s.quarry.totalBlocks = qs.get("totalBlocks").as_int(0);
+                const auto& dur = qs.get("durability");
+                if (dur.is_object()) {
+                    s.quarry.durCurrent = dur.get("current").as_int(0);
+                    s.quarry.durMax = dur.get("max").as_int(0);
+                    s.quarry.durPct = dur.get("percent").as_int(0);
+                }
+            }
+        }
+
+        const auto& st = b.get("stats");
+        if (st.is_object()) {
+            s.soldMoney = st.get("soldMoney").as_i64(0);
+            s.soldStacks = st.get("soldStacks").as_int(0);
+            s.sellRuns = st.get("sellRuns").as_int(0);
+            s.paidMoney = st.get("paidMoney").as_i64(0);
+            s.payCount = st.get("payCount").as_int(0);
+        }
+
+        for (const auto& c : b.get("chat").arr) {
+            ChatLine cl;
+            cl.is_system = c.get("system").as_bool();
+            cl.source = c.get("source").as_str();
+            cl.message = c.get("message").as_str();
+            cl.at = c.get("at").as_i64(0);
+            s.chat.push_back(std::move(cl));
+        }
+        for (const auto& p : b.get("packetLogs").arr) {
+            PacketEntry pe;
+            pe.at = p.get("at").as_i64(0);
+            pe.dir = p.get("dir").as_str();
+            pe.name = p.get("name").as_str();
+            pe.summary = p.get("summary").as_str();
+            s.packets.push_back(std::move(pe));
+        }
+
+        out.push_back(std::move(s));
+    }
+    return true;
+}
+
+bool BackendClient::parse_proxies_json(const std::string& body, std::vector<ProxyItem>& out) {
+    mini_json::Value root;
+    if (!mini_json::parse(body, root)) return false;
+    out.clear();
+    for (const auto& p : root.get("proxies").arr) {
+        ProxyItem item;
+        item.id = p.get("id").as_str();
+        item.host = p.get("host").as_str();
+        item.port = p.get("port").as_int(1080);
+        item.username = p.get("username").as_str();
+        item.password = p.get("password").as_str();
+        item.status = p.get("status").as_str("Untested");
+        item.pingMs = p.get("pingMs").as_int(-1);
+        item.udpVerified = p.get("udpVerified").as_bool();
+        item.assignedCount = p.get("assignedCount").as_int(0);
+        item.lastError = p.get("lastError").as_str();
+        out.push_back(std::move(item));
+    }
+    return true;
+}
+
+bool BackendClient::parse_profiles_json(const std::string& body, std::vector<ProfileItem>& out) {
+    mini_json::Value root;
+    if (!mini_json::parse(body, root)) return false;
+    out.clear();
+    for (const auto& p : root.get("profiles").arr) {
+        ProfileItem it;
+        it.id = p.get("id").as_str();
+        it.name = p.get("name").as_str();
+        it.host = p.get("host").as_str();
+        it.port = p.get("port").as_int(19132);
+        it.version = p.get("version").as_str();
+        it.username = p.get("username").as_str();
+        it.offline = p.get("offline").as_bool();
+        it.proxyId = p.get("proxyId").as_str();
+        it.autoStart = p.get("autoStart").as_bool();
+        it.autoSell = p.get("autoSell").as_bool();
+        it.autoPay = p.get("autoPay").as_bool();
+        it.autoPayTarget = p.get("autoPayTarget").as_str();
+        out.push_back(std::move(it));
+    }
+    return true;
+}
+
+bool BackendClient::parse_scripts_json(const std::string& body, BackendSnapshot& dst) {
+    mini_json::Value root;
+    if (!mini_json::parse(body, root)) return false;
+    dst.scripts.clear();
+    for (const auto& f : root.get("files").arr) {
+        dst.scripts.push_back({ f.get("name").as_str(), f.get("content").as_str() });
+    }
+    const auto& st = root.get("state");
+    const auto& run = st.get("running");
+    dst.scriptRunning = run.is_object();
+    if (dst.scriptRunning) {
+        dst.runningScriptName = run.get("scriptName").as_str();
+        dst.runningScriptBot = run.get("botName").as_str();
+    } else {
+        dst.runningScriptName.clear();
+        dst.runningScriptBot.clear();
+    }
+    dst.scriptLogs.clear();
+    for (const auto& lg : st.get("logs").arr) {
+        dst.scriptLogs.push_back({ lg.get("at").as_i64(0), lg.get("level").as_str(), lg.get("message").as_str() });
+    }
+    return true;
+}
+
+bool BackendClient::parse_economy_json(const std::string& body, EconomySummary& out) {
+    mini_json::Value root;
+    if (!mini_json::parse(body, root)) return false;
+    const auto& t = root.get("totals");
+    out.sellTotal = t.get("sellTotal").as_i64(0);
+    out.sellStacks = t.get("sellStacks").as_int(0);
+    out.sellCount = t.get("sellCount").as_int(0);
+    out.payTotal = t.get("payTotal").as_i64(0);
+    out.payCount = t.get("payCount").as_int(0);
+    out.lastHourSell = t.get("lastHourSell").as_i64(0);
+    out.lastHourStacks = t.get("lastHourStacks").as_int(0);
+
+    out.bots.clear();
+    for (const auto& b : root.get("bots").arr) {
+        out.bots.push_back({
+            b.get("bot").as_str(),
+            b.get("sellTotal").as_i64(0),
+            b.get("sellStacks").as_int(0),
+            b.get("sellCount").as_int(0),
+            b.get("payTotal").as_i64(0),
+            b.get("payCount").as_int(0)
+        });
+    }
+    out.hourlySell.clear();
+    for (const auto& h : root.get("hourly").arr) {
+        out.hourlySell.push_back(h.get("sell").as_i64(0));
+    }
+    out.recent.clear();
+    for (const auto& ev : root.get("recent").arr) {
+        out.recent.push_back({
+            ev.get("at").as_i64(0),
+            ev.get("type").as_str(),
+            ev.get("bot").as_str(),
+            ev.get("target").as_str(),
+            ev.get("amount").as_i64(0),
+            ev.get("stacks").as_int(0),
+            ev.get("note").as_str()
+        });
+    }
+    return true;
+}
+
+bool BackendClient::parse_app_config_json(const std::string& body, AppConfigData& out) {
+    mini_json::Value root;
+    if (!mini_json::parse(body, root)) return false;
+    const auto& c = root.get("config");
+    if (!c.is_object()) return false;
+    out.themePreset = c.get("themePreset").as_int(1);
+    std::string ca = c.get("customAccent").as_str();
+    out.customAccent = ca.empty() ? "#06b6d4" : ca;
+    out.rounding = static_cast<float>(c.get("rounding").as_double(11.0));
+    out.frameLimit = c.get("frameLimit").as_int(60);
+    out.compactRows = c.get("compactRows").as_bool(false);
+    out.autoStartFleet = c.get("autoStartFleet").as_bool(false);
+    out.hideNonSchematicCoords = c.get("hideNonSchematicCoords").as_bool(true);
+    out.maxBotsPerProxy = c.get("maxBotsPerProxy").as_int(2);
+    out.renderDistanceTarget = c.get("renderDistanceTarget").as_int(96);
+    out.discordWebhookUrl = c.get("discordWebhookUrl").as_str();
+    return true;
+}
+
+bool BackendClient::parse_schematics_json(const std::string& body, std::vector<std::string>& out) {
+    mini_json::Value root;
+    if (!mini_json::parse(body, root)) return false;
+    out.clear();
+    for (const auto& f : root.get("files").arr) {
+        std::string nm = f.get("fileName").as_str();
+        if (!nm.empty()) out.push_back(std::move(nm));
+    }
+    return true;
+}
+
+bool BackendClient::parse_worldslice_json(const std::string& body, const std::string& bot_id, WorldSlice& out) {
+    mini_json::Value root;
+    if (!mini_json::parse(body, root)) return false;
+    const auto& sl = root.get("slice");
+    if (!sl.is_object()) return false;
+    out.valid = true;
+    out.botId = bot_id;
+    out.centerX = sl.get("centerX").as_int(0);
+    out.centerY = sl.get("centerY").as_int(0);
+    out.centerZ = sl.get("centerZ").as_int(0);
+    out.halfSize = sl.get("halfSize").as_int(18);
+    out.size = sl.get("size").as_int(37);
+    out.yaw = static_cast<float>(sl.get("yaw").as_double(0));
+    out.grid.clear();
+    for (const auto& cell : sl.get("grid").arr) {
+        out.grid.push_back(cell.as_int(0));
+    }
+    out.players.clear();
+    for (const auto& p : sl.get("players").arr) {
+        out.players.push_back({
+            p.get("name").as_str(),
+            static_cast<float>(p.get("dx").as_double(0)),
+            static_cast<float>(p.get("dz").as_double(0)),
+            p.get("trusted").as_bool(false)
+        });
+    }
+    out.path.clear();
+    for (const auto& wp : sl.get("path").arr) {
+        out.path.emplace_back(static_cast<float>(wp.get("dx").as_double(0)), static_cast<float>(wp.get("dz").as_double(0)));
+    }
+    return true;
+}

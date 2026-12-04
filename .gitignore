@@ -1,0 +1,16 @@
+node_modules/
+native-ui/build/
+/isanc/
+
+# Secrets & environment
+.env
+.env.*
+!.env.example
+web/.env.local
+*.log
+*.db
+
+# Runtime data, Xbox/MSA tokens, profiles, proxies, webhooks, personal coords
+/data/*
+!/data/schematics/
+!/data/scripts/

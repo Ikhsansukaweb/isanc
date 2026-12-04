@@ -1,0 +1,79 @@
+#pragma once
+
+#include "app_state.h"
+#include <atomic>
+#include <condition_variable>
+#include <functional>
+#include <mutex>
+#include <queue>
+#include <string>
+#include <thread>
+
+struct HttpResponse {
+    bool ok = false;
+    int status = 0;
+    std::string body;
+    std::string error;
+};
+
+class BackendClient {
+public:
+    BackendClient(std::string host = "127.0.0.1", int port = 3003);
+    ~BackendClient();
+
+    void start(const std::string& project_root);
+    void stop();
+
+    BackendSnapshot snapshot() const;
+    void set_focus_bot(const std::string& bot_id, int world_y_offset = 0, bool fetch_worldslice = false);
+    void trigger_refresh();
+
+    void post_async(const std::string& path, const mini_json::Value& body = mini_json::Value::make_obj(),
+                    std::function<void(const HttpResponse&)> cb = nullptr);
+    void del_async(const std::string& path, std::function<void(const HttpResponse&)> cb = nullptr);
+
+    HttpResponse request_sync(const std::string& method, const std::string& path,
+                              const std::string& body = "", int timeout_ms = 2500);
+
+private:
+    std::string host_;
+    int port_;
+    std::string project_root_;
+    std::atomic<bool> running_{false};
+    std::atomic<bool> refresh_now_{false};
+
+    mutable std::mutex snap_mtx_;
+    BackendSnapshot snap_;
+
+    std::mutex focus_mtx_;
+    std::string focus_bot_id_;
+    int world_y_offset_ = 0;
+    bool fetch_worldslice_ = false;
+
+    struct QueuedOp {
+        std::string method;
+        std::string path;
+        std::string body;
+        std::function<void(const HttpResponse&)> cb;
+    };
+    std::mutex op_mtx_;
+    std::condition_variable op_cv_;
+    std::queue<QueuedOp> op_queue_;
+
+    std::thread poll_thread_;
+    std::thread op_thread_;
+
+    void poll_loop();
+    void op_loop();
+    void ensure_backend_running();
+    bool parse_bots_json(const std::string& body, std::vector<BotSnapshot>& out);
+    bool parse_proxies_json(const std::string& body, std::vector<ProxyItem>& out);
+    bool parse_profiles_json(const std::string& body, std::vector<ProfileItem>& out);
+    bool parse_scripts_json(const std::string& body, BackendSnapshot& dst);
+    bool parse_economy_json(const std::string& body, EconomySummary& out);
+    bool parse_app_config_json(const std::string& body, AppConfigData& out);
+    bool parse_schematics_json(const std::string& body, std::vector<std::string>& out);
+    bool parse_worldslice_json(const std::string& body, const std::string& bot_id, WorldSlice& out);
+};
+
+extern BackendClient g_backend;
