@@ -737,7 +737,8 @@ void render_page_tools(UiState& ui, const BackendSnapshot& snap) {
                         ImVec4 c = cl.is_system ? g_theme.text_muted : ImVec4(0.38f, 0.78f, 0.98f, 1.0f);
                         if (cl.message.find("ban") != std::string::npos || cl.message.find("error") != std::string::npos) c = g_theme.danger;
                         else if (cl.message.find("sukses") != std::string::npos || cl.message.find("$") != std::string::npos) c = g_theme.online;
-                        ImGui::TextColored(c, "[%s] [%s] %s", fmt_time_hms(cl.at).c_str(), b.username.c_str(), cl.message.c_str());
+                        std::string pfx = "[" + fmt_time_hms(cl.at) + "] [" + b.username + "] ";
+                        RenderMcChatLine(pfx, cl, c);
                     }
                 }
                 if (g_fonts.mono) ImGui::PopFont();

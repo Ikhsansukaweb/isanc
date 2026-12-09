@@ -312,7 +312,7 @@ int main(int argc, char** argv) {
 
     ImGui_ImplSDL2_InitForOpenGL(window, gl_ctx);
     ImGui_ImplOpenGL3_Init(glsl_version);
-    ui.art.load(ui.asset_dir);
+    ui.art.load(ui.asset_dir, ui.project_root);
 
     bool running = true;
     bool initial_theme_applied = false;

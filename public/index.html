@@ -360,6 +360,47 @@
           <div id="containerGrid" class="grid grid-cols-9 gap-1.5"></div>
         </div>
       </div>
+
+      <div id="signEditorCard" class="hidden bg-amber-950/50 border border-amber-500/60 rounded-xl p-3 space-y-2">
+        <div class="flex items-center justify-between">
+          <p id="signEditorLabel" class="text-xs text-amber-300 font-bold uppercase tracking-wide">Sign Input Terbuka</p>
+          <button id="btnCancelSign" class="text-xs text-mute hover:text-white border border-border rounded-md px-2 py-1">Batal</button>
+        </div>
+        <p class="text-[11px] text-amber-200/80">Ketik teks/jumlah lalu tekan Enter atau Kirim Sign.</p>
+        <div class="space-y-1.5">
+          <input id="signLine0" type="text" placeholder="Baris 1 (input utama)" class="w-full bg-panel2 border border-amber-500/40 rounded-lg px-2.5 py-1.5 text-sm text-white">
+          <input id="signLine1" type="text" placeholder="Baris 2" class="w-full bg-panel2 border border-border rounded-lg px-2.5 py-1.5 text-xs text-mute">
+          <input id="signLine2" type="text" placeholder="Baris 3" class="w-full bg-panel2 border border-border rounded-lg px-2.5 py-1.5 text-xs text-mute">
+          <input id="signLine3" type="text" placeholder="Baris 4" class="w-full bg-panel2 border border-border rounded-lg px-2.5 py-1.5 text-xs text-mute">
+        </div>
+        <button id="btnSubmitSign" class="w-full bg-amber-600 hover:bg-amber-500 text-white text-sm font-semibold py-2 rounded-lg transition-colors">Kirim Sign (Enter)</button>
+      </div>
+
+      <div id="modalFormCard" class="hidden bg-panel border border-sky-500/60 rounded-xl p-3 space-y-2">
+        <div class="flex items-center justify-between">
+          <p id="modalFormTitle" class="text-xs text-sky-300 font-bold uppercase tracking-wide">Form Server</p>
+          <button id="btnCancelModalForm" class="text-xs text-mute hover:text-white border border-border rounded-md px-2 py-1">Tutup</button>
+        </div>
+        <p id="modalFormContent" class="text-xs text-mute whitespace-pre-line"></p>
+        <div id="modalFormBody" class="space-y-2"></div>
+      </div>
+
+      <div class="bg-panel border border-orange-500/40 rounded-xl p-3 space-y-2">
+        <div class="flex items-center justify-between">
+          <p class="text-xs text-orange-300 font-bold uppercase tracking-wide">Auto Lava (Order &rarr; Nether &rarr; /sell)</p>
+          <span id="autoLavaBadge" class="px-2 py-0.5 rounded bg-panel2 border border-border text-[10px] font-mono text-mute">IDLE</span>
+        </div>
+        <p id="autoLavaStatus" class="text-[11px] text-mute">Idle</p>
+        <p id="autoLavaStats" class="text-[10px] font-mono text-mute/80">Bucket: 0 | Lava: 0 | Diambil: 0 | Dijual: 0 | RTP: 0</p>
+        <div class="grid grid-cols-2 gap-1.5 text-xs">
+          <input id="alMarkupPct" type="number" value="5" placeholder="Markup (+%)" class="bg-panel2 border border-border rounded-lg px-2 py-1 text-white">
+          <input id="alMaxPrice" type="number" value="0" placeholder="Max Harga (0=auto)" class="bg-panel2 border border-border rounded-lg px-2 py-1 text-white">
+        </div>
+        <div class="grid grid-cols-2 gap-2">
+          <button id="btnStartAutoLava" class="bg-orange-600 hover:bg-orange-500 text-white text-xs font-semibold py-2 rounded-lg">Mulai Auto Lava</button>
+          <button id="btnStopAutoLava" class="bg-panel2 hover:border-mute border border-border text-white text-xs font-semibold py-2 rounded-lg">Stop</button>
+        </div>
+      </div>
     </div>
 
     <!-- TAB: Schematic -->
@@ -938,11 +979,28 @@
       return;
     }
     log.innerHTML = chat.map(entry => {
+      const renderSegs = (segs, fallbackMsg, fallbackClass) => {
+        if (Array.isArray(segs) && segs.length) {
+          return segs.map(sg => {
+            const st = [];
+            if (sg.color && /^#[0-9a-fA-F]{6}$/.test(sg.color)) st.push('color:' + sg.color);
+            if (sg.bold) st.push('font-weight:700');
+            if (sg.italic) st.push('font-style:italic');
+            const attr = st.length ? ' style="' + st.join(';') + '"' : '';
+            return '<span' + attr + '>' + escapeHtml(sg.text) + '</span>';
+          }).join('');
+        }
+        return '<span class="' + fallbackClass + '">' + escapeHtml(fallbackMsg || '') + '</span>';
+      };
       if (entry.system) {
-        return '<div class="text-mute/70 text-xs italic">' + escapeHtml(entry.message) + '</div>';
+        return '<div class="text-xs italic text-mute/80">' + renderSegs(entry.segments, entry.message, 'text-mute/80') + '</div>';
       }
       const who = entry.self ? 'Kamu' : (entry.source || 'server');
-      return '<div><span class="text-red font-semibold">' + escapeHtml(who) + ': </span><span class="text-white/90">' + escapeHtml(entry.message) + '</span></div>';
+      const bodyHtml = renderSegs(entry.segments, entry.message, 'text-white/90');
+      const prefix = (entry.source && entry.source !== 'server' && !entry.message.startsWith(entry.source))
+        ? '<span class="text-red font-semibold">' + escapeHtml(who) + ': </span>'
+        : '';
+      return '<div class="leading-snug">' + prefix + bodyHtml + '</div>';
     }).join('');
     log.scrollTop = log.scrollHeight;
   }
@@ -1099,6 +1157,13 @@
       '</svg>';
   }
 
+  function normalizeMcItemKey(name) {
+    let s = String(name || '').trim().toLowerCase().replace(/\s+/g, '_');
+    if (s.startsWith('minecraft:')) s = s.slice(10);
+    if (s.startsWith('item.')) s = s.slice(5);
+    return s;
+  }
+
   function slotCellHtml(item, extraClass, dataAttr){
     const filled = !!item;
     if (!filled) {
@@ -1106,11 +1171,30 @@
       return '<div ' + dataAttr + ' class="inv-slot-box relative aspect-square rounded-xl border border-border/75 bg-panel/90 flex items-center justify-center ' + extraClass + '"></div>';
     }
     const [main] = itemCategoryPalette(item.name);
-    const countBadge = item.count > 0
+    const key = normalizeMcItemKey(item.name);
+    const spriteHtml = key
+      ? '<img src="/assets/mc-items/' + encodeURIComponent(key) + '.png" alt="" loading="lazy" class="w-7 h-7 sm:w-8 sm:h-8 object-contain drop-shadow pointer-events-none select-none" onerror="this.style.display=\'none\';if(this.nextElementSibling)this.nextElementSibling.style.display=\'block\';">' +
+        '<div style="display:none">' + itemSvgIcon(item.name) + '</div>'
+      : itemSvgIcon(item.name);
+    const countBadge = item.count > 1
       ? '<span class="absolute -bottom-1 -right-1 bg-[#0b0d13]/95 border border-border text-[9px] text-white font-extrabold px-1 rounded-md leading-tight shadow">x' + item.count + '</span>'
       : '';
-    return '<div ' + dataAttr + ' title="' + escapeHtml(item.name + ' (x' + item.count + ')') + '" style="background:radial-gradient(circle at 50% 35%,' + main + '30,var(--panel2) 72%)" class="inv-slot-box relative aspect-square rounded-xl border border-border flex items-center justify-center p-1 ' + extraClass + '">' +
-      itemSvgIcon(item.name) +
+    const dispLabel = item.displayName
+      ? '<span class="absolute top-0.5 inset-x-0.5 text-center truncate text-[8.5px] font-bold leading-none px-0.5 drop-shadow" style="color:' + escapeHtml(item.displayColor || '#f8fafc') + '">' + escapeHtml(item.displayName) + '</span>'
+      : '';
+    const titleParts = [];
+    if (item.displayName) titleParts.push(item.displayName + ' [' + item.name + ']');
+    else titleParts.push(item.name);
+    titleParts.push('Jumlah: x' + item.count);
+    if (item.durability != null && item.maxDurability) {
+      titleParts.push('Durability: ' + item.durability + '/' + item.maxDurability);
+    }
+    if (Array.isArray(item.lore) && item.lore.length) {
+      titleParts.push('---', ...item.lore);
+    }
+    return '<div ' + dataAttr + ' title="' + escapeHtml(titleParts.join('\n')) + '" style="background:radial-gradient(circle at 50% 35%,' + main + '24,var(--panel2) 72%)" class="inv-slot-box relative aspect-square rounded-xl border border-border flex items-center justify-center p-1 ' + extraClass + '">' +
+      spriteHtml +
+      dispLabel +
       countBadge +
       '</div>';
   }
@@ -1144,6 +1228,85 @@
     } else {
       closedForm.classList.remove('hidden');
       openView.classList.add('hidden');
+    }
+
+    // Sign Editor UI
+    const se = bot.signEditor;
+    const signCard = $('#signEditorCard');
+    if (se && se.open) {
+      signCard.classList.remove('hidden');
+      const posTxt = se.position ? ` (${se.position.x}, ${se.position.y}, ${se.position.z})` : '';
+      $('#signEditorLabel').textContent = 'Sign Input Terbuka' + posTxt;
+      const syncKey = bot.id + ':' + se.openedAt;
+      if (window._lastSignSyncKey !== syncKey) {
+        window._lastSignSyncKey = syncKey;
+        const lines = Array.isArray(se.lines) ? se.lines : ['', '', '', ''];
+        const focusIdx = Math.max(0, Math.min(3, Number(se.inputLine) || 0));
+        for (let i = 0; i < 4; i++) {
+          const inp = $('#signLine' + i);
+          if (inp) {
+            const raw = lines[i] || '';
+            inp.value = (i === focusIdx && !raw.trim()) ? '' : raw;
+          }
+        }
+        setTimeout(() => { const lf = $('#signLine' + focusIdx); if (lf) lf.focus(); }, 30);
+      }
+    } else {
+      signCard.classList.add('hidden');
+    }
+
+    // Modal Form UI
+    const mf = bot.modalForm;
+    const formCard = $('#modalFormCard');
+    if (mf && mf.open) {
+      formCard.classList.remove('hidden');
+      $('#modalFormTitle').textContent = mf.title || 'Form Server';
+      $('#modalFormContent').textContent = mf.content || '';
+      const fKey = bot.id + ':' + mf.openedAt;
+      if (window._lastFormSyncKey !== fKey) {
+        window._lastFormSyncKey = fKey;
+        const body = $('#modalFormBody');
+        if (mf.type === 'form') {
+          body.innerHTML = (mf.buttons || []).map(btn =>
+            `<button data-form-btn="${btn.index}" class="w-full bg-panel2 hover:bg-red text-white text-xs font-semibold py-2 px-3 rounded-lg border border-border">${escapeHtml(btn.text)}</button>`
+          ).join('');
+        } else if (mf.type === 'modal') {
+          const b1 = mf.buttons?.[0]?.text || 'Ya';
+          const b2 = mf.buttons?.[1]?.text || 'Tidak';
+          body.innerHTML = `<div class="grid grid-cols-2 gap-2">
+            <button data-form-modal="true" class="bg-red hover:bg-red-hover text-white text-xs font-semibold py-2 rounded-lg">${escapeHtml(b1)}</button>
+            <button data-form-modal="false" class="bg-panel2 hover:border-mute border border-border text-white text-xs font-semibold py-2 rounded-lg">${escapeHtml(b2)}</button>
+          </div>`;
+        } else if (mf.type === 'custom_form') {
+          body.innerHTML = (mf.elements || []).map((el, i) => {
+            if (el.type === 'label') return `<p class="text-xs text-mute">${escapeHtml(el.text)}</p>`;
+            if (el.type === 'input') return `<div><label class="block text-[11px] text-mute mb-1">${escapeHtml(el.text)}</label><input data-cf-idx="${i}" data-cf-type="input" type="text" placeholder="${escapeHtml(el.placeholder)}" value="${escapeHtml(String(el.default ?? ''))}" class="w-full bg-panel2 border border-border rounded-lg px-2.5 py-1.5 text-sm text-white"></div>`;
+            if (el.type === 'toggle') return `<label class="flex items-center gap-2 text-xs text-white"><input data-cf-idx="${i}" data-cf-type="toggle" type="checkbox" ${el.default ? 'checked' : ''}>${escapeHtml(el.text)}</label>`;
+            if (el.type === 'dropdown' || el.type === 'step_slider') {
+              const opts = (el.options || []).map((o, oi) => `<option value="${oi}" ${Number(el.default) === oi ? 'selected' : ''}>${escapeHtml(o)}</option>`).join('');
+              return `<div><label class="block text-[11px] text-mute mb-1">${escapeHtml(el.text)}</label><select data-cf-idx="${i}" data-cf-type="select" class="w-full bg-panel2 border border-border rounded-lg px-2 py-1.5 text-xs text-white">${opts}</select></div>`;
+            }
+            if (el.type === 'slider') return `<div><label class="block text-[11px] text-mute mb-1">${escapeHtml(el.text)}</label><input data-cf-idx="${i}" data-cf-type="slider" type="number" min="${el.min}" max="${el.max}" step="${el.step || 1}" value="${Number(el.default ?? el.min)}" class="w-full bg-panel2 border border-border rounded-lg px-2 py-1.5 text-xs text-white"></div>`;
+            return '';
+          }).join('') + `<button id="btnSubmitCustomForm" class="w-full bg-sky-600 hover:bg-sky-500 text-white text-sm font-semibold py-2 rounded-lg">Kirim Form</button>`;
+        }
+      }
+    } else {
+      formCard.classList.add('hidden');
+    }
+
+    // Auto Lava UI
+    const al = bot.autoLava;
+    if (al) {
+      const badge = $('#autoLavaBadge');
+      if (badge) {
+        badge.textContent = (al.state || 'idle').toUpperCase();
+        badge.className = 'px-2 py-0.5 rounded bg-panel2 border border-border text-[10px] font-mono ' + (al.running ? 'text-green-400' : 'text-mute');
+      }
+      if ($('#autoLavaStatus')) $('#autoLavaStatus').textContent = al.statusText || 'Idle';
+      if ($('#autoLavaStats')) {
+        $('#autoLavaStats').textContent = `Bucket: ${al.inventory?.emptyBuckets || 0} | Lava: ${al.inventory?.lavaBuckets || 0} | Diambil: ${al.stats?.lavaScooped || 0} | Dijual: ${al.stats?.lavaSold || 0} | RTP: ${al.stats?.rtpCount || 0}`;
+      }
     }
   }
 
@@ -1193,6 +1356,79 @@
     api('/api/bot/' + currentBotId + '/container/click', 'POST', { slot: Number(el.dataset.containerSlot) })
       .then(() => toast('Item di-klik, nunggu balasan server...'))
       .catch(err => toast(err.message));
+  });
+
+  function submitSignFromWeb() {
+    if (!currentBotId) return;
+    const lines = [0, 1, 2, 3].map(i => ($('#signLine' + i)?.value ?? ''));
+    api('/api/bot/' + currentBotId + '/sign', 'POST', { lines })
+      .then(() => { toast('Sign dikirim ke server'); refreshBots(); })
+      .catch(err => toast(err.message));
+  }
+  $('#btnSubmitSign').addEventListener('click', submitSignFromWeb);
+  $('#btnCancelSign').addEventListener('click', () => {
+    if (!currentBotId) return;
+    api('/api/bot/' + currentBotId + '/sign', 'POST', { cancel: true })
+      .then(() => { toast('Sign dibatalkan'); refreshBots(); })
+      .catch(err => toast(err.message));
+  });
+  for (let i = 0; i < 4; i++) {
+    $('#signLine' + i).addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); submitSignFromWeb(); }
+    });
+  }
+
+  $('#btnCancelModalForm').addEventListener('click', () => {
+    if (!currentBotId) return;
+    api('/api/bot/' + currentBotId + '/form', 'POST', { cancel: true })
+      .then(() => { toast('Form dibatalkan'); refreshBots(); })
+      .catch(err => toast(err.message));
+  });
+
+  $('#btnStartAutoLava').addEventListener('click', () => {
+    if (!currentBotId) return;
+    api('/api/bot/' + currentBotId + '/autolava/start', 'POST', {
+      priceMarkupPct: Number($('#alMarkupPct')?.value ?? 5),
+      maxPricePerBucket: Number($('#alMaxPrice')?.value || 0)
+    }).then(() => { toast('Auto Lava dimulai'); refreshBots(); }).catch(err => toast(err.message));
+  });
+  $('#btnStopAutoLava').addEventListener('click', () => {
+    if (!currentBotId) return;
+    api('/api/bot/' + currentBotId + '/autolava/stop', 'POST', {})
+      .then(() => { toast('Auto Lava dihentikan'); refreshBots(); })
+      .catch(err => toast(err.message));
+  });
+  $('#modalFormBody').addEventListener('click', (e) => {
+    if (!currentBotId) return;
+    const btn = e.target.closest('[data-form-btn]');
+    if (btn) {
+      api('/api/bot/' + currentBotId + '/form', 'POST', { response: Number(btn.dataset.formBtn) })
+        .then(() => { toast('Pilihan dikirim'); refreshBots(); })
+        .catch(err => toast(err.message));
+      return;
+    }
+    const mbtn = e.target.closest('[data-form-modal]');
+    if (mbtn) {
+      api('/api/bot/' + currentBotId + '/form', 'POST', { response: mbtn.dataset.formModal === 'true' })
+        .then(() => { toast('Pilihan dikirim'); refreshBots(); })
+        .catch(err => toast(err.message));
+      return;
+    }
+    if (e.target.closest('#btnSubmitCustomForm')) {
+      const bot = botsCache.find(b => b.id === currentBotId);
+      const els = bot?.modalForm?.elements || [];
+      const resp = els.map((el, idx) => {
+        const node = $('#modalFormBody [data-cf-idx="' + idx + '"]');
+        if (!node) return null;
+        if (el.type === 'input') return node.value;
+        if (el.type === 'toggle') return !!node.checked;
+        if (el.type === 'dropdown' || el.type === 'step_slider' || el.type === 'slider') return Number(node.value);
+        return null;
+      });
+      api('/api/bot/' + currentBotId + '/form', 'POST', { response: resp })
+        .then(() => { toast('Form dikirim'); refreshBots(); })
+        .catch(err => toast(err.message));
+    }
   });
 
   // ---------- Schematic tab ----------

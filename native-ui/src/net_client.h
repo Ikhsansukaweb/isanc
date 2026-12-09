@@ -25,7 +25,7 @@ public:
     void stop();
 
     BackendSnapshot snapshot() const;
-    void set_focus_bot(const std::string& bot_id, int world_y_offset = 0, bool fetch_worldslice = false);
+    void set_focus_bot(const std::string& bot_id, int world_y_offset = 0, bool fetch_worldslice = false, int world_half_size = 0, bool world_lock_y = false, int world_locked_y = 0);
     void trigger_refresh();
 
     void post_async(const std::string& path, const mini_json::Value& body = mini_json::Value::make_obj(),
@@ -48,6 +48,9 @@ private:
     std::mutex focus_mtx_;
     std::string focus_bot_id_;
     int world_y_offset_ = 0;
+    int world_half_size_ = 0;
+    bool world_lock_y_ = false;
+    int world_locked_y_ = 0;
     bool fetch_worldslice_ = false;
 
     struct QueuedOp {

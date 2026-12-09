@@ -74,9 +74,12 @@ std::string format_rgb_hex(const float rgb[3]);
 void load_isanc_fonts(const std::string& asset_dir, float ui_scale = 1.0f);
 void apply_lucifer_theme(int preset, float rounding = 11.0f, const float* custom_rgb = nullptr);
 
+struct ChatLine;
+
 bool ToggleSwitch(const char* id, bool* v);
 void StatusPill(const char* text, ImVec4 color, ImVec4 bg);
 bool AccentButton(const char* label, ImVec2 size = ImVec2(0, 0));
 bool SubtleButton(const char* label, ImVec2 size = ImVec2(0, 0));
 bool BeginCard(const char* id, const char* title, ImVec2 size = ImVec2(0, 0));
 void EndCard();
+void RenderMcChatLine(const std::string& prefix, const ChatLine& cl, ImVec4 fallback_col);

@@ -1,0 +1,125 @@
+const test = require('node:test')
+const assert = require('node:assert/strict')
+const {
+  AutoLava,
+  parseMoneyText,
+  parseDeliveredLore,
+  parseOrderEachPrice,
+  isPlainBucketSlot,
+  isLavaBucketSlot,
+  calculateOrderAmount
+} = require('../lib/autoLava')
+const { WorldTracker } = require('../lib/worldTracker')
+const { Bot } = require('../lib/botManager')
+
+test('AutoLava parsers: money, delivered lore, and plain bucket filtering', () => {
+  assert.equal(parseMoneyText('$ 10K each'), 10000)
+  assert.equal(parseMoneyText('$ 11.6K each'), 11600)
+  assert.equal(parseMoneyText('$ 3.5M'), 3500000)
+  assert.equal(parseMoneyText('$ 5,000'), 5000)
+  assert.equal(parseMoneyText('30'), 30)
+
+  assert.deepEqual(
+    parseDeliveredLore(['$ 5K each', '30/100 Delivered', 'Click to deliver items']),
+    { delivered: 30, total: 100 }
+  )
+  assert.deepEqual(
+    parseDeliveredLore(['$ 9.3K each', '3.2k/4k Delivered']),
+    { delivered: 3200, total: 4000 }
+  )
+  assert.equal(parseOrderEachPrice(['Blue', '$ 126K each', '235/1k Delivered']), 126000)
+
+  assert.equal(isPlainBucketSlot({ name: 'bucket', displayName: 'Buckets' }), true)
+  assert.equal(isPlainBucketSlot({ name: 'bucket', displayName: '' }), true)
+  assert.equal(isPlainBucketSlot({ name: 'lava_bucket', displayName: 'Lava Buckets' }), false)
+  assert.equal(isPlainBucketSlot({ name: 'axolotl_bucket', displayName: 'Buckets of Axolotl' }), false)
+  assert.equal(isPlainBucketSlot({ name: 'water_bucket', displayName: 'Water Buckets' }), false)
+  assert.equal(isLavaBucketSlot({ name: 'lava_bucket' }), true)
+  assert.equal(isLavaBucketSlot({ name: 'bucket' }), false)
+})
+
+test('AutoLava calculateOrderAmount enforces DonutSMP 2% tax & reserve balance', () => {
+  // Balance $102,001, price $1,000 -> with 2% tax each costs $1,020 -> max 100 buckets ($102,000)
+  const r1 = calculateOrderAmount({ balance: 102001, pricePerBucket: 1000 })
+  assert.equal(r1.amount, 100)
+  assert.ok(r1.estimatedTotal <= 102001)
+
+  // Reserve $50,000 from $100,000 -> $50,000 usable -> at $5,000 (+2% = $5,100) -> 9 buckets
+  const r2 = calculateOrderAmount({ balance: 100000, pricePerBucket: 5000, reserveBalance: 50000 })
+  assert.equal(r2.amount, 9)
+  assert.equal(r2.amount * 5000 * 1.02 <= 50000, true)
+
+  // maxOrderAmount cap
+  const r3 = calculateOrderAmount({ balance: 5000000, pricePerBucket: 1000, maxOrderAmount: 64 })
+  assert.equal(r3.amount, 64)
+
+  // +5% markup on highest market bucket price ($5,000 -> $5,250)
+  const bot = new Bot('test_al_markup', { host: 'Donutsmp.net', port: 19132, version: '1.26.60', username: 'MarkupTest', offline: true })
+  assert.equal(bot.autoLava.config.priceMarkupPct, 5)
+  assert.equal(Math.ceil(5000 * (1 + bot.autoLava.config.priceMarkupPct / 100)), 5250)
+})
+
+test('AutoLava chat listeners track delivery notifications, order confirm, and RTP cooldown', () => {
+  const bot = new Bot('test_al_chat', {
+    host: 'Donutsmp.net',
+    port: 19132,
+    version: '1.26.60',
+    username: 'AutoLavaTest',
+    offline: true
+  })
+  const al = bot.autoLava
+  al.stats.orderedAmount = 100
+
+  al.onServerChat('Players delivered you 30')
+  assert.equal(al.stats.deliveredCount, 30)
+  al.onServerChat('Players delivered you 70')
+  assert.equal(al.stats.deliveredCount, 100)
+
+  let confirmRes = null
+  al._pendingOrderConfirm = (r) => { confirmRes = r }
+  al.onServerChat('You ordered 30 Buckets')
+  assert.equal(confirmRes?.ok, true)
+
+  al.onServerChat('You must wait 14 seconds before using /rtp again.')
+  assert.equal(al._pendingRtpCooldownSec, 14)
+})
+
+test('WorldTracker.isLavaSource distinguishes source lava (liquid_depth=0) vs flowing lava and finds safe stand pos', () => {
+  const wt = new WorldTracker('1.26.60')
+  const md = require('minecraft-data')('bedrock_1.26.60')
+  const lavaSrcId = md.blockStates.findIndex(s => s.name === 'lava' && s.states?.liquid_depth?.value === 0)
+  const lavaFlowId = md.blockStates.findIndex(s => s.name === 'lava' && s.states?.liquid_depth?.value === 4)
+  const netherrackId = md.blockStates.findIndex(s => s.name === 'netherrack')
+  const airId = md.blockStates.findIndex(s => s.name === 'air')
+  assert.ok(lavaSrcId > 0 && lavaFlowId > 0 && netherrackId > 0)
+
+  wt.blockNetworkIdsAreHashes = false
+  // Floor of netherrack at y=30, air at y=31,32; lava source at (2,31,0); flowing lava at (3,31,0)
+  for (let x = -2; x <= 4; x++) {
+    for (let z = -2; z <= 2; z++) {
+      wt.blockOverrides.set(`${x},30,${z}`, netherrackId)
+      wt.blockOverrides.set(`${x},31,${z}`, airId)
+      wt.blockOverrides.set(`${x},32,${z}`, airId)
+    }
+  }
+  wt.blockOverrides.set('2,31,0', lavaSrcId)
+  wt.blockOverrides.set('3,31,0', lavaFlowId)
+
+  assert.equal(wt.isLavaSource(2, 31, 0), true)
+  assert.equal(wt.isLavaSource(3, 31, 0), false)
+  assert.equal(wt.isLavaSource(0, 30, 0), false)
+
+  const bot = new Bot('test_al_nav', {
+    host: 'Donutsmp.net',
+    port: 19132,
+    version: '1.26.60',
+    username: 'AutoLavaNav',
+    offline: true
+  })
+  bot.worldTracker = wt
+  bot.position = { x: 0.5, y: 31 + 1.62, z: 0.5 }
+  const target = bot.autoLava._findReachableLavaTarget()
+  assert.ok(target, 'should find reachable source lava at (2,31,0)')
+  assert.deepEqual(target.lava, { x: 2, y: 31, z: 0 })
+  assert.equal(target.walkDist, 0) // already within safe reach from (0,31,0)!
+})

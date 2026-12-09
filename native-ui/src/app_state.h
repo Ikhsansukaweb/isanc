@@ -11,6 +11,9 @@
 struct InvSlot {
     bool empty = true;
     std::string name;
+    std::string displayName;
+    std::string displayColor;
+    std::vector<std::string> lore;
     int count = 0;
     int durability = -1;
     int max_durability = -1;
@@ -22,10 +25,18 @@ struct NearbyPlayer {
     double distance = -1.0;
 };
 
+struct ChatSegment {
+    std::string text;
+    std::string color;
+    bool bold = false;
+    bool italic = false;
+};
+
 struct ChatLine {
     bool is_system = false;
     std::string source;
     std::string message;
+    std::vector<ChatSegment> segments;
     int64_t at = 0;
 };
 
@@ -75,6 +86,17 @@ struct BotAutomation {
     bool autoPlaceEnabled = false;
     int autoPlaceIntervalMs = 1200;
     int autoPlaceSlot = 0;
+    bool autoDropEnabled = false;
+    int autoDropIntervalMs = 2500;
+    std::string autoDropBlacklist = "cobblestone,cobbled_deepslate,dirt,gravel,andesite,diorite,granite,tuff,netherrack,rotten_flesh,bone,arrow";
+    bool autoTotemEnabled = false;
+    int autoTotemIntervalMs = 1200;
+    bool antiAfkProEnabled = false;
+    std::string antiAfkProMode = "strafe_jump";
+    int antiAfkProIntervalSec = 45;
+    bool antiAfkProJump = true;
+    bool antiAfkProSneak = false;
+    bool antiAfkProSwing = true;
 };
 
 struct SchematicInfo {
@@ -92,12 +114,75 @@ struct SchematicInfo {
 
 struct QuarryInfo {
     std::string state = "idle";
+    std::string mode = "tunnel";
     std::string pauseReason;
     int brokenCount = 0;
     int totalBlocks = 0;
     int currentSliceY = 0;
+    std::string tunnelDir;
+    int tunnelStep = 0;
+    int tunnelLength = 0;
     bool hasArea = false;
     int durCurrent = 0, durMax = 0, durPct = 0;
+};
+
+struct AutoLavaInfo {
+    bool running = false;
+    std::string state = "idle";
+    std::string statusText = "Idle";
+    int64_t balance = 0;
+    int64_t lastMarketBucketPrice = 0;
+    int64_t orderPrice = 0;
+    int orderedAmount = 0;
+    int deliveredCount = 0;
+    int ordersPlaced = 0;
+    int bucketsCollected = 0;
+    int lavaScooped = 0;
+    int lavaSold = 0;
+    int rtpCount = 0;
+    int cyclesCompleted = 0;
+    int emptyBuckets = 0;
+    int lavaBuckets = 0;
+    int freeSlots = 0;
+};
+
+struct SignEditorInfo {
+    bool open = false;
+    int x = 0, y = 0, z = 0;
+    bool isFront = true;
+    std::string lines[4];
+    int inputLine = 0;
+    int64_t openedAt = 0;
+};
+
+struct ModalFormButton {
+    int index = 0;
+    std::string text;
+};
+
+struct ModalFormElement {
+    int index = 0;
+    std::string type;
+    std::string text;
+    std::string placeholder;
+    std::string defaultStr;
+    bool defaultBool = false;
+    double defaultNum = 0.0;
+    double minVal = 0.0;
+    double maxVal = 100.0;
+    double stepVal = 1.0;
+    std::vector<std::string> options;
+};
+
+struct ModalFormInfo {
+    bool open = false;
+    int formId = 0;
+    std::string type;
+    std::string title;
+    std::string content;
+    std::vector<ModalFormButton> buttons;
+    std::vector<ModalFormElement> elements;
+    int64_t openedAt = 0;
 };
 
 struct BotSnapshot {
@@ -139,6 +224,8 @@ struct BotSnapshot {
     bool containerOpen = false;
     std::string containerType;
     std::vector<InvSlot> containerSlots;
+    SignEditorInfo signEditor;
+    ModalFormInfo modalForm;
 
     std::vector<NearbyPlayer> nearbyPlayers;
     BotPacing pacing;
@@ -146,6 +233,7 @@ struct BotSnapshot {
     BotAutomation automation;
     SchematicInfo schematic;
     QuarryInfo quarry;
+    AutoLavaInfo autoLava;
 
     int64_t soldMoney = 0;
     int soldStacks = 0;
@@ -168,8 +256,9 @@ struct WorldSlice {
     bool valid = false;
     std::string botId;
     int centerX = 0, centerY = 0, centerZ = 0;
-    int halfSize = 18;
-    int size = 37;
+    int halfSize = 64;
+    int size = 129;
+    int renderDistance = 0;
     float yaw = 0.0f;
     std::vector<int> grid;
     std::vector<WorldSlicePlayer> players;
@@ -317,6 +406,20 @@ struct UiState {
     int swap_src_slot = 0;
     bool swap_selecting_dst = false;
 
+    // Sign Editor & Modal Form edit buffers
+    int64_t sign_synced_opened_at = 0;
+    std::string sign_synced_bot_id;
+    bool sign_focus_line0 = false;
+    char sign_lines_buf[4][128] = { "", "", "", "" };
+
+    int64_t form_synced_opened_at = 0;
+    std::string form_synced_bot_id;
+    bool form_focus_first = false;
+    std::vector<std::string> form_input_vals;
+    std::vector<bool> form_toggle_vals;
+    std::vector<int> form_idx_vals;
+    std::vector<float> form_slider_vals;
+
     // Pacing edit buffers
     BotPacing pacing_edit;
     BotSafety safety_edit;
@@ -326,6 +429,8 @@ struct UiState {
     // Automation edit buffers
     BotAutomation auto_edit;
     char cmd_sched_buf[128] = "/bal";
+    char auto_drop_buf[512] = "cobblestone,cobbled_deepslate,dirt,gravel,andesite,diorite,granite,tuff,netherrack,rotten_flesh,bone,arrow";
+    int antiafk_mode_idx = 0; // 0:strafe_jump, 1:look_spin, 2:pulse_only
 
     // Schematic & Quarry inputs
     int schem_file_idx = 0;
@@ -333,14 +438,48 @@ struct UiState {
     int schem_anchor_idx = 0;
     int schem_rot_idx = 0;
     char schem_chest_bulk[1024] = "";
+    int quarry_mode = 0; // 0:Tunnel 3x2 (Cave), 1:Area Box
+    int quarry_tunnel_dir = 0; // 0:Facing, 1:North, 2:South, 3:East, 4:West
+    int quarry_tunnel_length = 32;
+    int quarry_tunnel_width = 3;
+    int quarry_tunnel_height = 2;
+    bool quarry_bridge_holes = true;
+    bool quarry_stop_lava = true;
     int quarry_x1 = 0, quarry_y1 = -50, quarry_z1 = 0;
     int quarry_x2 = 0, quarry_y2 = -40, quarry_z2 = 0;
+
+    // Auto Lava inputs
+    int autolava_markup_pct = 5;
+    int autolava_max_price = 0;
+    int autolava_max_amount = 0;
+    int autolava_reserve_bal = 0;
+    int autolava_scan_radius = 24;
+    bool autolava_half_inv = true;
+    char autolava_rtp_cmd[64] = "/rtp nether";
+
+    // Profile tab edit buffers
+    std::string prof_synced_id;
+    char prof_label[64] = "";
+    char prof_host[96] = "Donutsmp.net";
+    int prof_port = 19132;
+    char prof_version[24] = "1.26.60";
+    bool prof_offline = false;
+    int prof_proxy_idx = 0;
+    bool prof_autostart = false;
+    bool prof_autoeat = true;
+    bool prof_autoreconnect = true;
+    bool prof_autosell = false;
+    bool prof_autopay = false;
+    char prof_autopay_target[64] = "";
 
     // Worldview
     float world_zoom = 1.0f;
     float world_pan_x = 0.0f;
     float world_pan_y = 0.0f;
     int world_y_offset = 0;
+    bool world_lock_y = false;
+    int world_locked_y = -59;
+    int world_half_size_idx = 0; // 0:Auto (RD), 1:64, 2:96, 3:128, 4:160
 
     // Logs & Players filter
     char log_filter[64] = "";

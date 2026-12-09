@@ -1,4 +1,5 @@
 #include "theme.h"
+#include "app_state.h"
 #include "imgui_internal.h"
 #include <algorithm>
 #include <cctype>
@@ -279,4 +280,54 @@ void EndCard() {
     ImGui::EndChild();
     ImGui::PopStyleVar();
     ImGui::PopStyleColor();
+}
+
+void RenderMcChatLine(const std::string& prefix, const ChatLine& cl, ImVec4 fallback_col) {
+    if (cl.segments.empty()) {
+        ImGui::PushStyleColor(ImGuiCol_Text, fallback_col);
+        if (!prefix.empty()) {
+            ImGui::TextWrapped("%s%s", prefix.c_str(), cl.message.c_str());
+        } else {
+            ImGui::TextWrapped("%s", cl.message.c_str());
+        }
+        ImGui::PopStyleColor();
+        return;
+    }
+
+    float start_x = ImGui::GetCursorPosX();
+    float max_x = start_x + ImGui::GetContentRegionAvail().x;
+    bool first_on_line = true;
+
+    auto emit_chunk = [&](const std::string& txt, ImVec4 col) {
+        if (txt.empty()) return;
+        float w = ImGui::CalcTextSize(txt.c_str()).x;
+        if (!first_on_line && ImGui::GetCursorPosX() + w > max_x && ImGui::GetCursorPosX() > start_x + 40.0f) {
+            first_on_line = true;
+        }
+        if (!first_on_line) ImGui::SameLine(0.0f, 0.0f);
+        ImGui::PushStyleColor(ImGuiCol_Text, col);
+        if (w > (max_x - start_x)) {
+            ImGui::PushTextWrapPos(max_x);
+            ImGui::TextUnformatted(txt.c_str());
+            ImGui::PopTextWrapPos();
+            first_on_line = true;
+        } else {
+            ImGui::TextUnformatted(txt.c_str());
+            first_on_line = false;
+        }
+        ImGui::PopStyleColor();
+    };
+
+    if (!prefix.empty()) {
+        emit_chunk(prefix, g_theme.text_muted);
+    }
+    for (const auto& seg : cl.segments) {
+        if (seg.text.empty()) continue;
+        ImVec4 col = fallback_col;
+        float rgb[3] = {};
+        if (!seg.color.empty() && parse_hex_rgb(seg.color, rgb)) {
+            col = ImVec4(rgb[0], rgb[1], rgb[2], 1.0f);
+        }
+        emit_chunk(seg.text, col);
+    }
 }

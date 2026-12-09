@@ -55,10 +55,13 @@ BackendSnapshot BackendClient::snapshot() const {
     return snap_;
 }
 
-void BackendClient::set_focus_bot(const std::string& bot_id, int world_y_offset, bool fetch_worldslice) {
+void BackendClient::set_focus_bot(const std::string& bot_id, int world_y_offset, bool fetch_worldslice, int world_half_size, bool world_lock_y, int world_locked_y) {
     std::lock_guard<std::mutex> lk(focus_mtx_);
     focus_bot_id_ = bot_id;
     world_y_offset_ = world_y_offset;
+    world_half_size_ = world_half_size;
+    world_lock_y_ = world_lock_y;
+    world_locked_y_ = world_locked_y;
     fetch_worldslice_ = fetch_worldslice;
 }
 
@@ -231,16 +234,23 @@ void BackendClient::poll_loop() {
         if (next.backendOnline) {
             std::string fbot;
             int yoff = 0;
+            int whs = 0;
+            bool lock_y = false;
+            int locked_y = 0;
             bool need_ws = false;
             {
                 std::lock_guard<std::mutex> lk(focus_mtx_);
                 fbot = focus_bot_id_;
                 yoff = world_y_offset_;
+                whs = world_half_size_;
+                lock_y = world_lock_y_;
+                locked_y = world_locked_y_;
                 need_ws = fetch_worldslice_;
             }
             if (need_ws && !fbot.empty()) {
-                std::string url = "/api/bot/" + fbot + "/worldslice?halfSize=18&yOffset=" + std::to_string(yoff);
-                HttpResponse ws_r = request_sync("GET", url, "", 1200);
+                std::string url = "/api/bot/" + fbot + "/worldslice?halfSize=" + std::to_string(whs) + "&yOffset=" + std::to_string(yoff);
+                if (lock_y) url += "&fixedY=" + std::to_string(locked_y);
+                HttpResponse ws_r = request_sync("GET", url, "", 2000);
                 if (ws_r.ok) parse_worldslice_json(ws_r.body, fbot, next.worldSlice);
             }
 
@@ -327,17 +337,27 @@ bool BackendClient::parse_bots_json(const std::string& body, std::vector<BotSnap
         s.autoReconnect = b.get("autoReconnect").as_bool(true);
         s.selectedHotbarSlot = b.get("selectedHotbarSlot").as_int(0);
 
-        for (const auto& sl : b.get("inventory").arr) {
-            InvSlot is;
+        auto parse_slot = [](const mini_json::Value& sl) -> InvSlot {
+            InvSlot out;
             if (sl.is_object()) {
-                is.empty = false;
-                is.name = sl.get("name").as_str();
-                is.count = sl.get("count").as_int(1);
-                is.durability = sl.get("durability").is_number() ? sl.get("durability").as_int(-1) : -1;
-                is.max_durability = sl.get("maxDurability").is_number() ? sl.get("maxDurability").as_int(-1) : -1;
-                is.durability_pct = sl.get("durabilityPercent").is_number() ? sl.get("durabilityPercent").as_int(-1) : -1;
+                out.empty = false;
+                out.name = sl.get("name").as_str();
+                out.displayName = sl.get("displayName").as_str();
+                out.displayColor = sl.get("displayColor").as_str();
+                for (const auto& l : sl.get("lore").arr) {
+                    std::string ls = l.as_str();
+                    if (!ls.empty()) out.lore.push_back(std::move(ls));
+                }
+                out.count = sl.get("count").as_int(1);
+                out.durability = sl.get("durability").is_number() ? sl.get("durability").as_int(-1) : -1;
+                out.max_durability = sl.get("maxDurability").is_number() ? sl.get("maxDurability").as_int(-1) : -1;
+                out.durability_pct = sl.get("durabilityPercent").is_number() ? sl.get("durabilityPercent").as_int(-1) : -1;
             }
-            s.inventory.push_back(std::move(is));
+            return out;
+        };
+
+        for (const auto& sl : b.get("inventory").arr) {
+            s.inventory.push_back(parse_slot(sl));
         }
 
         const auto& cont = b.get("container");
@@ -345,13 +365,59 @@ bool BackendClient::parse_bots_json(const std::string& body, std::vector<BotSnap
             s.containerOpen = cont.get("open").as_bool();
             s.containerType = cont.get("windowType").as_str();
             for (const auto& sl : cont.get("slots").arr) {
-                InvSlot cs;
-                if (sl.is_object()) {
-                    cs.empty = false;
-                    cs.name = sl.get("name").as_str();
-                    cs.count = sl.get("count").as_int(1);
+                s.containerSlots.push_back(parse_slot(sl));
+            }
+        }
+
+        const auto& se = b.get("signEditor");
+        if (se.is_object()) {
+            s.signEditor.open = se.get("open").as_bool();
+            s.signEditor.isFront = se.get("isFront").as_bool(true);
+            s.signEditor.inputLine = std::clamp(se.get("inputLine").as_int(0), 0, 3);
+            s.signEditor.openedAt = se.get("openedAt").as_i64(0);
+            const auto& sp = se.get("position");
+            if (sp.is_object()) {
+                s.signEditor.x = sp.get("x").as_int();
+                s.signEditor.y = sp.get("y").as_int();
+                s.signEditor.z = sp.get("z").as_int();
+            }
+            const auto& slines = se.get("lines").arr;
+            for (size_t i = 0; i < 4 && i < slines.size(); ++i) {
+                s.signEditor.lines[i] = slines[i].as_str();
+            }
+        }
+
+        const auto& mf = b.get("modalForm");
+        if (mf.is_object()) {
+            s.modalForm.open = mf.get("open").as_bool();
+            s.modalForm.formId = mf.get("formId").as_int();
+            s.modalForm.type = mf.get("type").as_str();
+            s.modalForm.title = mf.get("title").as_str();
+            s.modalForm.content = mf.get("content").as_str();
+            s.modalForm.openedAt = mf.get("openedAt").as_i64(0);
+            for (const auto& btn : mf.get("buttons").arr) {
+                ModalFormButton mb;
+                mb.index = btn.get("index").as_int(static_cast<int>(s.modalForm.buttons.size()));
+                mb.text = btn.get("text").as_str();
+                s.modalForm.buttons.push_back(std::move(mb));
+            }
+            for (const auto& el : mf.get("elements").arr) {
+                ModalFormElement me;
+                me.index = el.get("index").as_int(static_cast<int>(s.modalForm.elements.size()));
+                me.type = el.get("type").as_str();
+                me.text = el.get("text").as_str();
+                me.placeholder = el.get("placeholder").as_str();
+                const auto& def = el.get("default");
+                if (def.is_string()) me.defaultStr = def.as_str();
+                else if (def.is_bool()) me.defaultBool = def.as_bool();
+                else if (def.is_number()) me.defaultNum = def.as_double();
+                me.minVal = el.get("min").as_double(0.0);
+                me.maxVal = el.get("max").as_double(100.0);
+                me.stepVal = el.get("step").as_double(1.0);
+                for (const auto& op : el.get("options").arr) {
+                    me.options.push_back(op.as_str());
                 }
-                s.containerSlots.push_back(std::move(cs));
+                s.modalForm.elements.push_back(std::move(me));
             }
         }
 
@@ -402,6 +468,32 @@ bool BackendClient::parse_bots_json(const std::string& body, std::vector<BotSnap
             s.automation.autoPlaceEnabled = au.get("autoPlace").get("enabled").as_bool();
             s.automation.autoPlaceIntervalMs = au.get("autoPlace").get("intervalMs").as_int(1200);
             s.automation.autoPlaceSlot = au.get("autoPlace").get("hotbarSlot").as_int(0);
+            const auto& ad = au.get("autoDrop");
+            if (ad.is_object()) {
+                s.automation.autoDropEnabled = ad.get("enabled").as_bool();
+                s.automation.autoDropIntervalMs = ad.get("intervalMs").as_int(2500);
+                std::string bl;
+                for (const auto& item : ad.get("blacklist").arr) {
+                    if (!bl.empty()) bl += ",";
+                    bl += item.as_str();
+                }
+                if (!bl.empty()) s.automation.autoDropBlacklist = std::move(bl);
+            }
+            const auto& at = au.get("autoTotem");
+            if (at.is_object()) {
+                s.automation.autoTotemEnabled = at.get("enabled").as_bool();
+                s.automation.autoTotemIntervalMs = at.get("intervalMs").as_int(1200);
+            }
+            const auto& aap = au.get("antiAfkPro");
+            if (aap.is_object()) {
+                s.automation.antiAfkProEnabled = aap.get("enabled").as_bool();
+                std::string md = aap.get("mode").as_str();
+                if (!md.empty()) s.automation.antiAfkProMode = std::move(md);
+                s.automation.antiAfkProIntervalSec = aap.get("intervalSec").as_int(45);
+                s.automation.antiAfkProJump = aap.get("jump").as_bool(true);
+                s.automation.antiAfkProSneak = aap.get("sneak").as_bool(false);
+                s.automation.antiAfkProSwing = aap.get("swing").as_bool(true);
+            }
         }
 
         const auto& sc = b.get("schematic");
@@ -428,8 +520,15 @@ bool BackendClient::parse_bots_json(const std::string& body, std::vector<BotSnap
         const auto& qr = b.get("quarry");
         if (qr.is_object()) {
             s.quarry.state = qr.get("state").as_str("idle");
+            s.quarry.mode = qr.get("mode").as_str("tunnel");
             s.quarry.pauseReason = qr.get("pauseReason").as_str();
             s.quarry.currentSliceY = qr.get("currentSliceY").as_int(0);
+            const auto& tn = qr.get("tunnel");
+            if (tn.is_object()) {
+                s.quarry.tunnelDir = tn.get("dir").as_str();
+                s.quarry.tunnelStep = tn.get("step").as_int(0);
+                s.quarry.tunnelLength = tn.get("length").as_int(0);
+            }
             const auto& qs = qr.get("stats");
             if (qs.is_object()) {
                 s.quarry.brokenCount = qs.get("brokenCount").as_int(0);
@@ -440,6 +539,33 @@ bool BackendClient::parse_bots_json(const std::string& body, std::vector<BotSnap
                     s.quarry.durMax = dur.get("max").as_int(0);
                     s.quarry.durPct = dur.get("percent").as_int(0);
                 }
+            }
+        }
+
+        const auto& al = b.get("autoLava");
+        if (al.is_object()) {
+            s.autoLava.running = al.get("running").as_bool();
+            s.autoLava.state = al.get("state").as_str("idle");
+            s.autoLava.statusText = al.get("statusText").as_str("Idle");
+            const auto& als = al.get("stats");
+            if (als.is_object()) {
+                s.autoLava.balance = als.get("balance").as_i64(0);
+                s.autoLava.lastMarketBucketPrice = als.get("lastMarketBucketPrice").as_i64(0);
+                s.autoLava.orderPrice = als.get("orderPrice").as_i64(0);
+                s.autoLava.orderedAmount = als.get("orderedAmount").as_int(0);
+                s.autoLava.deliveredCount = als.get("deliveredCount").as_int(0);
+                s.autoLava.ordersPlaced = als.get("ordersPlaced").as_int(0);
+                s.autoLava.bucketsCollected = als.get("bucketsCollected").as_int(0);
+                s.autoLava.lavaScooped = als.get("lavaScooped").as_int(0);
+                s.autoLava.lavaSold = als.get("lavaSold").as_int(0);
+                s.autoLava.rtpCount = als.get("rtpCount").as_int(0);
+                s.autoLava.cyclesCompleted = als.get("cyclesCompleted").as_int(0);
+            }
+            const auto& ali = al.get("inventory");
+            if (ali.is_object()) {
+                s.autoLava.emptyBuckets = ali.get("emptyBuckets").as_int(0);
+                s.autoLava.lavaBuckets = ali.get("lavaBuckets").as_int(0);
+                s.autoLava.freeSlots = ali.get("freeSlots").as_int(0);
             }
         }
 
@@ -458,6 +584,14 @@ bool BackendClient::parse_bots_json(const std::string& body, std::vector<BotSnap
             cl.source = c.get("source").as_str();
             cl.message = c.get("message").as_str();
             cl.at = c.get("at").as_i64(0);
+            for (const auto& sg : c.get("segments").arr) {
+                ChatSegment seg;
+                seg.text = sg.get("text").as_str();
+                seg.color = sg.get("color").as_str();
+                seg.bold = sg.get("bold").as_bool(false);
+                seg.italic = sg.get("italic").as_bool(false);
+                if (!seg.text.empty()) cl.segments.push_back(std::move(seg));
+            }
             s.chat.push_back(std::move(cl));
         }
         for (const auto& p : b.get("packetLogs").arr) {
@@ -624,8 +758,9 @@ bool BackendClient::parse_worldslice_json(const std::string& body, const std::st
     out.centerX = sl.get("centerX").as_int(0);
     out.centerY = sl.get("centerY").as_int(0);
     out.centerZ = sl.get("centerZ").as_int(0);
-    out.halfSize = sl.get("halfSize").as_int(18);
-    out.size = sl.get("size").as_int(37);
+    out.halfSize = sl.get("halfSize").as_int(64);
+    out.size = sl.get("size").as_int(129);
+    out.renderDistance = sl.get("renderDistance").as_int(0);
     out.yaw = static_cast<float>(sl.get("yaw").as_double(0));
     out.grid.clear();
     for (const auto& cell : sl.get("grid").arr) {

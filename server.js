@@ -4,6 +4,8 @@ try {
   process.loadEnvFile()
 } catch (_) {}
 
+require('./lib/netResilience').installAuthNetworkResilience()
+
 const fs = require('fs')
 const path = require('path')
 const express = require('express')
@@ -181,9 +183,10 @@ app.post('/api/bot/:id/automation', (req, res) => {
 app.get('/api/bot/:id/worldslice', (req, res) => {
   const bot = getBot(req.params.id)
   if (!bot) return res.status(404).json({ error: 'bot tidak ditemukan' })
-  const hs = Number(req.query.halfSize) || 18
+  const hs = req.query.halfSize !== undefined ? Number(req.query.halfSize) : 0
   const yOff = Number(req.query.yOffset) || 0
-  res.json({ ok: true, slice: bot.getWorldSlice(hs, yOff) })
+  const fixedY = (req.query.fixedY !== undefined && req.query.fixedY !== '') ? Number(req.query.fixedY) : null
+  res.json({ ok: true, slice: bot.getWorldSlice(hs, yOff, fixedY) })
 })
 
 app.post('/api/bot/:id/disconnect', (req, res) => {
@@ -326,6 +329,37 @@ app.post('/api/bot/:id/container/close', (req, res) => {
   if (!bot) return res.status(404).json({ error: 'bot tidak ditemukan' })
   bot.closeContainer()
   res.json({ ok: true })
+})
+
+app.post('/api/bot/:id/sign', (req, res) => {
+  const bot = getBot(req.params.id)
+  if (!bot) return res.status(404).json({ error: 'bot tidak ditemukan' })
+  try {
+    const body = req.body || {}
+    if (body.cancel) {
+      return res.json(bot.cancelSign())
+    }
+    const input = Array.isArray(body.lines) ? body.lines : (body.text ?? '')
+    const result = bot.submitSign(input)
+    res.json(result)
+  } catch (err) {
+    res.status(400).json({ error: err.message })
+  }
+})
+
+app.post('/api/bot/:id/form', (req, res) => {
+  const bot = getBot(req.params.id)
+  if (!bot) return res.status(404).json({ error: 'bot tidak ditemukan' })
+  try {
+    const body = req.body || {}
+    if (body.cancel) {
+      return res.json(bot.cancelModalForm())
+    }
+    const result = bot.submitModalForm(body.response)
+    res.json(result)
+  } catch (err) {
+    res.status(400).json({ error: err.message })
+  }
 })
 
 app.post('/api/bot/:id/afk', (req, res) => {
@@ -556,22 +590,77 @@ app.post('/api/bot/:id/schematic/stop', (req, res) => {
   res.json({ ok: true, schematic: bot.schematicBuilder.getSummary() })
 })
 
-// ---------- Auto-dig (3 lebar x 2 tinggi per pukulan) ----------
+// ---------- Auto-dig / Tunnel 3x2 (Cave) ----------
 app.post('/api/bot/:id/dig', (req, res) => {
   const bot = getBot(req.params.id)
   if (!bot) return res.status(404).json({ error: 'bot tidak ditemukan' })
-  const { action, x1, y1, z1, x2, y2, z2 } = req.body || {}
+  const { action, mode, dir, length, width, height, bridgeHoles, stopOnLava, x1, y1, z1, x2, y2, z2 } = req.body || {}
   if (action === 'stop') { bot.quarryMiner.stop(); return res.json({ ok: true, quarry: bot.quarryMiner.getSummary() }) }
   if (action === 'pause') { bot.quarryMiner.pause('user'); return res.json({ ok: true, quarry: bot.quarryMiner.getSummary() }) }
   if (action === 'resume') { bot.quarryMiner.resume(); return res.json({ ok: true, quarry: bot.quarryMiner.getSummary() }) }
   if (action === 'status') return res.json({ ok: true, quarry: bot.quarryMiner.getSummary() })
-  if ([x1, y1, z1, x2, y2, z2].some(v => typeof v !== 'number')) {
-    return res.status(400).json({ error: 'butuh x1,y1,z1,x2,y2,z2 (number) atau action=stop|pause|resume|status' })
+
+  if (mode === 'tunnel' && dir && [x1, y1, z1, x2, y2, z2].some(v => typeof v !== 'number')) {
+    bot.quarryMiner.startTunnel({
+      dir,
+      length: Number(length) || 32,
+      width: Number(width) || 3,
+      height: Number(height) || 2,
+      bridgeHoles: bridgeHoles !== undefined ? !!bridgeHoles : true,
+      stopOnLava: stopOnLava !== undefined ? !!stopOnLava : true
+    }).catch(err => {
+      console.error('[dig/tunnel] error:', err && err.message)
+    })
+    return res.json({ ok: true, quarry: bot.quarryMiner.getSummary() })
   }
-  bot.quarryMiner.start(x1, y1, z1, x2, y2, z2).catch(err => {
+
+  if ([x1, y1, z1, x2, y2, z2].some(v => typeof v !== 'number')) {
+    return res.status(400).json({ error: 'butuh x1,y1,z1,x2,y2,z2 (number) atau mode=tunnel&dir=facing atau action=stop|pause|resume|status' })
+  }
+  bot.quarryMiner.start(x1, y1, z1, x2, y2, z2, {
+    mode: mode || 'auto',
+    bridgeHoles: bridgeHoles !== undefined ? !!bridgeHoles : true,
+    stopOnLava: stopOnLava !== undefined ? !!stopOnLava : true
+  }).catch(err => {
     console.error('[dig] error:', err && err.message)
   })
   res.json({ ok: true, quarry: bot.quarryMiner.getSummary() })
+})
+
+// ---------- Auto Lava (Order Bucket -> Collect -> Scoop Nether Lava -> /sell) ----------
+app.get('/api/bot/:id/autolava', (req, res) => {
+  const bot = getBot(req.params.id)
+  if (!bot) return res.status(404).json({ error: 'bot tidak ditemukan' })
+  res.json({ ok: true, autoLava: bot.autoLava.getSummary() })
+})
+
+app.post('/api/bot/:id/autolava/config', (req, res) => {
+  const bot = getBot(req.params.id)
+  if (!bot) return res.status(404).json({ error: 'bot tidak ditemukan' })
+  try {
+    const summary = bot.autoLava.configure(req.body || {})
+    res.json({ ok: true, autoLava: summary })
+  } catch (err) {
+    res.status(400).json({ error: err.message })
+  }
+})
+
+app.post('/api/bot/:id/autolava/start', (req, res) => {
+  const bot = getBot(req.params.id)
+  if (!bot) return res.status(404).json({ error: 'bot tidak ditemukan' })
+  try {
+    const summary = bot.autoLava.start(req.body || null)
+    res.json({ ok: true, autoLava: summary })
+  } catch (err) {
+    res.status(400).json({ error: err.message })
+  }
+})
+
+app.post('/api/bot/:id/autolava/stop', (req, res) => {
+  const bot = getBot(req.params.id)
+  if (!bot) return res.status(404).json({ error: 'bot tidak ditemukan' })
+  const summary = bot.autoLava.stop('Dihentikan pengguna')
+  res.json({ ok: true, autoLava: summary })
 })
 
 // ---------- Baca blok dari worldTracker (buat verifikasi hasil gali) ----------

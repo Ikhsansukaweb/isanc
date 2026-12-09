@@ -1,0 +1,181 @@
+'use strict'
+
+const assert = require('assert')
+const { parseMcText, stripMcFormatting, extractItemDisplay, normalizeBedrockItemName } = require('../lib/mcText')
+const { QuarryMiner, resolveTunnelAxis, planTunnelSlices } = require('../lib/quarryMiner')
+const { WorldTracker } = require('../lib/worldTracker')
+const { Bot } = require('../lib/botManager')
+
+console.log('=== Offline Test Suite: mcText + QuarryMiner 3x2 + Player Dedup + WorldSlice ===')
+
+// 1. parseMcText formatting, PUA cleanup & translation params
+{
+  const p = parseMcText('§r§fYou earned §r§d★ §r§f1 shard \uE123for playing')
+  assert.strictEqual(p.plain, 'You earned ★ 1 shard for playing')
+  assert.ok(p.segments.some(s => s.text.includes('★') && s.color === '#f472b6'))
+  assert.ok(p.segments.some(s => s.text.includes('You earned') && s.color === '#f8fafc'))
+
+  const tr = parseMcText('chat.type.text', ['Steve', 'halo §eDonutSMP'])
+  assert.strictEqual(tr.plain, '<Steve> halo DonutSMP')
+
+  const rawJson = parseMcText(JSON.stringify({
+    rawtext: [
+      { text: '§b[Shop] ' },
+      { text: 'Terjual ', color: 'green' },
+      { text: 'x64' }
+    ]
+  }))
+  assert.strictEqual(rawJson.plain, '[Shop] Terjual x64')
+  console.log('✓ parseMcText (codes, PUA cleanup, rawtext, translation)')
+}
+
+// 2. Custom server NBT displayName + metadata Bedrock sprite key
+{
+  const fakeBot = new Bot('t1', { username: 'TestBot', host: 'localhost', port: 19132 })
+  fakeBot._itemNames.set(101, 'minecraft:lime_stained_glass_pane')
+  fakeBot._itemNames.set(102, 'minecraft:stained_glass')
+  fakeBot._itemNames.set(103, 'item.straw_bed')
+
+  const acceptItem = {
+    network_id: 101,
+    count: 1,
+    metadata: 0,
+    extra: {
+      has_nbt: 'true',
+      nbt: {
+        version: 1,
+        nbt: {
+          type: 'compound',
+          name: '',
+          value: {
+            display: {
+              type: 'compound',
+              value: {
+                Name: { type: 'string', value: '§a§lAccept' },
+                Lore: {
+                  type: 'list',
+                  value: { type: 'string', value: ['§7Klik untuk konfirmasi'] }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  const s1 = fakeBot._simplifySlot(acceptItem)
+  assert.strictEqual(s1.name, 'lime_stained_glass_pane')
+  assert.strictEqual(s1.displayName, 'Accept')
+  assert.strictEqual(s1.displayColor, '#4ade80')
+  assert.deepStrictEqual(s1.lore, ['Klik untuk konfirmasi'])
+
+  assert.strictEqual(normalizeBedrockItemName('minecraft:stained_glass', 13), 'green_stained_glass')
+  assert.strictEqual(normalizeBedrockItemName('item.straw_bed', 0), 'straw_bed')
+  console.log('✓ _simplifySlot custom NBT displayName ("Accept") & Bedrock color normalization')
+}
+
+// 3. Player dedup, remove_entity & out-of-render pruning
+{
+  const b = new Bot('t-bot', { username: 'Isan3', host: 'localhost', port: 19132 })
+  b.renderDistance = 8 // max track = 8 * 16 + 24 = 152 blocks
+  b.runtimeId = 1n
+  b.position = { x: 0, y: 64, z: 0 }
+
+  // Duplicate username across different runtime IDs -> deduped to nearest/latest
+  b._trackEntity(b._ridKey(10n), {
+    runtimeId: 10n, uniqueId: '100', uuid: 'u-1',
+    position: { x: 10, y: 64, z: 10 }, name: 'Steve', kind: 'player', updatedAt: Date.now()
+  })
+  b._trackEntity(b._ridKey(11n), {
+    runtimeId: 11n, uniqueId: '101', uuid: 'u-1',
+    position: { x: 5, y: 64, z: 5 }, name: 'steve', kind: 'player', updatedAt: Date.now()
+  })
+  // Player out of render range (250 blocks away > 152) -> must be pruned!
+  b._trackEntity(b._ridKey(12n), {
+    runtimeId: 12n, uniqueId: '102', uuid: 'u-2',
+    position: { x: 250, y: 64, z: 0 }, name: 'FarAway', kind: 'player', updatedAt: Date.now()
+  })
+
+  const nearby = b.getNearbyPlayers()
+  assert.strictEqual(nearby.length, 1)
+  assert.strictEqual(nearby[0].name.toLowerCase(), 'steve')
+  assert.strictEqual(b.entities.has('12'), false, 'Out-of-range player must be deleted from map')
+  console.log('✓ Player deduplication & out-of-render pruning')
+}
+
+// 4. WorldSlice dynamic renderDistance sizing & unlimited Y offset + WorldTracker eviction
+{
+  const b = new Bot('t-bot', { username: 'Isan3', host: 'localhost', port: 19132 })
+  b.position = { x: 0, y: 64, z: 0 }
+  b.renderDistance = 12 // auto halfSize = 12*8 = 96 -> size = 193
+  const sliceAuto = b.getWorldSlice(0, -100)
+  assert.strictEqual(sliceAuto.halfSize, 96)
+  assert.strictEqual(sliceAuto.size, 193)
+  assert.strictEqual(sliceAuto.centerY, Math.floor(64 - 1.62) - 100)
+
+  const slice160 = b.getWorldSlice(160, 120)
+  assert.strictEqual(slice160.halfSize, 160)
+  assert.strictEqual(slice160.size, 321)
+  assert.strictEqual(slice160.centerY, Math.floor(64 - 1.62) + 120)
+
+  const wt = new WorldTracker()
+  assert.strictEqual(wt._maxChunks, 2500)
+  wt.setBotChunkCenter(0, 0)
+  wt._getOrCreateChunk(0, 0)
+  for (let i = 1; i <= 2505; i++) wt._getOrCreateChunk(i, 0)
+  assert.strictEqual(wt.chunks.size, 2500)
+  assert.ok(wt.chunks.has('0,0'), 'Nearest chunk (0,0) preserved during eviction')
+  console.log('✓ Dynamic WorldSlice (up to 321x321), unlimited Y offset, 2500-chunk WorldTracker eviction')
+}
+
+// 5. QuarryMiner offline 3x2 Cave Tunnel geometry & 3D aiming verification (NO LIVE BOT)
+{
+  assert.deepStrictEqual(resolveTunnelAxis('facing', 180), { dir: 'north', fx: 0, fz: -1 })
+  assert.deepStrictEqual(resolveTunnelAxis('facing', -90), { dir: 'east', fx: 1, fz: 0 })
+
+  const slices = planTunnelSlices({
+    startX: 10, startY: -40, startZ: 20,
+    fx: 0, fz: -1, length: 3, width: 3, height: 2
+  })
+  assert.strictEqual(slices.length, 3)
+  assert.deepStrictEqual(slices[0].center, { x: 10, y: -40, z: 19 })
+  assert.strictEqual(slices[0].blocks.length, 6)
+  // First block in slice must be top-center (dy=1, lat=0)
+  assert.deepStrictEqual({ x: slices[0].blocks[0].x, y: slices[0].blocks[0].y, z: slices[0].blocks[0].z }, { x: 10, y: -39, z: 19 })
+  // Second half must be bottom row (dy=0)
+  assert.strictEqual(slices[0].blocks[3].y, -40)
+
+  // Check _aimAtBlock sets non-zero pitch when aiming above eye level
+  const mockBot = {
+    position: { x: 10.5, y: -40 + 1.62, z: 20.5 },
+    yaw: 180,
+    pitch: 0,
+    inventory: [],
+    selectedHotbarSlot: 0
+  }
+  const qm = new QuarryMiner(mockBot, null)
+  qm._aimAtBlock(10, -38, 19)
+  assert.ok(mockBot.pitch < -25, `Expected upward pitch < -25 deg when mining overhead block, got ${mockBot.pitch}`)
+  console.log('✓ QuarryMiner 3x2 cave tunnel planning & real 3D look aiming')
+}
+
+// 6. Farm entity index O(1) lookup, untrack & cap
+{
+  const b = new Bot('t-farm', { username: 'Isan4', host: 'localhost', port: 19132 })
+  b.position = { x: 0, y: 64, z: 0 }
+  b._trackEntity('100', { runtimeId: 100n, uniqueId: 'u100', position: { x: 2, y: 64, z: 2 }, name: 'Friend', kind: 'player', updatedAt: Date.now() })
+  for (let i = 1000; i < 1500; i++) {
+    b._trackEntity(String(i), { runtimeId: BigInt(i), uniqueId: 'm' + i, position: { x: 1, y: 64, z: 1 }, name: 'zombie', kind: 'mob', updatedAt: Date.now() })
+  }
+  assert.strictEqual(b._playerEntities.size, 1)
+  assert.strictEqual(b._entitiesByUniqueId.get('m1250'), '1250')
+  const removed = b._untrackEntity(b._entitiesByUniqueId.get('m1250'))
+  assert.strictEqual(removed.name, 'zombie')
+  assert.strictEqual(b.entities.has('1250'), false)
+  assert.strictEqual(b._entitiesByUniqueId.has('m1250'), false)
+  assert.strictEqual(b.getNearbyPlayers().length, 1)
+  console.log('✓ Farm entity index O(1) lookup & player isolation')
+}
+
+console.log('ALL OFFLINE ASSERTIONS PASSED!')
