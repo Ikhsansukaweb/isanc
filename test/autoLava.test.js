@@ -401,3 +401,43 @@ test('AutoLava _walkCloserToLavaOcean crosses plateau toward slope without infin
   const hop3 = await bot.autoLava._walkCloserToLavaOcean(ocean, 1)
   assert.equal(hop3, false)
 })
+
+test('Watchdog auto-reconnects on zombie silent connection, stuck movement, and resumes AutoLava', () => {
+  // 1) Zombie silent server (>35s no inbound packets) -> triggers forceReconnectAndResume & marks autoLava resume
+  const bot1 = new Bot('wd_zombie', { host: 'Donutsmp.net', port: 19132, version: '1.26.60', username: 'WdZombie', offline: true, autoReconnect: false })
+  bot1.status = 'spawned'
+  bot1.client = { close () { this.closed = true } }
+  bot1.position = { x: 10, y: 33.62, z: 10 }
+  bot1.autoLava._running = true
+  bot1._lastInboundPacketAt = Date.now() - 40000
+  bot1._checkHealthWatchdog()
+  assert.equal(bot1._resumeAutoLavaAfterReconnect, true, 'Should mark autoLava for auto-resume after reconnect')
+  assert.ok(bot1._reconnectTimer, 'Should schedule one-shot reconnect even when autoReconnect=false')
+  bot1.disconnect()
+
+  // 2) Bot stuck unable to move for >55s while actively trying to walk -> triggers forceReconnectAndResume
+  const bot2 = new Bot('wd_stuck', { host: 'Donutsmp.net', port: 19132, version: '1.26.60', username: 'WdStuck', offline: true, autoReconnect: false })
+  bot2.status = 'spawned'
+  bot2.client = { close () {} }
+  bot2.position = { x: 10, y: 33.62, z: 10 }
+  bot2._lastInboundPacketAt = Date.now()
+  bot2._lastMoveIntentAt = Date.now()
+  bot2._moveWatchPos = { x: 10.1, y: 33.62, z: 10.1 }
+  bot2._moveStuckSince = Date.now() - 60000
+  let forcedReason = null
+  bot2.forceReconnectAndResume = (r) => { forcedReason = r; return true }
+  bot2._checkHealthWatchdog()
+  assert.ok(forcedReason && /tidak bisa bergerak/i.test(forcedReason), `Expected stuck reconnect, got: ${forcedReason}`)
+
+  // 3) Healthy idle bot (receiving packets, not trying to move) -> must NOT trigger reconnect
+  const bot3 = new Bot('wd_healthy', { host: 'Donutsmp.net', port: 19132, version: '1.26.60', username: 'WdHealthy', offline: true })
+  bot3.status = 'spawned'
+  bot3.client = { close () {} }
+  bot3.position = { x: 10, y: 33.62, z: 10 }
+  bot3._lastInboundPacketAt = Date.now() - 2000
+  bot3._lastMoveIntentAt = 0
+  let falseTrigger = false
+  bot3.forceReconnectAndResume = () => { falseTrigger = true; return true }
+  bot3._checkHealthWatchdog()
+  assert.equal(falseTrigger, false, 'Healthy idle bot must not falsely reconnect')
+})
