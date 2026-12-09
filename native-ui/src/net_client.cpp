@@ -562,6 +562,8 @@ bool BackendClient::parse_bots_json(const std::string& body, std::vector<BotSnap
                 s.autoLava.blocksBridged = als.get("blocksBridged").as_int(0);
                 s.autoLava.dirtStacksBought = als.get("dirtStacksBought").as_int(0);
                 s.autoLava.cyclesCompleted = als.get("cyclesCompleted").as_int(0);
+                s.autoLava.lastCycleProfit = als.get("lastCycleProfit").as_i64(0);
+                s.autoLava.totalProfitPaid = als.get("totalProfitPaid").as_i64(0);
             }
             const auto& ali = al.get("inventory");
             if (ali.is_object()) {

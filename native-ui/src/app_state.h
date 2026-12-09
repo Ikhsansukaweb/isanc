@@ -143,6 +143,8 @@ struct AutoLavaInfo {
     int blocksBridged = 0;
     int dirtStacksBought = 0;
     int cyclesCompleted = 0;
+    int64_t lastCycleProfit = 0;
+    int64_t totalProfitPaid = 0;
     int emptyBuckets = 0;
     int lavaBuckets = 0;
     int bridgeBlocks = 0;
@@ -461,6 +463,8 @@ struct UiState {
     bool autolava_auto_bridge = true;
     bool autolava_auto_buy_dirt = true;
     int autolava_max_dirt_price = 50000;
+    bool autolava_pay_half_profit = true;
+    int autolava_profit_pay_pct = 50;
     char autolava_rtp_cmd[64] = "/rtp nether";
 
     // Profile tab edit buffers

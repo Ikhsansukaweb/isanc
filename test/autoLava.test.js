@@ -9,7 +9,8 @@ const {
   isLavaBucketSlot,
   isBridgeBlockSlot,
   findCheapestDirtListing,
-  calculateOrderAmount
+  calculateOrderAmount,
+  calculateCycleProfitPayout
 } = require('../lib/autoLava')
 const { WorldTracker } = require('../lib/worldTracker')
 const { Bot } = require('../lib/botManager')
@@ -59,6 +60,24 @@ test('AutoLava calculateOrderAmount enforces DonutSMP 2% tax & reserve balance',
   const bot = new Bot('test_al_markup', { host: 'Donutsmp.net', port: 19132, version: '1.26.60', username: 'MarkupTest', offline: true })
   assert.equal(bot.autoLava.config.priceMarkupPct, 5)
   assert.equal(Math.ceil(5000 * (1 + bot.autoLava.config.priceMarkupPct / 100)), 5250)
+
+  // 50% profit payout calculation: modal $4M -> end balance $9.5M -> profit $5.5M -> 50% ($2.75M incl. 2% pay tax) sent, ~$6.75M stays as modal!
+  const p1 = calculateCycleProfitPayout({ balanceNow: 9500000, cycleCapitalBefore: 4000000, profitPayPct: 50 })
+  assert.equal(p1.profit, 5500000)
+  assert.equal(p1.grossShare, 2750000)
+  assert.equal(p1.payAmount, Math.floor((2750000 - 1) / 1.02))
+  assert.ok(p1.remainingCapital >= 6750000 && p1.remainingCapital <= 6750010)
+
+  // Mid-cycle start (cycleCapitalBefore = 0): uses cycleSellRevenue - cycleDirtSpent
+  const p2 = calculateCycleProfitPayout({ balanceNow: 1200000, cycleCapitalBefore: 0, cycleSellRevenue: 1000000, cycleDirtSpent: 5000, profitPayPct: 50 })
+  assert.equal(p2.profit, 995000)
+  assert.equal(p2.grossShare, 497500)
+  assert.ok(p2.payAmount > 0 && p2.remainingCapital > 700000)
+
+  // No profit -> payAmount = 0 (modal untouched)
+  const p3 = calculateCycleProfitPayout({ balanceNow: 3900000, cycleCapitalBefore: 4000000, profitPayPct: 50 })
+  assert.equal(p3.profit, 0)
+  assert.equal(p3.payAmount, 0)
 })
 
 test('AutoLava chat listeners track delivery notifications, order confirm, and RTP cooldown', () => {

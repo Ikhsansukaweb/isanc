@@ -1771,6 +1771,11 @@ static void render_subtab_automation(UiState& ui, const BotSnapshot& b, const Ba
                     b.autoLava.deliveredCount, b.autoLava.orderedAmount,
                     b.autoLava.lavaScooped, b.autoLava.lavaSold,
                     b.autoLava.blocksBridged, b.autoLava.dirtStacksBought, b.autoLava.rtpCount);
+                ImGui::TextColored(g_theme.online,
+                    "Profit terakhir: %s  |  Total profit dikirim ke Auto-Pay (%s): %s",
+                    fmt_money(b.autoLava.lastCycleProfit).c_str(),
+                    b.autoPayTarget.empty() ? "-" : b.autoPayTarget.c_str(),
+                    fmt_money(b.autoLava.totalProfitPaid).c_str());
                 ImGui::Separator();
                 ImGui::Spacing();
 
@@ -1815,6 +1820,10 @@ static void render_subtab_automation(UiState& ui, const BotSnapshot& b, const Ba
                 ImGui::Checkbox("Auto-Bridge (bikin jalan ke lautan lava)##al_br", &ui.autolava_auto_bridge);
                 ImGui::SameLine(0, 14);
                 ImGui::Checkbox("Auto-Beli Dirt termurah di /ah dirt##al_dirt", &ui.autolava_auto_buy_dirt);
+                ImGui::Checkbox("Kirim %% profit ke Auto-Pay (sisanya modal AutoLava lagi)##al_payp", &ui.autolava_pay_half_profit);
+                ImGui::SameLine(0, 10);
+                ImGui::SetNextItemWidth(110);
+                ImGui::InputInt("%##al_ppct", &ui.autolava_profit_pay_pct, 5, 10);
                 ImGui::SetNextItemWidth(220);
                 ImGui::InputInt("Max Harga 1 Stack Dirt ($)##al_mdp", &ui.autolava_max_dirt_price, 1000, 10000);
                 ImGui::Spacing();
@@ -1831,6 +1840,8 @@ static void render_subtab_automation(UiState& ui, const BotSnapshot& b, const Ba
                     p.obj["enableAutoBridge"] = mini_json::Value::make_bool(ui.autolava_auto_bridge);
                     p.obj["autoBuyDirt"] = mini_json::Value::make_bool(ui.autolava_auto_buy_dirt);
                     p.obj["maxDirtStackPrice"] = mini_json::Value::make_num(std::max(0, ui.autolava_max_dirt_price));
+                    p.obj["autoPayHalfProfit"] = mini_json::Value::make_bool(ui.autolava_pay_half_profit);
+                    p.obj["profitPayPct"] = mini_json::Value::make_num(std::clamp(ui.autolava_profit_pay_pct, 0, 100));
                     p.obj["rtpCommand"] = mini_json::Value::make_str(ui.autolava_rtp_cmd);
                     return p;
                 };
