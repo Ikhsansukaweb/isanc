@@ -561,6 +561,7 @@ bool BackendClient::parse_bots_json(const std::string& body, std::vector<BotSnap
                 s.autoLava.rtpCount = als.get("rtpCount").as_int(0);
                 s.autoLava.blocksBridged = als.get("blocksBridged").as_int(0);
                 s.autoLava.dirtStacksBought = als.get("dirtStacksBought").as_int(0);
+                s.autoLava.foodStacksBought = als.get("foodStacksBought").as_int(0);
                 s.autoLava.cyclesCompleted = als.get("cyclesCompleted").as_int(0);
                 s.autoLava.lastCycleProfit = als.get("lastCycleProfit").as_i64(0);
                 s.autoLava.totalProfitPaid = als.get("totalProfitPaid").as_i64(0);
@@ -570,6 +571,7 @@ bool BackendClient::parse_bots_json(const std::string& body, std::vector<BotSnap
                 s.autoLava.emptyBuckets = ali.get("emptyBuckets").as_int(0);
                 s.autoLava.lavaBuckets = ali.get("lavaBuckets").as_int(0);
                 s.autoLava.bridgeBlocks = ali.get("bridgeBlocks").as_int(0);
+                s.autoLava.foodCount = ali.get("foodCount").as_int(0);
                 s.autoLava.freeSlots = ali.get("freeSlots").as_int(0);
             }
         }

@@ -9,6 +9,7 @@ const {
   isLavaBucketSlot,
   isBridgeBlockSlot,
   findCheapestDirtListing,
+  findCheapestFoodListing,
   calculateOrderAmount,
   calculateCycleProfitPayout
 } = require('../lib/autoLava')
@@ -242,4 +243,31 @@ test('WorldTracker rejects flowing_lava (even depth=0) & AutoLava finds cheapest
   assert.ok(ocean.x >= 52 && ocean.x <= 68)
   assert.ok(ocean.density >= 3)
   assert.ok(Date.now() - tOcean < 100, 'full-render lava ocean scan must stay fast (<100ms)')
+
+  // Cheapest golden_carrot stack picker from /ah golden carrot
+  const bestFood = findCheapestFoodListing([
+    { slot: 0, name: 'carrot', count: 64, lore: ['Price: $ 500'] },
+    { slot: 1, name: 'golden_carrot', count: 64, lore: ['Price: $ 35K'] },
+    { slot: 2, name: 'golden_carrot', count: 64, lore: ['Price: $ 18.5K'] },
+    { slot: 3, name: 'golden_carrot', count: 16, lore: ['Price: $ 5K'] }
+  ], 120000)
+  assert.ok(bestFood)
+  assert.equal(bestFood.slot, 2)
+  assert.equal(bestFood.price, 18500)
+
+  // Line-of-Sight raycast blocks obscured lava behind a solid wall (zero "kehalang block"!)
+  const wtLos = new WorldTracker('1.26.60')
+  wtLos.blockNetworkIdsAreHashes = false
+  for (let x = -1; x <= 4; x++) {
+    for (let y = 29; y <= 33; y++) {
+      wtLos.blockOverrides.set(`${x},${y},0`, y === 30 && x <= 1 ? netherrackId : airId)
+    }
+  }
+  wtLos.blockOverrides.set('3,30,0', lavaSrcId)
+  bot.worldTracker = wtLos
+  assert.equal(bot.autoLava._hasClearLineOfSight(0.5, 32.62, 0.5, 3.5, 30.85, 0.5, { x: 3, y: 30, z: 0 }), true)
+  // Place solid wall between bot and lava at (1,31,0) & (1,32,0)
+  wtLos.blockOverrides.set('1,31,0', netherrackId)
+  wtLos.blockOverrides.set('1,32,0', netherrackId)
+  assert.equal(bot.autoLava._hasClearLineOfSight(0.5, 32.62, 0.5, 3.5, 30.85, 0.5, { x: 3, y: 30, z: 0 }), false)
 })
