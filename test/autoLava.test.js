@@ -7,6 +7,8 @@ const {
   parseOrderEachPrice,
   isPlainBucketSlot,
   isLavaBucketSlot,
+  isBridgeBlockSlot,
+  findCheapestDirtListing,
   calculateOrderAmount
 } = require('../lib/autoLava')
 const { WorldTracker } = require('../lib/worldTracker')
@@ -140,4 +142,59 @@ test('WorldTracker.isLavaSource distinguishes source lava (liquid_depth=0) vs fl
   const elapsedMs = Date.now() - t0
   assert.ok(oceanTarget, 'should find shore lava at edge of 5x5 island')
   assert.ok(elapsedMs < 100, `BFS lava scan took too long: ${elapsedMs}ms`)
+})
+
+test('WorldTracker rejects flowing_lava (even depth=0) & AutoLava finds cheapest dirt stack and bridge candidate', () => {
+  const wt = new WorldTracker('1.26.60')
+  const md = require('minecraft-data')('bedrock_1.26.60')
+  const lavaSrcId = md.blockStates.findIndex(s => s.name === 'lava' && s.states?.liquid_depth?.value === 0)
+  const flowingDepth0Id = md.blockStates.findIndex(s => s.name === 'flowing_lava' && s.states?.liquid_depth?.value === 0)
+  const netherrackId = md.blockStates.findIndex(s => s.name === 'netherrack')
+  const airId = md.blockStates.findIndex(s => s.name === 'air')
+  wt.blockNetworkIdsAreHashes = false
+
+  wt.blockOverrides.set('0,30,0', flowingDepth0Id)
+  assert.equal(wt.isLavaSource(0, 30, 0), false, 'flowing_lava must NEVER be treated as scoopable source lava')
+  wt.blockOverrides.set('1,30,0', lavaSrcId)
+  assert.equal(wt.isLavaSource(1, 30, 0), true)
+
+  // Cheapest dirt stack picker from /ah dirt
+  const cheapest = findCheapestDirtListing([
+    { slot: 0, name: 'dirt', count: 16, lore: ['Price: $ 200'] },
+    { slot: 1, name: 'dirt', count: 64, lore: ['Price: $ 2.5K'] },
+    { slot: 2, name: 'dirt', count: 64, lore: ['Price: $ 1.2K'] },
+    { slot: 3, name: 'coarse_dirt', count: 64, lore: ['Price: $ 100'] },
+    { slot: 4, name: 'dirt', count: 64, lore: ['Price: $ 99K'] }
+  ], 50000)
+  assert.ok(cheapest)
+  assert.equal(cheapest.slot, 2)
+  assert.equal(cheapest.price, 1200)
+  assert.equal(cheapest.count, 64)
+
+  // Bridge candidate across air gap toward lava lake at x = 8..12, y = 30
+  const wtBr = new WorldTracker('1.26.60')
+  wtBr.blockNetworkIdsAreHashes = false
+  for (let x = -2; x <= 12; x++) {
+    for (let z = -2; z <= 2; z++) {
+      wtBr.blockOverrides.set(`${x},30,${z}`, x <= 2 ? netherrackId : (x >= 8 ? lavaSrcId : airId))
+      wtBr.blockOverrides.set(`${x},31,${z}`, airId)
+      wtBr.blockOverrides.set(`${x},32,${z}`, airId)
+    }
+  }
+  const bot = new Bot('test_al_bridge', {
+    host: 'Donutsmp.net',
+    port: 19132,
+    version: '1.26.60',
+    username: 'BridgeTest',
+    offline: true
+  })
+  bot.worldTracker = wtBr
+  bot.position = { x: 0.5, y: 31 + 1.62, z: 0.5 }
+  assert.equal(bot.autoLava._findReachableLavaTarget(), null)
+  const cand = bot.autoLava._findBridgeCandidate()
+  assert.ok(cand, 'should find a bridge edge candidate toward lava lake')
+  assert.deepEqual(cand.stand, { x: 2, y: 31, z: 0 })
+  assert.deepEqual(cand.placePos, { x: 3, y: 30, z: 0 })
+  assert.equal(cand.face, 5) // +X face
+  assert.equal(isBridgeBlockSlot({ name: 'dirt' }), true)
 })

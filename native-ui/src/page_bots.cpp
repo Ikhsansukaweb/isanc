@@ -1763,13 +1763,14 @@ static void render_subtab_automation(UiState& ui, const BotSnapshot& b, const Ba
                 ImGui::TextWrapped("%s", b.autoLava.statusText.c_str());
                 ImGui::Spacing();
                 ImGui::TextColored(g_theme.text_muted,
-                    "Tas: %d Bucket kosong  |  %d Lava Bucket  |  %d Slot bebas",
-                    b.autoLava.emptyBuckets, b.autoLava.lavaBuckets, b.autoLava.freeSlots);
+                    "Tas: %d Bucket  |  %d Lava  |  %d Bridge/Dirt  |  %d Slot bebas",
+                    b.autoLava.emptyBuckets, b.autoLava.lavaBuckets, b.autoLava.bridgeBlocks, b.autoLava.freeSlots);
                 ImGui::TextColored(g_theme.text_muted,
-                    "Harga pasar: %s  |  Order aktif: %d/%d  |  Diambil: %d  |  Dijual: %d  |  RTP: %d  |  Siklus: %d",
+                    "Pasar: %s  |  Order: %d/%d  |  Sedot: %d  |  Jual: %d  |  Bridge: %d  |  Beli Dirt: %d  |  RTP: %d",
                     fmt_money(b.autoLava.lastMarketBucketPrice).c_str(),
                     b.autoLava.deliveredCount, b.autoLava.orderedAmount,
-                    b.autoLava.lavaScooped, b.autoLava.lavaSold, b.autoLava.rtpCount, b.autoLava.cyclesCompleted);
+                    b.autoLava.lavaScooped, b.autoLava.lavaSold,
+                    b.autoLava.blocksBridged, b.autoLava.dirtStacksBought, b.autoLava.rtpCount);
                 ImGui::Separator();
                 ImGui::Spacing();
 
@@ -1811,6 +1812,11 @@ static void render_subtab_automation(UiState& ui, const BotSnapshot& b, const Ba
                 }
 
                 ImGui::Checkbox("Ambil maksimal setengah inventory dari Order (sisanya untuk lava)##al_half", &ui.autolava_half_inv);
+                ImGui::Checkbox("Auto-Bridge (bikin jalan ke lautan lava)##al_br", &ui.autolava_auto_bridge);
+                ImGui::SameLine(0, 14);
+                ImGui::Checkbox("Auto-Beli Dirt termurah di /ah dirt##al_dirt", &ui.autolava_auto_buy_dirt);
+                ImGui::SetNextItemWidth(220);
+                ImGui::InputInt("Max Harga 1 Stack Dirt ($)##al_mdp", &ui.autolava_max_dirt_price, 1000, 10000);
                 ImGui::Spacing();
 
                 auto build_al_cfg = [&]() {
@@ -1822,6 +1828,9 @@ static void render_subtab_automation(UiState& ui, const BotSnapshot& b, const Ba
                     p.obj["reserveBalance"] = mini_json::Value::make_num(std::max(0, ui.autolava_reserve_bal));
                     p.obj["scanRadius"] = mini_json::Value::make_num(std::clamp(ui.autolava_scan_radius, 8, 40));
                     p.obj["collectHalfInventory"] = mini_json::Value::make_bool(ui.autolava_half_inv);
+                    p.obj["enableAutoBridge"] = mini_json::Value::make_bool(ui.autolava_auto_bridge);
+                    p.obj["autoBuyDirt"] = mini_json::Value::make_bool(ui.autolava_auto_buy_dirt);
+                    p.obj["maxDirtStackPrice"] = mini_json::Value::make_num(std::max(0, ui.autolava_max_dirt_price));
                     p.obj["rtpCommand"] = mini_json::Value::make_str(ui.autolava_rtp_cmd);
                     return p;
                 };

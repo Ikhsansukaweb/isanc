@@ -140,9 +140,12 @@ struct AutoLavaInfo {
     int lavaScooped = 0;
     int lavaSold = 0;
     int rtpCount = 0;
+    int blocksBridged = 0;
+    int dirtStacksBought = 0;
     int cyclesCompleted = 0;
     int emptyBuckets = 0;
     int lavaBuckets = 0;
+    int bridgeBlocks = 0;
     int freeSlots = 0;
 };
 
@@ -455,6 +458,9 @@ struct UiState {
     int autolava_reserve_bal = 0;
     int autolava_scan_radius = 24;
     bool autolava_half_inv = true;
+    bool autolava_auto_bridge = true;
+    bool autolava_auto_buy_dirt = true;
+    int autolava_max_dirt_price = 50000;
     char autolava_rtp_cmd[64] = "/rtp nether";
 
     // Profile tab edit buffers

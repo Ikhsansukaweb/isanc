@@ -559,12 +559,15 @@ bool BackendClient::parse_bots_json(const std::string& body, std::vector<BotSnap
                 s.autoLava.lavaScooped = als.get("lavaScooped").as_int(0);
                 s.autoLava.lavaSold = als.get("lavaSold").as_int(0);
                 s.autoLava.rtpCount = als.get("rtpCount").as_int(0);
+                s.autoLava.blocksBridged = als.get("blocksBridged").as_int(0);
+                s.autoLava.dirtStacksBought = als.get("dirtStacksBought").as_int(0);
                 s.autoLava.cyclesCompleted = als.get("cyclesCompleted").as_int(0);
             }
             const auto& ali = al.get("inventory");
             if (ali.is_object()) {
                 s.autoLava.emptyBuckets = ali.get("emptyBuckets").as_int(0);
                 s.autoLava.lavaBuckets = ali.get("lavaBuckets").as_int(0);
+                s.autoLava.bridgeBlocks = ali.get("bridgeBlocks").as_int(0);
                 s.autoLava.freeSlots = ali.get("freeSlots").as_int(0);
             }
         }
