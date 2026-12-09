@@ -122,4 +122,22 @@ test('WorldTracker.isLavaSource distinguishes source lava (liquid_depth=0) vs fl
   assert.ok(target, 'should find reachable source lava at (2,31,0)')
   assert.deepEqual(target.lava, { x: 2, y: 31, z: 0 })
   assert.equal(target.walkDist, 0) // already within safe reach from (0,31,0)!
+
+  // Stress test: giant lava ocean (40x40) with no reachable shore must complete in <100ms without freezing event loop
+  const wtOcean = new WorldTracker('1.26.60')
+  wtOcean.blockNetworkIdsAreHashes = false
+  for (let x = -20; x <= 20; x++) {
+    for (let z = -20; z <= 20; z++) {
+      wtOcean.blockOverrides.set(`${x},30,${z}`, Math.abs(x) <= 5 && Math.abs(z) <= 5 ? netherrackId : lavaSrcId)
+      wtOcean.blockOverrides.set(`${x},31,${z}`, airId)
+      wtOcean.blockOverrides.set(`${x},32,${z}`, airId)
+    }
+  }
+  bot.worldTracker = wtOcean
+  bot.position = { x: 0.5, y: 31 + 1.62, z: 0.5 }
+  const t0 = Date.now()
+  const oceanTarget = bot.autoLava._findReachableLavaTarget()
+  const elapsedMs = Date.now() - t0
+  assert.ok(oceanTarget, 'should find shore lava at edge of 5x5 island')
+  assert.ok(elapsedMs < 100, `BFS lava scan took too long: ${elapsedMs}ms`)
 })
