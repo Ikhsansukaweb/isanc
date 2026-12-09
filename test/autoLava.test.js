@@ -440,4 +440,11 @@ test('Watchdog auto-reconnects on zombie silent connection, stuck movement, and 
   bot3.forceReconnectAndResume = () => { falseTrigger = true; return true }
   bot3._checkHealthWatchdog()
   assert.equal(falseTrigger, false, 'Healthy idle bot must not falsely reconnect')
+
+  // 4) Substring "ban" inside words like "rubberband" must NOT be mistaken for a server ban
+  const { computeReconnectPolicy } = require('../lib/netResilience')
+  const polRubber = computeReconnectPolicy({ reasonStr: 'Bot terkunci setback/rubberband', aliveMs: 25000, consecutiveDisconnects: 1, baseDelayMs: 10000 })
+  assert.equal(polRubber.shouldReconnect, true)
+  const polBan = computeReconnectPolicy({ reasonStr: 'You are banned from this server', aliveMs: 25000, consecutiveDisconnects: 1, baseDelayMs: 10000 })
+  assert.equal(polBan.shouldReconnect, false)
 })
