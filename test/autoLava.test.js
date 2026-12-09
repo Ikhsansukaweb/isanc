@@ -275,3 +275,44 @@ test('WorldTracker rejects flowing_lava (even depth=0) & AutoLava finds cheapest
   wtLos.blockOverrides.set('1,32,0', netherrackId)
   assert.equal(bot.autoLava._hasClearLineOfSight(0.5, 32.62, 0.5, 3.5, 30.85, 0.5, { x: 3, y: 30, z: 0 }), false)
 })
+
+test('AutoLava async ocean scan supports downhill slopes (Y=48 -> Y=31) & fleet spread repulsion', async () => {
+  const wt = new WorldTracker('1.26.60')
+  const md = require('minecraft-data')('bedrock_1.26.60')
+  const lavaSrcId = md.blockStates.findIndex(s => s.name === 'lava' && s.states?.liquid_depth?.value === 0)
+  const airId = md.blockStates.findIndex(s => s.name === 'air')
+  wt.blockNetworkIdsAreHashes = false
+
+  // Two symmetric lava oceans: West (-32..-20, y=31) and East (+20..+32, y=31)
+  for (let x = -32; x <= -20; x += 2) {
+    for (let z = -6; z <= 6; z += 2) {
+      wt.blockOverrides.set(`${x},31,${z}`, lavaSrcId)
+      wt.blockOverrides.set(`${x},32,${z}`, airId)
+    }
+  }
+  for (let x = 20; x <= 32; x += 2) {
+    for (let z = -6; z <= 6; z += 2) {
+      wt.blockOverrides.set(`${x},31,${z}`, lavaSrcId)
+      wt.blockOverrides.set(`${x},32,${z}`, airId)
+    }
+  }
+
+  const botA = new Bot('spread_a', { host: 'Donutsmp.net', port: 19132, version: '1.26.60', username: 'SpreadA', offline: true })
+  const botB = new Bot('spread_b', { host: 'Donutsmp.net', port: 19132, version: '1.26.60', username: 'SpreadB', offline: true })
+  botA.worldTracker = wt
+  botB.worldTracker = wt
+  botA.renderDistance = 12
+  botB.renderDistance = 12
+  // Bot A on gentle downhill slope Y=48 -> must detect Y=31 ocean (no wasted RTP!)
+  botA.position = { x: -2, y: 48 + 1.62, z: 0 }
+  const downhillOcean = await botA.autoLava._findLavaOceanClusterAsync()
+  assert.ok(downhillOcean, 'Y=48 slope should detect Y=31 lava ocean')
+  assert.equal(downhillOcean.y, 31)
+
+  // Peer repulsion: Bot B is right to the East of Bot A (+4, 32, 0) -> Bot A should spread WEST (< 0)!
+  botA.position = { x: 0, y: 32 + 1.62, z: 0 }
+  botB.position = { x: 4, y: 32 + 1.62, z: 0 }
+  botA.autoLava._getPeerBots = () => [{ id: botB.id, x: 4, y: 33.62, z: 0 }]
+  const spreadOceanA = await botA.autoLava._findLavaOceanClusterAsync()
+  assert.ok(spreadOceanA && spreadOceanA.x < 0, `Bot A should spread West away from Bot B, got x=${spreadOceanA?.x}`)
+})
