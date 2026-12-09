@@ -244,16 +244,20 @@ test('WorldTracker rejects flowing_lava (even depth=0) & AutoLava finds cheapest
   assert.ok(ocean.density >= 3)
   assert.ok(Date.now() - tOcean < 100, 'full-render lava ocean scan must stay fast (<100ms)')
 
-  // Cheapest golden_carrot stack picker from /ah golden carrot
+  // Cheapest golden_carrot stack picker from /ah golden carrot (ignores x1 singles when minStackCount=32!)
   const bestFood = findCheapestFoodListing([
     { slot: 0, name: 'carrot', count: 64, lore: ['Price: $ 500'] },
     { slot: 1, name: 'golden_carrot', count: 64, lore: ['Price: $ 35K'] },
     { slot: 2, name: 'golden_carrot', count: 64, lore: ['Price: $ 18.5K'] },
-    { slot: 3, name: 'golden_carrot', count: 16, lore: ['Price: $ 5K'] }
+    { slot: 3, name: 'golden_carrot', count: 1, lore: ['Price: $ 5K'] }
   ], 120000)
   assert.ok(bestFood)
   assert.equal(bestFood.slot, 2)
   assert.equal(bestFood.price, 18500)
+
+  // Bot high up on Y=66 cliff MUST NOT target lava ocean 35 blocks below at Y=31 (triggers /rtp nether instead of pacing!)
+  bot.position = { x: 0.5, y: 66.62, z: 0.5 }
+  assert.equal(bot.autoLava._findLavaOceanCluster(), null)
 
   // Line-of-Sight raycast blocks obscured lava behind a solid wall (zero "kehalang block"!)
   const wtLos = new WorldTracker('1.26.60')
