@@ -415,19 +415,19 @@ test('Watchdog auto-reconnects on zombie silent connection, stuck movement, and 
   assert.ok(bot1._reconnectTimer, 'Should schedule one-shot reconnect even when autoReconnect=false')
   bot1.disconnect()
 
-  // 2) Bot stuck unable to move for >55s while actively trying to walk -> triggers forceReconnectAndResume
+  // 2) Bot frozen completely (<0.15 blocks) for >60s while actively trying to walk -> triggers forceReconnectAndResume
   const bot2 = new Bot('wd_stuck', { host: 'Donutsmp.net', port: 19132, version: '1.26.60', username: 'WdStuck', offline: true, autoReconnect: false })
   bot2.status = 'spawned'
   bot2.client = { close () {} }
   bot2.position = { x: 10, y: 33.62, z: 10 }
   bot2._lastInboundPacketAt = Date.now()
   bot2._lastMoveIntentAt = Date.now()
-  bot2._moveWatchPos = { x: 10.1, y: 33.62, z: 10.1 }
-  bot2._moveStuckSince = Date.now() - 60000
+  bot2._moveWatchPos = { x: 10.02, y: 33.62, z: 10.02 }
+  bot2._moveStuckSince = Date.now() - 65000
   let forcedReason = null
   bot2.forceReconnectAndResume = (r) => { forcedReason = r; return true }
   bot2._checkHealthWatchdog()
-  assert.ok(forcedReason && /tidak bisa bergerak/i.test(forcedReason), `Expected stuck reconnect, got: ${forcedReason}`)
+  assert.ok(forcedReason && /membeku|tidak bergeser/i.test(forcedReason), `Expected frozen server reconnect, got: ${forcedReason}`)
 
   // 3) Healthy idle bot (receiving packets, not trying to move) -> must NOT trigger reconnect
   const bot3 = new Bot('wd_healthy', { host: 'Donutsmp.net', port: 19132, version: '1.26.60', username: 'WdHealthy', offline: true })
