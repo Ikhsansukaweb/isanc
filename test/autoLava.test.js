@@ -316,3 +316,88 @@ test('AutoLava async ocean scan supports downhill slopes (Y=48 -> Y=31) & fleet 
   const spreadOceanA = await botA.autoLava._findLavaOceanClusterAsync()
   assert.ok(spreadOceanA && spreadOceanA.x < 0, `Bot A should spread West away from Bot B, got x=${spreadOceanA?.x}`)
 })
+
+test('AutoLava _ensureLavaSubChunksLoaded waits for level_chunk & prioritizes subY=1 (Y=16..31)', async () => {
+  const wt = new WorldTracker('1.26.60')
+  wt.usesSubChunkRequests = true
+  wt._client = { queue () {} }
+  wt.dimension = 1
+  wt.minSubY = 0
+  wt.maxSubY = 7
+
+  const requestedRanges = []
+  wt.requestAreaSubChunks = (minX, minY, minZ, maxX, maxY, maxZ) => {
+    requestedRanges.push({ minX, minY, minZ, maxX, maxY, maxZ })
+    // Simulate server decoding subY=1 for all registered chunk columns
+    for (const col of wt.chunks.values()) {
+      col.set(1, { allAir: false })
+    }
+    return wt.chunks.size
+  }
+
+  const bot = new Bot('subchunk_wait', { host: 'Donutsmp.net', port: 19132, version: '1.26.60', username: 'SubWait', offline: true })
+  bot.status = 'spawned'
+  bot.client = wt._client
+  bot.worldTracker = wt
+  bot.position = { x: 8.5, y: 50.62, z: 8.5 }
+  bot.autoLava._running = true
+  bot.autoLava._runGen = 1
+
+  // Initially 0 chunk columns exist (just teleported via /rtp nether!)
+  // Simulate level_chunk packets arriving 200ms after teleport
+  setTimeout(() => {
+    for (let cx = -2; cx <= 2; cx++) {
+      for (let cz = -2; cz <= 2; cz++) {
+        wt.chunks.set(`${cx},${cz}`, new Map())
+      }
+    }
+  }, 200)
+
+  const decoded = await bot.autoLava._ensureLavaSubChunksLoaded(1, 3000)
+  assert.ok(decoded >= 14, `Expected >= 14 decoded subY=1 chunks, got ${decoded}`)
+  assert.ok(requestedRanges.length >= 1, 'Should request subchunks once level_chunk arrives')
+  assert.equal(requestedRanges[0].minY, 16)
+  assert.equal(requestedRanges[0].maxY, 31)
+})
+
+test('AutoLava _walkCloserToLavaOcean crosses plateau toward slope without infinite pacing', async () => {
+  const wt = new WorldTracker('1.26.60')
+  const md = require('minecraft-data')('bedrock_1.26.60')
+  const netherrackId = md.blockStates.findIndex(s => s.name === 'netherrack')
+  const airId = md.blockStates.findIndex(s => s.name === 'air')
+  wt.blockNetworkIdsAreHashes = false
+
+  // Flat Nether plateau at Y=48 (solid floor at Y=47) extending from x=0..18, z=-1..1
+  for (let x = -2; x <= 18; x++) {
+    for (let z = -1; z <= 1; z++) {
+      wt.blockOverrides.set(`${x},47,${z}`, netherrackId)
+      wt.blockOverrides.set(`${x},48,${z}`, airId)
+      wt.blockOverrides.set(`${x},49,${z}`, airId)
+    }
+  }
+
+  const bot = new Bot('plateau_walk', { host: 'Donutsmp.net', port: 19132, version: '1.26.60', username: 'Plateau', offline: true })
+  bot.status = 'spawned'
+  bot.client = { queue () {} }
+  bot.worldTracker = wt
+  bot.position = { x: 0.5, y: 48 + 1.62, z: 0.5 }
+  bot.autoLava._running = true
+  bot.autoLava._runGen = 1
+  bot.walkToAsync = async (tx, ty, tz) => {
+    bot.position = { x: tx, y: ty + 1.62, z: tz }
+    return true
+  }
+
+  // Ocean at (40, 31, 0): bot is on Y=48 plateau -> should allow crossing plateau toward x=18 (hop 1)
+  const ocean = { x: 40, y: 31, z: 0, density: 8, dist: 40 }
+  const hop1 = await bot.autoLava._walkCloserToLavaOcean(ocean, 1)
+  assert.equal(hop1, true)
+  assert.ok(bot.position.x > 10, `Should walk across plateau toward ocean, got x=${bot.position.x}`)
+  assert.equal(bot.autoLava._flatDownhillHops, 1)
+
+  // If plateau still has no slope after 2 flat hops, stop returning true (prevents pacing forever!)
+  bot.autoLava._flatDownhillHops = 2
+  bot.position = { x: 0.5, y: 48 + 1.62, z: 0.5 }
+  const hop3 = await bot.autoLava._walkCloserToLavaOcean(ocean, 1)
+  assert.equal(hop3, false)
+})
