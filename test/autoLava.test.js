@@ -96,19 +96,21 @@ test('WorldTracker.isLavaSource distinguishes source lava (liquid_depth=0) vs fl
   assert.ok(lavaSrcId > 0 && lavaFlowId > 0 && netherrackId > 0)
 
   wt.blockNetworkIdsAreHashes = false
-  // Floor of netherrack at y=30, air at y=31,32; lava source at (2,31,0); flowing lava at (3,31,0)
+  // Floor of netherrack at y=30, air at y=31,32; bot stands at y=31 (1 block ABOVE lava at y=30!)
+  // Lava source at (2,30,0), flowing lava at (3,30,0) -> safe to scoop from (0,31,0)
   for (let x = -2; x <= 4; x++) {
     for (let z = -2; z <= 2; z++) {
-      wt.blockOverrides.set(`${x},30,${z}`, netherrackId)
+      wt.blockOverrides.set(`${x},29,${z}`, netherrackId)
+      wt.blockOverrides.set(`${x},30,${z}`, x <= 1 ? netherrackId : airId)
       wt.blockOverrides.set(`${x},31,${z}`, airId)
       wt.blockOverrides.set(`${x},32,${z}`, airId)
     }
   }
-  wt.blockOverrides.set('2,31,0', lavaSrcId)
-  wt.blockOverrides.set('3,31,0', lavaFlowId)
+  wt.blockOverrides.set('2,30,0', lavaSrcId)
+  wt.blockOverrides.set('3,30,0', lavaFlowId)
 
-  assert.equal(wt.isLavaSource(2, 31, 0), true)
-  assert.equal(wt.isLavaSource(3, 31, 0), false)
+  assert.equal(wt.isLavaSource(2, 30, 0), true)
+  assert.equal(wt.isLavaSource(3, 30, 0), false)
   assert.equal(wt.isLavaSource(0, 30, 0), false)
 
   const bot = new Bot('test_al_nav', {
@@ -121,9 +123,14 @@ test('WorldTracker.isLavaSource distinguishes source lava (liquid_depth=0) vs fl
   bot.worldTracker = wt
   bot.position = { x: 0.5, y: 31 + 1.62, z: 0.5 }
   const target = bot.autoLava._findReachableLavaTarget()
-  assert.ok(target, 'should find reachable source lava at (2,31,0)')
-  assert.deepEqual(target.lava, { x: 2, y: 31, z: 0 })
+  assert.ok(target, 'should find reachable source lava at (2,30,0)')
+  assert.deepEqual(target.lava, { x: 2, y: 30, z: 0 })
   assert.equal(target.walkDist, 0) // already within safe reach from (0,31,0)!
+
+  // Cell at same Y as flowing lava (1,30,0) next to (2,30,0) lava MUST be rejected as unsafe!
+  wt.blockOverrides.set('1,30,0', airId)
+  assert.equal(bot.autoLava._isSafeStandCell(1, 30, 0), false, 'standing adjacent to same-Y lava must be forbidden')
+  assert.equal(bot.autoLava._isSafeStandCell(0, 31, 0), true, 'standing 1 block above lava level must be safe')
 
   // Stress test: giant lava ocean (40x40) with no reachable shore must complete in <100ms without freezing event loop
   const wtOcean = new WorldTracker('1.26.60')
