@@ -456,7 +456,7 @@ struct UiState {
     int autolava_max_price = 0;
     int autolava_max_amount = 0;
     int autolava_reserve_bal = 0;
-    int autolava_scan_radius = 24;
+    int autolava_scan_radius = 96;
     bool autolava_half_inv = true;
     bool autolava_auto_bridge = true;
     bool autolava_auto_buy_dirt = true;

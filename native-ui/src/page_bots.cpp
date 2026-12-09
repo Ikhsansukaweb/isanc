@@ -1799,9 +1799,9 @@ static void render_subtab_automation(UiState& ui, const BotSnapshot& b, const Ba
 
                     ImGui::TableNextRow();
                     ImGui::TableNextColumn();
-                    ImGui::TextColored(g_theme.text_muted, "Radius Scan Lava (blok)");
+                    ImGui::TextColored(g_theme.text_muted, "Radius Scan Lautan Lava (0=full render)");
                     ImGui::SetNextItemWidth(-1);
-                    ImGui::InputInt("##al_rad", &ui.autolava_scan_radius, 2, 4);
+                    ImGui::InputInt("##al_rad", &ui.autolava_scan_radius, 8, 16);
 
                     ImGui::TableNextColumn();
                     ImGui::TextColored(g_theme.text_muted, "Perintah RTP");
@@ -1826,7 +1826,7 @@ static void render_subtab_automation(UiState& ui, const BotSnapshot& b, const Ba
                     p.obj["maxPricePerBucket"] = mini_json::Value::make_num(std::max(0, ui.autolava_max_price));
                     p.obj["maxOrderAmount"] = mini_json::Value::make_num(std::max(0, ui.autolava_max_amount));
                     p.obj["reserveBalance"] = mini_json::Value::make_num(std::max(0, ui.autolava_reserve_bal));
-                    p.obj["scanRadius"] = mini_json::Value::make_num(std::clamp(ui.autolava_scan_radius, 8, 40));
+                    p.obj["scanRadius"] = mini_json::Value::make_num(std::clamp(ui.autolava_scan_radius, 0, 160));
                     p.obj["collectHalfInventory"] = mini_json::Value::make_bool(ui.autolava_half_inv);
                     p.obj["enableAutoBridge"] = mini_json::Value::make_bool(ui.autolava_auto_bridge);
                     p.obj["autoBuyDirt"] = mini_json::Value::make_bool(ui.autolava_auto_buy_dirt);

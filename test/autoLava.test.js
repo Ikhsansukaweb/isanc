@@ -204,4 +204,23 @@ test('WorldTracker rejects flowing_lava (even depth=0) & AutoLava finds cheapest
   assert.deepEqual(cand.placePos, { x: 3, y: 30, z: 0 })
   assert.equal(cand.face, 5) // +X face
   assert.equal(isBridgeBlockSlot({ name: 'dirt' }), true)
+
+  // Full-render lava ocean cluster detection (60 blocks away, beyond old 24-block cap!)
+  const wtFar = new WorldTracker('1.26.60')
+  wtFar.blockNetworkIdsAreHashes = false
+  for (let x = 52; x <= 68; x += 2) {
+    for (let z = -8; z <= 8; z += 2) {
+      wtFar.blockOverrides.set(`${x},30,${z}`, lavaSrcId)
+      wtFar.blockOverrides.set(`${x},31,${z}`, airId)
+    }
+  }
+  bot.worldTracker = wtFar
+  bot.renderDistance = 16
+  bot.position = { x: 0.5, y: 31 + 1.62, z: 0.5 }
+  const tOcean = Date.now()
+  const ocean = bot.autoLava._findLavaOceanCluster()
+  assert.ok(ocean, 'should detect dense lava ocean 60 blocks away within full render distance')
+  assert.ok(ocean.x >= 52 && ocean.x <= 68)
+  assert.ok(ocean.density >= 3)
+  assert.ok(Date.now() - tOcean < 100, 'full-render lava ocean scan must stay fast (<100ms)')
 })
