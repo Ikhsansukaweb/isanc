@@ -267,7 +267,7 @@ void BackendClient::poll_loop() {
                 if (ws_r.ok) parse_worldslice_json(ws_r.body, fbot, next.worldSlice);
             }
             if (need_w3d && !fbot.empty()) {
-                std::string url = "/api/bot/" + fbot + "/world3d?radius=" + std::to_string(w3d_rad) + "&yBelow=48&yAbove=80";
+                std::string url = "/api/bot/" + fbot + "/world3d?radius=" + std::to_string(w3d_rad) + "&yBelow=64&yAbove=64";
                 if (w3d_cut_en) url += "&cutY=" + std::to_string(w3d_cut_y);
                 HttpResponse w3_r = request_sync("GET", url, "", 3500);
                 if (w3_r.ok && parse_world3d_json(w3_r.body, fbot, next.world3d)) {

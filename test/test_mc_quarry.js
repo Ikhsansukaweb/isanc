@@ -318,8 +318,10 @@ console.log('=== Offline Test Suite: mcText + QuarryMiner 3x2 + Player Dedup + W
   assert.strictEqual(b.isFriend('RandomStranger99'), false)
 
   const wt = new WorldTracker('1.26.60')
-  const vol128 = wt.getBlockVolume3D(0, 64, 0, 16, 48, 80, null)
-  assert.strictEqual(vol128.maxY - vol128.minY, 128, '3D map vertical span must support 128 blocks (yBelow=48 + yAbove=80)')
+  const vol128 = wt.getBlockVolume3D(0, 64, 0, 16, 64, 64, null)
+  assert.strictEqual(vol128.minY, 0)
+  assert.strictEqual(vol128.maxY, 128)
+  assert.strictEqual(vol128.maxY - vol128.minY, 128, '3D map vertical span must be 64 below + 64 above = 128 blocks')
   console.log('✓ Friend List (.Geyser prefix matching) + 128-block tall 3D map span')
 }
 

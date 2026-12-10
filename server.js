@@ -215,8 +215,8 @@ app.get('/api/bot/:id/world3d', (req, res) => {
   const bot = getBot(req.params.id)
   if (!bot) return res.status(404).json({ error: 'bot tidak ditemukan' })
   const radius = req.query.radius !== undefined ? Number(req.query.radius) : 64
-  const yBelow = req.query.yBelow !== undefined ? Number(req.query.yBelow) : 48
-  const yAbove = req.query.yAbove !== undefined ? Number(req.query.yAbove) : 80
+  const yBelow = req.query.yBelow !== undefined ? Number(req.query.yBelow) : 64
+  const yAbove = req.query.yAbove !== undefined ? Number(req.query.yAbove) : 64
   const cutY = (req.query.cutY !== undefined && req.query.cutY !== '') ? Number(req.query.cutY) : null
   res.json({ ok: true, world3d: bot.getWorld3D(radius, yBelow, yAbove, cutY) })
 })
