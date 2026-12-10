@@ -55,7 +55,8 @@ BackendSnapshot BackendClient::snapshot() const {
     return snap_;
 }
 
-void BackendClient::set_focus_bot(const std::string& bot_id, int world_y_offset, bool fetch_worldslice, int world_half_size, bool world_lock_y, int world_locked_y) {
+void BackendClient::set_focus_bot(const std::string& bot_id, int world_y_offset, bool fetch_worldslice, int world_half_size, bool world_lock_y, int world_locked_y,
+                                  bool fetch_world3d, int world3d_radius, bool world3d_cut_enabled, int world3d_cut_y) {
     std::lock_guard<std::mutex> lk(focus_mtx_);
     focus_bot_id_ = bot_id;
     world_y_offset_ = world_y_offset;
@@ -63,6 +64,10 @@ void BackendClient::set_focus_bot(const std::string& bot_id, int world_y_offset,
     world_lock_y_ = world_lock_y;
     world_locked_y_ = world_locked_y;
     fetch_worldslice_ = fetch_worldslice;
+    fetch_world3d_ = fetch_world3d;
+    world3d_radius_ = world3d_radius;
+    world3d_cut_enabled_ = world3d_cut_enabled;
+    world3d_cut_y_ = world3d_cut_y;
 }
 
 void BackendClient::trigger_refresh() {
@@ -238,6 +243,10 @@ void BackendClient::poll_loop() {
             bool lock_y = false;
             int locked_y = 0;
             bool need_ws = false;
+            bool need_w3d = false;
+            int w3d_rad = 32;
+            bool w3d_cut_en = false;
+            int w3d_cut_y = 80;
             {
                 std::lock_guard<std::mutex> lk(focus_mtx_);
                 fbot = focus_bot_id_;
@@ -246,12 +255,22 @@ void BackendClient::poll_loop() {
                 lock_y = world_lock_y_;
                 locked_y = world_locked_y_;
                 need_ws = fetch_worldslice_;
+                need_w3d = fetch_world3d_;
+                w3d_rad = world3d_radius_;
+                w3d_cut_en = world3d_cut_enabled_;
+                w3d_cut_y = world3d_cut_y_;
             }
             if (need_ws && !fbot.empty()) {
                 std::string url = "/api/bot/" + fbot + "/worldslice?halfSize=" + std::to_string(whs) + "&yOffset=" + std::to_string(yoff);
                 if (lock_y) url += "&fixedY=" + std::to_string(locked_y);
                 HttpResponse ws_r = request_sync("GET", url, "", 2000);
                 if (ws_r.ok) parse_worldslice_json(ws_r.body, fbot, next.worldSlice);
+            }
+            if (need_w3d && !fbot.empty()) {
+                std::string url = "/api/bot/" + fbot + "/world3d?radius=" + std::to_string(w3d_rad) + "&yBelow=12&yAbove=24";
+                if (w3d_cut_en) url += "&cutY=" + std::to_string(w3d_cut_y);
+                HttpResponse w3_r = request_sync("GET", url, "", 2200);
+                if (w3_r.ok) parse_world3d_json(w3_r.body, fbot, next.world3d);
             }
 
             if (tick % 4 == 0 || refresh_now_.exchange(false)) {
@@ -785,6 +804,118 @@ bool BackendClient::parse_worldslice_json(const std::string& body, const std::st
     out.path.clear();
     for (const auto& wp : sl.get("path").arr) {
         out.path.emplace_back(static_cast<float>(wp.get("dx").as_double(0)), static_cast<float>(wp.get("dz").as_double(0)));
+    }
+    return true;
+}
+
+static std::vector<uint8_t> decode_base64_fast(const std::string& in) {
+    static const int8_t T[256] = {
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,-1,-1,63,52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-1,-1,-1,
+        -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,-1,
+        -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1
+    };
+    std::vector<uint8_t> out;
+    out.reserve((in.size() * 3) / 4);
+    int val = 0, valb = -8;
+    for (unsigned char c : in) {
+        int8_t d = T[c];
+        if (d == -1) {
+            if (c == '=') break;
+            continue;
+        }
+        val = (val << 6) + d;
+        valb += 6;
+        if (valb >= 0) {
+            out.push_back(static_cast<uint8_t>((val >> valb) & 0xFF));
+            valb -= 8;
+        }
+    }
+    return out;
+}
+
+bool BackendClient::parse_world3d_json(const std::string& body, const std::string& bot_id, World3DSnapshot& out) {
+    mini_json::Value root;
+    if (!mini_json::parse(body, root)) return false;
+    const auto& w = root.get("world3d");
+    if (!w.is_object()) return false;
+
+    out.valid = true;
+    out.version = ++world3d_ver_counter_;
+    out.botId = bot_id;
+    out.originX = w.get("originX").as_int(0);
+    out.originY = w.get("originY").as_int(0);
+    out.originZ = w.get("originZ").as_int(0);
+    out.radius = w.get("radius").as_int(32);
+    out.minY = w.get("minY").as_int(0);
+    out.maxY = w.get("maxY").as_int(0);
+    out.dimension = w.get("dimension").as_int(0);
+    out.renderDistance = w.get("renderDistance").as_int(0);
+    out.botX = static_cast<float>(w.get("botX").as_double(0));
+    out.botY = static_cast<float>(w.get("botY").as_double(0));
+    out.botZ = static_cast<float>(w.get("botZ").as_double(0));
+    out.yaw = static_cast<float>(w.get("yaw").as_double(0));
+    out.pitch = static_cast<float>(w.get("pitch").as_double(0));
+
+    const auto& st = w.get("stats");
+    out.statChests = st.get("chests").as_int(0);
+    out.statHoppers = st.get("hoppers").as_int(0);
+    out.statMachines = st.get("machines").as_int(0);
+    out.statCrops = st.get("crops").as_int(0);
+    out.statLava = st.get("lava").as_int(0);
+    out.statWater = st.get("water").as_int(0);
+
+    out.voxels.clear();
+    const std::string& b64 = w.get("voxelsB64").as_str();
+    if (!b64.empty()) {
+        std::vector<uint8_t> raw = decode_base64_fast(b64);
+        size_t n = raw.size() / 5;
+        out.voxels.resize(n);
+        for (size_t i = 0; i < n; ++i) {
+            size_t o = i * 5;
+            out.voxels[i].dx = static_cast<int8_t>(raw[o + 0]);
+            out.voxels[i].dy = static_cast<int8_t>(raw[o + 1]);
+            out.voxels[i].dz = static_cast<int8_t>(raw[o + 2]);
+            out.voxels[i].matId = raw[o + 3];
+            out.voxels[i].faceMask = raw[o + 4];
+        }
+    }
+
+    out.players.clear();
+    for (const auto& p : w.get("players").arr) {
+        out.players.push_back({
+            p.get("name").as_str(),
+            static_cast<float>(p.get("dx").as_double(0)),
+            static_cast<float>(p.get("dy").as_double(0)),
+            static_cast<float>(p.get("dz").as_double(0)),
+            static_cast<float>(p.get("yaw").as_double(0)),
+            p.get("trusted").as_bool(false)
+        });
+    }
+
+    out.path.clear();
+    for (const auto& wp : w.get("path").arr) {
+        out.path.push_back({
+            static_cast<float>(wp.get("dx").as_double(0)),
+            static_cast<float>(wp.get("dy").as_double(0)),
+            static_cast<float>(wp.get("dz").as_double(0))
+        });
+    }
+
+    out.badges.clear();
+    for (const auto& bd : w.get("badges").arr) {
+        out.badges.push_back({
+            bd.get("kind").as_str(),
+            bd.get("label").as_str(),
+            static_cast<float>(bd.get("dx").as_double(0)),
+            static_cast<float>(bd.get("dy").as_double(0)),
+            static_cast<float>(bd.get("dz").as_double(0)),
+            bd.get("count").as_int(0)
+        });
     }
     return true;
 }

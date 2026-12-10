@@ -272,6 +272,50 @@ struct WorldSlice {
     std::vector<std::pair<float, float>> path;
 };
 
+struct World3DVoxel {
+    int8_t dx = 0;
+    int8_t dy = 0;
+    int8_t dz = 0;
+    uint8_t matId = 0;
+    uint8_t faceMask = 0;
+};
+
+struct World3DPlayer {
+    std::string name;
+    float dx = 0, dy = 0, dz = 0;
+    float yaw = 0;
+    bool trusted = false;
+};
+
+struct World3DVec3 {
+    float x = 0, y = 0, z = 0;
+};
+
+struct World3DBadge {
+    std::string kind;
+    std::string label;
+    float dx = 0, dy = 0, dz = 0;
+    int count = 0;
+};
+
+struct World3DSnapshot {
+    bool valid = false;
+    uint64_t version = 0;
+    std::string botId;
+    int originX = 0, originY = 0, originZ = 0;
+    int radius = 32;
+    int minY = 0, maxY = 0;
+    int dimension = 0;
+    int renderDistance = 0;
+    float botX = 0, botY = 0, botZ = 0;
+    float yaw = 0, pitch = 0;
+    int statChests = 0, statHoppers = 0, statMachines = 0, statCrops = 0, statLava = 0, statWater = 0;
+    std::vector<World3DVoxel> voxels;
+    std::vector<World3DPlayer> players;
+    std::vector<World3DVec3> path;
+    std::vector<World3DBadge> badges;
+};
+
 struct ProxyItem {
     std::string id;
     std::string host;
@@ -371,6 +415,7 @@ struct BackendSnapshot {
     EconomySummary economy;
     AppConfigData appConfig;
     WorldSlice worldSlice;
+    World3DSnapshot world3d;
 };
 
 struct UiState {
@@ -486,7 +531,8 @@ struct UiState {
     bool prof_autopay = false;
     char prof_autopay_target[64] = "";
 
-    // Worldview
+    // Worldview (2D & 3D Factorio Isometric)
+    bool world_mode_3d = true;
     float world_zoom = 1.0f;
     float world_pan_x = 0.0f;
     float world_pan_y = 0.0f;
@@ -494,6 +540,24 @@ struct UiState {
     bool world_lock_y = false;
     int world_locked_y = -59;
     int world_half_size_idx = 0; // 0:Auto (RD), 1:64, 2:96, 3:128, 4:160
+
+    int world3d_radius_idx = 1; // 0:24, 1:32, 2:48, 3:64
+    bool world3d_cut_enabled = false;
+    int world3d_cut_y = 80;
+    float world3d_yaw = 45.0f;
+    float world3d_pitch = 48.0f;
+    float world3d_zoom = 24.0f;
+    float world3d_pan_x = 0.0f;
+    float world3d_pan_y = 0.0f;
+    float world3d_pan_z = 0.0f;
+    bool world3d_follow_bot = true;
+    bool world3d_show_badges = true;
+    bool world3d_show_grid = false;
+    bool world3d_selecting = false;
+    bool world3d_has_sel = false;
+    int world3d_sel_a[3] = { 0, 0, 0 };
+    int world3d_sel_b[3] = { 0, 0, 0 };
+    int world3d_sel_origin[3] = { 0, 0, 0 };
 
     // Logs & Players filter
     char log_filter[64] = "";

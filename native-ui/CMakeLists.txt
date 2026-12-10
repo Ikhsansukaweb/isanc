@@ -45,6 +45,7 @@ add_executable(isanc-desktop
     src/theme.cpp
     src/image_loader.cpp
     src/net_client.cpp
+    src/world_renderer_3d.cpp
     src/page_bots.cpp
     src/page_pages.cpp
     src/main.cpp

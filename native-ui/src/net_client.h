@@ -25,7 +25,8 @@ public:
     void stop();
 
     BackendSnapshot snapshot() const;
-    void set_focus_bot(const std::string& bot_id, int world_y_offset = 0, bool fetch_worldslice = false, int world_half_size = 0, bool world_lock_y = false, int world_locked_y = 0);
+    void set_focus_bot(const std::string& bot_id, int world_y_offset = 0, bool fetch_worldslice = false, int world_half_size = 0, bool world_lock_y = false, int world_locked_y = 0,
+                       bool fetch_world3d = false, int world3d_radius = 32, bool world3d_cut_enabled = false, int world3d_cut_y = 80);
     void trigger_refresh();
 
     void post_async(const std::string& path, const mini_json::Value& body = mini_json::Value::make_obj(),
@@ -52,6 +53,11 @@ private:
     bool world_lock_y_ = false;
     int world_locked_y_ = 0;
     bool fetch_worldslice_ = false;
+    bool fetch_world3d_ = false;
+    int world3d_radius_ = 32;
+    bool world3d_cut_enabled_ = false;
+    int world3d_cut_y_ = 80;
+    uint64_t world3d_ver_counter_ = 0;
 
     struct QueuedOp {
         std::string method;
@@ -77,6 +83,7 @@ private:
     bool parse_app_config_json(const std::string& body, AppConfigData& out);
     bool parse_schematics_json(const std::string& body, std::vector<std::string>& out);
     bool parse_worldslice_json(const std::string& body, const std::string& bot_id, WorldSlice& out);
+    bool parse_world3d_json(const std::string& body, const std::string& bot_id, World3DSnapshot& out);
 };
 
 extern BackendClient g_backend;

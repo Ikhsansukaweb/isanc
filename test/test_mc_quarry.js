@@ -178,4 +178,65 @@ console.log('=== Offline Test Suite: mcText + QuarryMiner 3x2 + Player Dedup + W
   console.log('✓ Farm entity index O(1) lookup & player isolation')
 }
 
+// 7. WorldTracker 3D Factorio Voxel Volume (occlusion culling, face masks, glass transparency, cluster badges)
+{
+  const { loadBedrockPalette } = require('../lib/worldTracker')
+  const wt = new WorldTracker('1.26.60')
+  wt.palette = loadBedrockPalette('1.26.60')
+  const findRid = (name) => {
+    for (const [id, nm] of wt.palette.indexToName.entries()) {
+      if (nm === name) return id
+    }
+    return 1
+  }
+  const grassRid = findRid('grass_block')
+  const glassRid = findRid('glass')
+  const chestRid = findRid('chest')
+  const lavaRid = findRid('lava')
+  const stoneRid = findRid('stone')
+
+  // Build a 3x3x3 solid stone cube (center block 0,61,0 is completely buried -> must be culled!)
+  for (let x = -1; x <= 1; x++) {
+    for (let y = 60; y <= 62; y++) {
+      for (let z = -1; z <= 1; z++) {
+        wt.blockOverrides.set(`${x},${y},${z}`, stoneRid)
+      }
+    }
+  }
+  // Place grass, glass pod, lava inside glass, and 2 chests on top
+  wt.blockOverrides.set('3,62,0', grassRid)
+  wt.blockOverrides.set('4,62,0', glassRid)
+  wt.blockOverrides.set('5,62,0', glassRid)
+  wt.blockOverrides.set('4,61,0', lavaRid)
+  wt.blockOverrides.set('6,62,0', chestRid)
+  wt.blockOverrides.set('7,62,0', chestRid)
+
+  const vol = wt.getBlockVolume3D(0, 62, 0, 10, 4, 4, null)
+  assert.ok(vol.count > 0, 'Expected exposed 3D voxels')
+  assert.strictEqual(vol.stats.chests, 2, 'Expected 2 chests in stats')
+  assert.strictEqual(vol.stats.lava, 1, 'Expected 1 lava in stats')
+  assert.ok(vol.badges.some(b => b.kind === 'chest' && b.count === 2), 'Expected clustered 2x Chest badge')
+
+  const raw = Buffer.from(vol.voxelsB64, 'base64')
+  assert.strictEqual(raw.length, vol.count * 5, 'Expected 5 bytes per voxel')
+  let foundBuriedCenter = false
+  let foundGlassWithCulledSharedFace = false
+  for (let i = 0; i < raw.length; i += 5) {
+    const dx = raw.readInt8(i)
+    const dy = raw.readInt8(i + 1)
+    const dz = raw.readInt8(i + 2)
+    const mat = raw[i + 3]
+    const mask = raw[i + 4]
+    if (dx === 0 && dy === -1 && dz === 0) foundBuriedCenter = true
+    if (dx === 4 && dy === 0 && dz === 0 && mat === 14) {
+      // +X neighbor (5,62,0) is also glass -> bit 2 (+X = 4) must be culled!
+      assert.strictEqual(mask & 4, 0, 'Shared face between adjacent glass blocks should be culled')
+      foundGlassWithCulledSharedFace = true
+    }
+  }
+  assert.strictEqual(foundBuriedCenter, false, 'Buried center block (0,61,0) must be occlusion-culled')
+  assert.strictEqual(foundGlassWithCulledSharedFace, true, 'Glass voxel with shared-face culling should exist')
+  console.log('✓ WorldTracker.getBlockVolume3D occlusion culling, glass face merge & Factorio badges')
+}
+
 console.log('ALL OFFLINE ASSERTIONS PASSED!')

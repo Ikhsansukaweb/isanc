@@ -189,6 +189,16 @@ app.get('/api/bot/:id/worldslice', (req, res) => {
   res.json({ ok: true, slice: bot.getWorldSlice(hs, yOff, fixedY) })
 })
 
+app.get('/api/bot/:id/world3d', (req, res) => {
+  const bot = getBot(req.params.id)
+  if (!bot) return res.status(404).json({ error: 'bot tidak ditemukan' })
+  const radius = req.query.radius !== undefined ? Number(req.query.radius) : 32
+  const yBelow = req.query.yBelow !== undefined ? Number(req.query.yBelow) : 10
+  const yAbove = req.query.yAbove !== undefined ? Number(req.query.yAbove) : 22
+  const cutY = (req.query.cutY !== undefined && req.query.cutY !== '') ? Number(req.query.cutY) : null
+  res.json({ ok: true, world3d: bot.getWorld3D(radius, yBelow, yAbove, cutY) })
+})
+
 app.post('/api/bot/:id/disconnect', (req, res) => {
   removeBot(req.params.id)
   res.json({ ok: true })
