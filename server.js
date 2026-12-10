@@ -173,6 +173,28 @@ app.post('/api/bot/:id/safety', (req, res) => {
   res.json({ ok: true, safety })
 })
 
+app.get('/api/friends', (req, res) => {
+  res.json({ ok: true, friends: profileStore.getFriends() })
+})
+
+app.post('/api/friends', (req, res) => {
+  const { username, friends } = req.body || {}
+  const updated = Array.isArray(friends) ? profileStore.setFriends(friends) : profileStore.addFriend(username)
+  for (const b of getAllBots()) {
+    if (b && b.safety) b.safety.whitelist = [...updated]
+  }
+  res.json({ ok: true, friends: updated })
+})
+
+app.delete('/api/friends/:name', (req, res) => {
+  const name = decodeURIComponent(req.params.name || '')
+  const updated = profileStore.removeFriend(name)
+  for (const b of getAllBots()) {
+    if (b && b.safety) b.safety.whitelist = [...updated]
+  }
+  res.json({ ok: true, friends: updated })
+})
+
 app.post('/api/bot/:id/automation', (req, res) => {
   const bot = getBot(req.params.id)
   if (!bot) return res.status(404).json({ error: 'bot tidak ditemukan' })
@@ -193,8 +215,8 @@ app.get('/api/bot/:id/world3d', (req, res) => {
   const bot = getBot(req.params.id)
   if (!bot) return res.status(404).json({ error: 'bot tidak ditemukan' })
   const radius = req.query.radius !== undefined ? Number(req.query.radius) : 64
-  const yBelow = req.query.yBelow !== undefined ? Number(req.query.yBelow) : 28
-  const yAbove = req.query.yAbove !== undefined ? Number(req.query.yAbove) : 36
+  const yBelow = req.query.yBelow !== undefined ? Number(req.query.yBelow) : 48
+  const yAbove = req.query.yAbove !== undefined ? Number(req.query.yAbove) : 80
   const cutY = (req.query.cutY !== undefined && req.query.cutY !== '') ? Number(req.query.cutY) : null
   res.json({ ok: true, world3d: bot.getWorld3D(radius, yBelow, yAbove, cutY) })
 })
@@ -614,7 +636,7 @@ app.post('/api/bot/:id/schematic/stop', (req, res) => {
 app.post('/api/bot/:id/dig', (req, res) => {
   const bot = getBot(req.params.id)
   if (!bot) return res.status(404).json({ error: 'bot tidak ditemukan' })
-  const { action, mode, dir, length, width, height, bridgeHoles, stopOnLava, x1, y1, z1, x2, y2, z2 } = req.body || {}
+  const { action, mode, dir, length, width, height, shardPickaxe, bridgeHoles, stopOnLava, x1, y1, z1, x2, y2, z2 } = req.body || {}
   if (action === 'stop') { bot.quarryMiner.stop(); return res.json({ ok: true, quarry: bot.quarryMiner.getSummary() }) }
   if (action === 'pause') { bot.quarryMiner.pause('user'); return res.json({ ok: true, quarry: bot.quarryMiner.getSummary() }) }
   if (action === 'resume') { bot.quarryMiner.resume(); return res.json({ ok: true, quarry: bot.quarryMiner.getSummary() }) }
@@ -625,7 +647,8 @@ app.post('/api/bot/:id/dig', (req, res) => {
       dir,
       length: Number(length) || 32,
       width: Number(width) || 3,
-      height: Number(height) || 2,
+      height: Number(height) || 3,
+      shardPickaxe: shardPickaxe !== undefined ? !!shardPickaxe : true,
       bridgeHoles: bridgeHoles !== undefined ? !!bridgeHoles : true,
       stopOnLava: stopOnLava !== undefined ? !!stopOnLava : true
     }).catch(err => {
@@ -639,6 +662,7 @@ app.post('/api/bot/:id/dig', (req, res) => {
   }
   bot.quarryMiner.start(x1, y1, z1, x2, y2, z2, {
     mode: mode || 'auto',
+    shardPickaxe: shardPickaxe !== undefined ? !!shardPickaxe : true,
     bridgeHoles: bridgeHoles !== undefined ? !!bridgeHoles : true,
     stopOnLava: stopOnLava !== undefined ? !!stopOnLava : true
   }).catch(err => {

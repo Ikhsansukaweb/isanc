@@ -512,7 +512,8 @@ struct UiState {
     int quarry_tunnel_dir = 0; // 0:Facing, 1:North, 2:South, 3:East, 4:West
     int quarry_tunnel_length = 32;
     int quarry_tunnel_width = 3;
-    int quarry_tunnel_height = 2;
+    int quarry_tunnel_height = 3;
+    bool quarry_shard_pickaxe = true;
     bool quarry_bridge_holes = true;
     bool quarry_stop_lava = true;
     int quarry_x1 = 0, quarry_y1 = -50, quarry_z1 = 0;

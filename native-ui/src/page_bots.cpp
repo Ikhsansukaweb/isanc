@@ -856,7 +856,7 @@ static void render_subtab_world(UiState& ui, const BotSnapshot& b, const Backend
                 float rx = std::cos(yr), rz = -std::sin(yr);
                 ui.world3d_pan_x += fx * fwdAmt + rx * rightAmt;
                 ui.world3d_pan_z += fz * fwdAmt + rz * rightAmt;
-                ui.world3d_pan_y = std::clamp(ui.world3d_pan_y + upAmt, -48.0f, 64.0f);
+                ui.world3d_pan_y = std::clamp(ui.world3d_pan_y + upAmt, -96.0f, 112.0f);
                 ui.world3d_follow_bot = false;
             };
 
@@ -1782,8 +1782,50 @@ static void render_subtab_players(UiState& ui, const BotSnapshot& b) {
     float avail_w = ImGui::GetContentRegionAvail().x;
     float col_w = (avail_w - 10.0f) * 0.5f;
 
+    auto add_friend_now = [&](const std::string& rawName) {
+        std::string nm = rawName;
+        while (!nm.empty() && (nm.front() == ' ' || nm.front() == '\t')) nm.erase(nm.begin());
+        while (!nm.empty() && (nm.back() == ' ' || nm.back() == '\t')) nm.pop_back();
+        if (nm.empty()) return;
+        std::string low = to_lower(nm);
+        while (!low.empty() && low.front() == '.') low.erase(low.begin());
+        bool exists = false;
+        for (const auto& w : ui.safety_edit.whitelist) {
+            std::string wl = to_lower(w);
+            while (!wl.empty() && wl.front() == '.') wl.erase(wl.begin());
+            if (wl == low) { exists = true; break; }
+        }
+        if (!exists) ui.safety_edit.whitelist.push_back(nm);
+        auto p = mini_json::Value::make_obj();
+        p.obj["username"] = mini_json::Value::make_str(nm);
+        g_backend.post_async("/api/friends", p);
+        ui.show_toast((nm + " ditambahkan ke List Teman (bebas notif)!").c_str());
+    };
+
+    auto remove_friend_now = [&](size_t idx) {
+        if (idx >= ui.safety_edit.whitelist.size()) return;
+        std::string nm = ui.safety_edit.whitelist[idx];
+        ui.safety_edit.whitelist.erase(ui.safety_edit.whitelist.begin() + static_cast<long>(idx));
+        g_backend.del_async("/api/friends/" + nm);
+        ui.show_toast((nm + " dihapus dari List Teman").c_str());
+    };
+
+    auto is_in_friends = [&](const std::string& name) -> bool {
+        std::string low = to_lower(name);
+        while (!low.empty() && low.front() == '.') low.erase(low.begin());
+        auto match_list = [&](const std::vector<std::string>& lst) {
+            for (const auto& w : lst) {
+                std::string wl = to_lower(w);
+                while (!wl.empty() && wl.front() == '.') wl.erase(wl.begin());
+                if (!wl.empty() && wl == low) return true;
+            }
+            return false;
+        };
+        return match_list(ui.safety_edit.whitelist) || match_list(b.safety.whitelist);
+    };
+
     ImGui::BeginGroup();
-    if (BeginCard("##players_radar", FA_USERS "  Players", ImVec2(col_w, ImGui::GetContentRegionAvail().y))) {
+    if (BeginCard("##players_radar", FA_USERS "  Players di Sekitar", ImVec2(col_w, ImGui::GetContentRegionAvail().y))) {
         ImGui::SetNextItemWidth(-1);
         ImGui::InputTextWithHint("##pl_search", "Filter nama player...", ui.player_search, sizeof(ui.player_search));
         ImGui::Spacing();
@@ -1793,18 +1835,15 @@ static void render_subtab_players(UiState& ui, const BotSnapshot& b) {
                 ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY,
                 ImGui::GetContentRegionAvail())) {
             ImGui::TableSetupColumn("Player", ImGuiTableColumnFlags_WidthStretch);
-            ImGui::TableSetupColumn("Jarak", ImGuiTableColumnFlags_WidthFixed, 76);
-            ImGui::TableSetupColumn("Status", ImGuiTableColumnFlags_WidthFixed, 86);
-            ImGui::TableSetupColumn("Aksi", ImGuiTableColumnFlags_WidthFixed, 114);
+            ImGui::TableSetupColumn("Jarak", ImGuiTableColumnFlags_WidthFixed, 70);
+            ImGui::TableSetupColumn("Status", ImGuiTableColumnFlags_WidthFixed, 78);
+            ImGui::TableSetupColumn("Aksi", ImGuiTableColumnFlags_WidthFixed, 108);
             ImGui::TableHeadersRow();
 
             for (size_t i = 0; i < b.nearbyPlayers.size(); ++i) {
                 const auto& pl = b.nearbyPlayers[i];
                 if (!fq.empty() && to_lower(pl.name).find(fq) == std::string::npos) continue;
-                bool trusted = false;
-                for (const auto& wl : ui.safety_edit.whitelist) {
-                    if (to_lower(wl) == to_lower(pl.name)) { trusted = true; break; }
-                }
+                bool trusted = is_in_friends(pl.name);
 
                 ImGui::TableNextRow();
                 ImGui::TableNextColumn(); ImGui::Text("%s", pl.name.c_str());
@@ -1812,11 +1851,15 @@ static void render_subtab_players(UiState& ui, const BotSnapshot& b) {
                 if (pl.distance >= 0) ImGui::Text("%.1fm", pl.distance);
                 else ImGui::Text("-");
                 ImGui::TableNextColumn();
-                ImGui::TextColored(trusted ? g_theme.online : g_theme.danger, trusted ? "Friend" : "Stranger");
+                ImGui::TextColored(trusted ? g_theme.online : g_theme.danger, trusted ? "Teman" : "Stranger");
                 ImGui::TableNextColumn();
                 ImGui::PushID(static_cast<int>(i));
-                if (!trusted && SubtleButton("+Whitelist")) {
-                    ui.safety_edit.whitelist.push_back(pl.name);
+                if (!trusted) {
+                    if (SubtleButton("+Teman")) {
+                        add_friend_now(pl.name);
+                    }
+                } else {
+                    ImGui::TextColored(g_theme.online, "Aman");
                 }
                 ImGui::PopID();
             }
@@ -1829,11 +1872,36 @@ static void render_subtab_players(UiState& ui, const BotSnapshot& b) {
     ImGui::SameLine(0, 10.0f);
 
     ImGui::BeginGroup();
-    if (BeginCard("##safety_shield", FA_SHIELD "  Safety", ImVec2(col_w, 0))) {
+    if (BeginCard("##friends_card", FA_USERS "  List Teman (Global & Bebas Notif)", ImVec2(col_w, 0))) {
+        ImGui::TextColored(g_theme.text_muted, "Teman tidak akan memicu alarm/notif Telegram & berlaku untuk semua bot.");
+        ImGui::SetNextItemWidth(col_w - 132.0f);
+        bool enter_add = ImGui::InputTextWithHint("##wl_add", "Ketik username teman lalu Enter...", ui.whitelist_add_buf, sizeof(ui.whitelist_add_buf), ImGuiInputTextFlags_EnterReturnsTrue);
+        ImGui::SameLine(0, 6);
+        if ((AccentButton("+ Tambah##wl_btn", ImVec2(96, 0)) || enter_add) && ui.whitelist_add_buf[0]) {
+            add_friend_now(ui.whitelist_add_buf);
+            ui.whitelist_add_buf[0] = '\0';
+        }
+        ImGui::Spacing();
+        ImGui::Text("Daftar Teman (%zu):", ui.safety_edit.whitelist.size());
+        for (size_t i = 0; i < ui.safety_edit.whitelist.size(); ++i) {
+            if (i > 0 && i % 3 != 0) ImGui::SameLine(0, 6);
+            char wlbl[72];
+            std::snprintf(wlbl, sizeof(wlbl), "%s  [x]##wl%zu", ui.safety_edit.whitelist[i].c_str(), i);
+            if (SubtleButton(wlbl)) {
+                remove_friend_now(i);
+                break;
+            }
+        }
+    }
+    EndCard();
+
+    ImGui::Spacing();
+
+    if (BeginCard("##safety_shield", FA_SHIELD "  Safety Shield", ImVec2(col_w, 0))) {
         const char* acts[] = { "none", "alert", "pause", "sneak", "home", "disconnect" };
         const char* act_labels[] = {
             "None (Abaikan)",
-            "Alert Only (Telegram & Log)",
+            "Alert Only (1x Notif Telegram)",
             "Auto-Pause Farm & AutoSell",
             "Auto-Sneak (Jongkok)",
             "Auto /home Command",
@@ -1859,25 +1927,6 @@ static void render_subtab_players(UiState& ui, const BotSnapshot& b) {
         ImGui::Checkbox("Auto-Switch Pickaxe Cadangan", &ui.safety_edit.autoSwitchPickaxe);
         ImGui::Checkbox("Alert Telegram saat Durability Kritis", &ui.safety_edit.alertLowDurability);
 
-        ImGui::Separator();
-        ImGui::Text("Whitelist Teman (%zu)", ui.safety_edit.whitelist.size());
-        ImGui::SetNextItemWidth(col_w - 132.0f);
-        ImGui::InputTextWithHint("##wl_add", "Username teman...", ui.whitelist_add_buf, sizeof(ui.whitelist_add_buf));
-        ImGui::SameLine(0, 6);
-        if (SubtleButton("Tambah##wl_btn", ImVec2(92, 0)) && ui.whitelist_add_buf[0]) {
-            ui.safety_edit.whitelist.push_back(ui.whitelist_add_buf);
-            ui.whitelist_add_buf[0] = '\0';
-        }
-        for (size_t i = 0; i < ui.safety_edit.whitelist.size(); ++i) {
-            if (i > 0 && i % 3 != 0) ImGui::SameLine(0, 6);
-            char wlbl[64];
-            std::snprintf(wlbl, sizeof(wlbl), "%s [x]##wl%zu", ui.safety_edit.whitelist[i].c_str(), i);
-            if (SubtleButton(wlbl)) {
-                ui.safety_edit.whitelist.erase(ui.safety_edit.whitelist.begin() + static_cast<long>(i));
-                break;
-            }
-        }
-
         ImGui::Spacing();
         if (AccentButton(FA_CHECK "  Simpan Safety Shield", ImVec2(-1, 28))) {
             auto p = mini_json::Value::make_obj();
@@ -1902,7 +1951,7 @@ static void render_subtab_automation(UiState& ui, const BotSnapshot& b, const Ba
     static const char* AUTO_MODS[11] = {
         "Auto-Sell & Pay", "AFK Miner", "Mob Grinder", "Auto-Place",
         "Auto-Drop", "Auto-Totem", "Anti-AFK Pro", "Scheduler",
-        "Schematic", "Quarry 3x2", "Auto Lava"
+        "Schematic", "Quarry 3x3", "Auto Lava"
     };
 
     ImVec2 avail = ImGui::GetContentRegionAvail();
@@ -2149,11 +2198,14 @@ static void render_subtab_automation(UiState& ui, const BotSnapshot& b, const Ba
                 ImGui::SameLine();
                 if (SubtleButton("Stop", ImVec2(90, 30))) post_bot(b.id, "/schematic/stop");
             } else if (ui.auto_subtab == 9) {
-                // Quarry 3x2 (Tunnel Cave & Area Box)
+                // Quarry & Auto Tunnel 3x3x1 Vertikal (Shard Pickaxe + Direct Walk)
                 ImGui::Text("State: %s  |  Mode: %s  |  Durability: %d/%d (%d%%)",
                             b.quarry.state.c_str(), b.quarry.mode.c_str(), b.quarry.durCurrent, b.quarry.durMax, b.quarry.durPct);
+                if (!b.quarry.pauseReason.empty() && b.quarry.state == "paused") {
+                    ImGui::TextColored(g_theme.warning, "Alasan Pause: %s", b.quarry.pauseReason.c_str());
+                }
                 if (b.quarry.tunnelLength > 0) {
-                    ImGui::TextColored(g_theme.text_muted, "Tunnel (%s): Step %d / %d",
+                    ImGui::TextColored(g_theme.text_muted, "Dinding (%s): Step %d / %d",
                                        b.quarry.tunnelDir.c_str(), b.quarry.tunnelStep, b.quarry.tunnelLength);
                 }
                 if (b.quarry.totalBlocks > 0) {
@@ -2161,8 +2213,8 @@ static void render_subtab_automation(UiState& ui, const BotSnapshot& b, const Ba
                     char pb[48]; std::snprintf(pb, sizeof(pb), "%d / %d blok", b.quarry.brokenCount, b.quarry.totalBlocks);
                     ImGui::ProgressBar(pct, ImVec2(-1, 20), pb);
                 }
-                const char* q_modes[] = { "Tunnel 3x2 (Cave)", "Area Box" };
-                ImGui::SetNextItemWidth(200);
+                const char* q_modes[] = { "Tunnel 3x3x1 (Shard Wall)", "Area Box 3x3x1 (Shard Wall)" };
+                ImGui::SetNextItemWidth(240);
                 ImGui::Combo("Mode##qm", &ui.quarry_mode, q_modes, 2);
                 ImGui::Spacing();
 
@@ -2172,13 +2224,10 @@ static void render_subtab_automation(UiState& ui, const BotSnapshot& b, const Ba
                     if (ImGui::BeginTable("##qt_dim", 3, ImGuiTableFlags_SizingStretchSame)) {
                         ImGui::TableNextRow();
                         ImGui::TableNextColumn(); ImGui::TextColored(g_theme.text_muted, "Panjang"); ImGui::SetNextItemWidth(-1); ImGui::InputInt("##qlen", &ui.quarry_tunnel_length, 0, 0);
-                        ImGui::TableNextColumn(); ImGui::TextColored(g_theme.text_muted, "Lebar"); ImGui::SetNextItemWidth(-1); ImGui::InputInt("##qwid", &ui.quarry_tunnel_width, 0, 0);
-                        ImGui::TableNextColumn(); ImGui::TextColored(g_theme.text_muted, "Tinggi"); ImGui::SetNextItemWidth(-1); ImGui::InputInt("##qhei", &ui.quarry_tunnel_height, 0, 0);
+                        ImGui::TableNextColumn(); ImGui::TextColored(g_theme.text_muted, "Lebar (def 3)"); ImGui::SetNextItemWidth(-1); ImGui::InputInt("##qwid", &ui.quarry_tunnel_width, 0, 0);
+                        ImGui::TableNextColumn(); ImGui::TextColored(g_theme.text_muted, "Tinggi (def 3)"); ImGui::SetNextItemWidth(-1); ImGui::InputInt("##qhei", &ui.quarry_tunnel_height, 0, 0);
                         ImGui::EndTable();
                     }
-                    ImGui::Checkbox("Bridge Lubang##qbr", &ui.quarry_bridge_holes);
-                    ImGui::SameLine(0, 14);
-                    ImGui::Checkbox("Stop jika Lava##qlv", &ui.quarry_stop_lava);
                 } else {
                     if (ImGui::BeginTable("##q_xyz", 3, ImGuiTableFlags_SizingStretchSame)) {
                         ImGui::TableNextRow();
@@ -2192,6 +2241,11 @@ static void render_subtab_automation(UiState& ui, const BotSnapshot& b, const Ba
                         ImGui::EndTable();
                     }
                 }
+                ImGui::Checkbox("Shard Pickaxe 3x3x1##qsh", &ui.quarry_shard_pickaxe);
+                ImGui::SameLine(0, 12);
+                ImGui::Checkbox("Bridge Lubang##qbr", &ui.quarry_bridge_holes);
+                ImGui::SameLine(0, 12);
+                ImGui::Checkbox("Stop jika Lava##qlv", &ui.quarry_stop_lava);
                 ImGui::Spacing();
                 if (ImGui::BeginTable("##q_btns", 4, ImGuiTableFlags_SizingStretchProp)) {
                     ImGui::TableSetupColumn("##qb1", ImGuiTableColumnFlags_WidthStretch, 0.40f);
@@ -2200,17 +2254,18 @@ static void render_subtab_automation(UiState& ui, const BotSnapshot& b, const Ba
                     ImGui::TableSetupColumn("##qb4", ImGuiTableColumnFlags_WidthStretch, 0.20f);
                     ImGui::TableNextRow();
                     ImGui::TableNextColumn();
-                    if (AccentButton(ui.quarry_mode == 0 ? (FA_PLAY "  Mulai Tunnel") : (FA_PLAY "  Mulai Area"), ImVec2(-1, 30))) {
+                    if (AccentButton(ui.quarry_mode == 0 ? (FA_PLAY "  Mulai Tunnel 3x3x1") : (FA_PLAY "  Mulai Area 3x3x1"), ImVec2(-1, 30))) {
                         auto p = mini_json::Value::make_obj();
+                        p.obj["shardPickaxe"] = mini_json::Value::make_bool(ui.quarry_shard_pickaxe);
+                        p.obj["bridgeHoles"] = mini_json::Value::make_bool(ui.quarry_bridge_holes);
+                        p.obj["stopOnLava"] = mini_json::Value::make_bool(ui.quarry_stop_lava);
                         if (ui.quarry_mode == 0) {
                             const char* dirs[] = { "facing", "north", "south", "east", "west" };
                             p.obj["mode"] = mini_json::Value::make_str("tunnel");
                             p.obj["dir"] = mini_json::Value::make_str(dirs[std::clamp(ui.quarry_tunnel_dir, 0, 4)]);
                             p.obj["length"] = mini_json::Value::make_num(std::max(1, ui.quarry_tunnel_length));
-                            p.obj["width"] = mini_json::Value::make_num(std::clamp(ui.quarry_tunnel_width, 1, 7));
-                            p.obj["height"] = mini_json::Value::make_num(std::clamp(ui.quarry_tunnel_height, 1, 5));
-                            p.obj["bridgeHoles"] = mini_json::Value::make_bool(ui.quarry_bridge_holes);
-                            p.obj["stopOnLava"] = mini_json::Value::make_bool(ui.quarry_stop_lava);
+                            p.obj["width"] = mini_json::Value::make_num(std::clamp(ui.quarry_tunnel_width, 1, 9));
+                            p.obj["height"] = mini_json::Value::make_num(std::clamp(ui.quarry_tunnel_height, 1, 6));
                         } else {
                             p.obj["mode"] = mini_json::Value::make_str("area");
                             p.obj["x1"] = mini_json::Value::make_num(ui.quarry_x1);

@@ -2,7 +2,7 @@
 
 const assert = require('assert')
 const { parseMcText, stripMcFormatting, extractItemDisplay, normalizeBedrockItemName } = require('../lib/mcText')
-const { QuarryMiner, resolveTunnelAxis, planTunnelSlices } = require('../lib/quarryMiner')
+const { QuarryMiner, resolveTunnelAxis, planTunnelSlices, planAreaWallPanels } = require('../lib/quarryMiner')
 const { WorldTracker } = require('../lib/worldTracker')
 const { Bot } = require('../lib/botManager')
 
@@ -129,22 +129,26 @@ console.log('=== Offline Test Suite: mcText + QuarryMiner 3x2 + Player Dedup + W
   console.log('✓ Dynamic WorldSlice (up to 321x321), unlimited Y offset, 2500-chunk WorldTracker eviction')
 }
 
-// 5. QuarryMiner offline 3x2 Cave Tunnel geometry & 3D aiming verification (NO LIVE BOT)
+// 5. QuarryMiner offline 3x3x1 Vertical Wall (Shard Pickaxe) Tunnel & Area planning + 3D aiming
 {
   assert.deepStrictEqual(resolveTunnelAxis('facing', 180), { dir: 'north', fx: 0, fz: -1 })
   assert.deepStrictEqual(resolveTunnelAxis('facing', -90), { dir: 'east', fx: 1, fz: 0 })
 
   const slices = planTunnelSlices({
     startX: 10, startY: -40, startZ: 20,
-    fx: 0, fz: -1, length: 3, width: 3, height: 2
+    fx: 0, fz: -1, length: 3, width: 3, height: 3, shardPickaxe: true
   })
   assert.strictEqual(slices.length, 3)
   assert.deepStrictEqual(slices[0].center, { x: 10, y: -40, z: 19 })
-  assert.strictEqual(slices[0].blocks.length, 6)
-  // First block in slice must be top-center (dy=1, lat=0)
+  assert.strictEqual(slices[0].blocks.length, 9, '3x3x1 vertical wall must have 9 blocks')
+  assert.strictEqual(slices[0].panelCenters.length, 1, '3x3x1 wall needs only 1 Shard Pickaxe center break')
+  // First block in slice must be exact center of 3x3x1 wall (dy=1, lat=0)
   assert.deepStrictEqual({ x: slices[0].blocks[0].x, y: slices[0].blocks[0].y, z: slices[0].blocks[0].z }, { x: 10, y: -39, z: 19 })
-  // Second half must be bottom row (dy=0)
-  assert.strictEqual(slices[0].blocks[3].y, -40)
+
+  // Area Box 6x6x6 (216 blocks) -> 2 Y-bands (3 tall) x 2 lanes (3 wide) x 6 depth = 24 vertical 3x3x1 wall panels
+  const areaPanels = planAreaWallPanels({ minX: 0, maxX: 5, minY: 10, maxY: 15, minZ: 0, maxZ: 5 })
+  assert.strictEqual(areaPanels.length, 24, '6x6x6 area should plan into 24 vertical 3x3x1 wall panels')
+  assert.strictEqual(areaPanels[0].blocks.length, 9)
 
   // Check _aimAtBlock sets non-zero pitch when aiming above eye level
   const mockBot = {
@@ -157,7 +161,7 @@ console.log('=== Offline Test Suite: mcText + QuarryMiner 3x2 + Player Dedup + W
   const qm = new QuarryMiner(mockBot, null)
   qm._aimAtBlock(10, -38, 19)
   assert.ok(mockBot.pitch < -25, `Expected upward pitch < -25 deg when mining overhead block, got ${mockBot.pitch}`)
-  console.log('✓ QuarryMiner 3x2 cave tunnel planning & real 3D look aiming')
+  console.log('✓ QuarryMiner 3x3x1 vertical Shard Pickaxe tunnel & area planning + 3D aiming')
 }
 
 // 6. Farm entity index O(1) lookup, untrack & cap
@@ -303,6 +307,20 @@ console.log('=== Offline Test Suite: mcText + QuarryMiner 3x2 + Player Dedup + W
   for (let y = 8; y < 16; y++) for (let x = 8; x < 16; x++) if (steveRaw[(y * 64 + x) * 4 + 3] === 255) faceAlpha++
   assert.strictEqual(faceAlpha, 64, 'Classic Steve fallback must have full 64/64 opaque face pixels')
   console.log('✓ Non-occluding slabs (zero see-through) + smooth_stone full cube + Real-Time Player Skin Store')
+}
+
+// 9. Friend List matching (case-insensitive + Geyser dot prefix) & 128-block tall 3D volume
+{
+  const b = new Bot('t_fr', { username: 'Isan8', host: 'localhost', port: 19132 })
+  b.safety.whitelist = ['TemanGeyser']
+  assert.strictEqual(b.isFriend('temangeyser'), true)
+  assert.strictEqual(b.isFriend('.TemanGeyser'), true, 'Geyser dot-prefixed friend name must be recognized as friend')
+  assert.strictEqual(b.isFriend('RandomStranger99'), false)
+
+  const wt = new WorldTracker('1.26.60')
+  const vol128 = wt.getBlockVolume3D(0, 64, 0, 16, 48, 80, null)
+  assert.strictEqual(vol128.maxY - vol128.minY, 128, '3D map vertical span must support 128 blocks (yBelow=48 + yAbove=80)')
+  console.log('✓ Friend List (.Geyser prefix matching) + 128-block tall 3D map span')
 }
 
 console.log('ALL OFFLINE ASSERTIONS PASSED!')
