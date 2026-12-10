@@ -288,10 +288,20 @@ console.log('=== Offline Test Suite: mcText + QuarryMiner 3x2 + Player Dedup + W
   assert.strictEqual(Buffer.from(s1.rgbaB64, 'base64').length, 64 * 64 * 4)
 
   // Live skin change via UUID only (player_skin packet)
-  const updatedBuf = Buffer.alloc(64 * 64 * 4, 0x44)
+  const updatedBuf = Buffer.alloc(64 * 64 * 4, 0xFF)
   bot._storePlayerSkin('', '1111-2222-3333', { skin_data: { width: 64, height: 64, data: updatedBuf } })
   const s2 = bot.getPlayerSkin('Alice')
   assert.ok(s2 && s2.hash !== s1.hash, 'Real-time skin change via UUID must update hash for username lookup')
+
+  // Persona 256x256 custom-geometry skin must fall back cleanly to Classic Steve 64x64 (not garbled face!)
+  const personaBuf = Buffer.alloc(256 * 256 * 4, 0x00)
+  bot._storePlayerSkin('PersonaBot', '9999-8888', { persona: true, skin_data: { width: 256, height: 256, data: personaBuf } })
+  const sP = bot.getPlayerSkin('PersonaBot')
+  assert.ok(sP && sP.hash.startsWith('steve_'), 'Persona 256x256 skin must use clean Classic Steve 64x64 fallback')
+  const steveRaw = Buffer.from(sP.rgbaB64, 'base64')
+  let faceAlpha = 0
+  for (let y = 8; y < 16; y++) for (let x = 8; x < 16; x++) if (steveRaw[(y * 64 + x) * 4 + 3] === 255) faceAlpha++
+  assert.strictEqual(faceAlpha, 64, 'Classic Steve fallback must have full 64/64 opaque face pixels')
   console.log('✓ Non-occluding slabs (zero see-through) + smooth_stone full cube + Real-Time Player Skin Store')
 }
 

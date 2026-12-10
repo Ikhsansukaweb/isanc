@@ -834,7 +834,7 @@ static void render_subtab_world(UiState& ui, const BotSnapshot& b, const Backend
 
             // Hint bar ringkas
             ImGui::TextColored(g_theme.text_muted,
-                "Kamera: W/A/S/D atau Panah = Maju/Mundur/Geser | Space/C = Naik/Turun | Scroll = Zoom | Drag Kiri = Pan | Drag Kanan = Orbit | Klik Kiri = Walk-To | Shift+Drag = Box");
+                "Kamera: W/A/S/D atau Panah = Maju/Mundur/Geser | Space/Shift = Naik/Turun | Ctrl = Cepat | Scroll = Zoom | Drag Kiri = Pan | Drag Kanan = Orbit | Shift+Drag = Box");
 
             ImVec2 p0 = ImGui::GetCursorScreenPos();
             ImVec2 sz = ImGui::GetContentRegionAvail();
@@ -883,17 +883,19 @@ static void render_subtab_world(UiState& ui, const BotSnapshot& b, const Backend
                     ui.world3d_yaw = std::fmod(ui.world3d_yaw - d.x * 0.45f + 360.0f, 360.0f);
                     ui.world3d_pitch = std::clamp(ui.world3d_pitch + d.y * 0.38f, 12.0f, 89.0f);
                 }
-                // Keyboard camera fly/move (W/A/S/D, panah, Space/C, Z/X, Q/E, F, T, R)
+                // Keyboard camera fly/move (W/A/S/D, panah, Space=Naik, Shift/C=Turun, Ctrl=Cepat, Z/X, Q/E, F, T, R)
                 if (!io.WantTextInput) {
                     float dt = std::clamp(io.DeltaTime, 0.004f, 0.05f);
-                    float spd = std::max(12.0f, ui.world3d_zoom * 0.95f) * (io.KeyShift ? 2.2f : 1.0f) * dt;
+                    float spd = std::max(12.0f, ui.world3d_zoom * 0.95f) * (io.KeyCtrl ? 2.2f : 1.0f) * dt;
                     float mf = 0.0f, mr = 0.0f, mu = 0.0f;
                     if (ImGui::IsKeyDown(ImGuiKey_W) || ImGui::IsKeyDown(ImGuiKey_UpArrow)) mf += spd;
                     if (ImGui::IsKeyDown(ImGuiKey_S) || ImGui::IsKeyDown(ImGuiKey_DownArrow)) mf -= spd;
                     if (ImGui::IsKeyDown(ImGuiKey_D) || ImGui::IsKeyDown(ImGuiKey_RightArrow)) mr += spd;
                     if (ImGui::IsKeyDown(ImGuiKey_A) || ImGui::IsKeyDown(ImGuiKey_LeftArrow)) mr -= spd;
                     if (ImGui::IsKeyDown(ImGuiKey_Space) || ImGui::IsKeyDown(ImGuiKey_PageUp)) mu += spd * 0.65f;
-                    if (ImGui::IsKeyDown(ImGuiKey_C) || ImGui::IsKeyDown(ImGuiKey_PageDown)) mu -= spd * 0.65f;
+                    bool shiftDown = (ImGui::IsKeyDown(ImGuiKey_LeftShift) || ImGui::IsKeyDown(ImGuiKey_RightShift))
+                                     && !ImGui::IsMouseDown(ImGuiMouseButton_Left) && !ui.world3d_selecting;
+                    if (shiftDown || ImGui::IsKeyDown(ImGuiKey_C) || ImGui::IsKeyDown(ImGuiKey_PageDown)) mu -= spd * 0.65f;
                     if (mf != 0.0f || mr != 0.0f || mu != 0.0f) move_camera_dir(mf, mr, mu);
 
                     if (ImGui::IsKeyDown(ImGuiKey_Z)) ui.world3d_zoom = std::clamp(ui.world3d_zoom * (1.0f - 1.4f * dt), 3.0f, 180.0f);
