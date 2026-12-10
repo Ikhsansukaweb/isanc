@@ -761,8 +761,13 @@ static void render_subtab_world(UiState& ui, const BotSnapshot& b, const Backend
             ImGui::PushStyleColor(ImGuiCol_Text, act ? ImVec4(0.05f, 0.07f, 0.10f, 1.0f) : g_theme.text_muted);
             if (ImGui::Button(lbl, ImVec2(0, 26))) {
                 ui.world_view_mode = modeId;
-                if (modeId == 0 && ui.world3d_pitch > 78.0f) ui.world3d_pitch = 48.0f;
-                if (modeId == 1 && ui.world3d_pitch > 75.0f) ui.world3d_pitch = 38.0f;
+                if (modeId == 0) {
+                    ui.world3d_pitch = std::clamp(ui.world3d_pitch, 12.0f, 78.0f);
+                } else if (modeId == 1) {
+                    // Masuk Free 3D: mulai di posisi nyaman dekat bot tanpa zoom aneh
+                    ui.world3d_pitch = std::clamp(ui.world3d_pitch, -45.0f, 45.0f);
+                    if (ui.world3d_pitch > 40.0f) ui.world3d_pitch = 22.0f;
+                }
             }
             ImGui::PopStyleColor(2);
         };
@@ -821,8 +826,13 @@ static void render_subtab_world(UiState& ui, const BotSnapshot& b, const Backend
             }
 
             // Hint bar ringkas
-            ImGui::TextColored(g_theme.text_muted,
-                "Kamera: W/A/S/D atau Panah = Maju/Mundur/Geser | Space/Shift = Naik/Turun | Ctrl = Cepat | Scroll = Zoom | Drag Kiri = Pan | Drag Kanan = Orbit | Shift+Drag = Box");
+            if (isFree3D) {
+                ImGui::TextColored(g_theme.text_muted,
+                    "Freecam 3D: W/A/S/D = Terbang | Space/Shift = Naik/Turun | Ctrl = Cepat | Drag Kiri/Kanan = Lihat Sekitar | F = Kembali ke Bot | Shift+Drag = Box");
+            } else {
+                ImGui::TextColored(g_theme.text_muted,
+                    "Kamera: W/A/S/D atau Panah = Maju/Mundur/Geser | Space/Shift = Naik/Turun | Ctrl = Cepat | Scroll = Zoom | Drag Kiri = Pan | Drag Kanan = Orbit | Shift+Drag = Box");
+            }
 
             ImVec2 p0 = ImGui::GetCursorScreenPos();
             ImVec2 sz = ImGui::GetContentRegionAvail();
@@ -848,7 +858,20 @@ static void render_subtab_world(UiState& ui, const BotSnapshot& b, const Backend
             cam.showGrid = ui.world3d_show_grid;
 
             ImGuiIO& io = ImGui::GetIO();
+            auto detach_freecam_from_bot = [&]() {
+                if (isFree3D && ui.world3d_follow_bot) {
+                    // Bake current 7.5-block chase eye into panX/panY/panZ so transition to free-fly has ZERO jump!
+                    float yr = ui.world3d_yaw * 3.14159265f / 180.0f;
+                    float pr = std::clamp(ui.world3d_pitch, -85.0f, 85.0f) * 3.14159265f / 180.0f;
+                    float cp = std::cos(pr), sp = std::sin(pr);
+                    ui.world3d_pan_x = (w3.valid ? w3.botX : 0.0f) + ui.world3d_pan_x + std::sin(yr) * cp * 7.5f;
+                    ui.world3d_pan_y = (w3.valid ? w3.botY : 0.0f) + ui.world3d_pan_y + sp * 7.5f;
+                    ui.world3d_pan_z = (w3.valid ? w3.botZ : 0.0f) + ui.world3d_pan_z + std::cos(yr) * cp * 7.5f;
+                    ui.world3d_follow_bot = false;
+                }
+            };
             auto move_camera_dir = [&](float fwdAmt, float rightAmt, float upAmt) {
+                detach_freecam_from_bot();
                 float effYaw = isTop2D ? 0.0f : ui.world3d_yaw;
                 float yr = effYaw * 3.14159265f / 180.0f;
                 // Camera horizontal forward = (-sin(yaw), -cos(yaw)), right = (cos(yaw), -sin(yaw))
@@ -861,33 +884,39 @@ static void render_subtab_world(UiState& ui, const BotSnapshot& b, const Backend
             };
 
             if (hovered) {
-                // Smooth scroll zoom (3 blok sangat dekat s/d 180 blok full map!)
-                if (io.MouseWheel != 0.0f) {
+                // Smooth scroll zoom (hanya untuk 3D Isometrik & 2D Top-Down; Freecam 3D tanpa zoom!)
+                if (!isFree3D && io.MouseWheel != 0.0f) {
                     ui.world3d_zoom = std::clamp(ui.world3d_zoom * (io.MouseWheel > 0 ? 0.85f : 1.17f), 3.0f, 180.0f);
                 }
-                // Right-drag or Middle-drag: smooth 3D orbit (Yaw + Pitch!)
+                // Right-drag or Middle-drag: smooth look/orbit (Yaw + Pitch!)
                 if (!isTop2D && (ImGui::IsMouseDragging(ImGuiMouseButton_Right) || ImGui::IsMouseDragging(ImGuiMouseButton_Middle))) {
                     ImVec2 d = io.MouseDelta;
-                    ui.world3d_yaw = std::fmod(ui.world3d_yaw - d.x * 0.45f + 360.0f, 360.0f);
-                    ui.world3d_pitch = std::clamp(ui.world3d_pitch + d.y * 0.38f, 12.0f, 89.0f);
+                    float sens = isFree3D ? 0.30f : 0.45f;
+                    ui.world3d_yaw = std::fmod(ui.world3d_yaw - d.x * sens + 360.0f, 360.0f);
+                    float minP = isFree3D ? -85.0f : 12.0f;
+                    float maxP = isFree3D ? 85.0f : 89.0f;
+                    ui.world3d_pitch = std::clamp(ui.world3d_pitch + d.y * (isFree3D ? 0.28f : 0.38f), minP, maxP);
                 }
-                // Keyboard camera fly/move (W/A/S/D, panah, Space=Naik, Shift/C=Turun, Ctrl=Cepat, Z/X, Q/E, F, T, R)
+                // Keyboard camera fly/move (W/A/S/D, panah, Space=Naik, Shift/C=Turun, Ctrl=Cepat, Q/E, F, T, R)
                 if (!io.WantTextInput) {
                     float dt = std::clamp(io.DeltaTime, 0.004f, 0.05f);
-                    float spd = std::max(12.0f, ui.world3d_zoom * 0.95f) * (io.KeyCtrl ? 2.2f : 1.0f) * dt;
+                    float baseSpd = isFree3D ? 15.0f : std::max(12.0f, ui.world3d_zoom * 0.95f);
+                    float spd = baseSpd * (io.KeyCtrl ? 2.2f : 1.0f) * dt;
                     float mf = 0.0f, mr = 0.0f, mu = 0.0f;
                     if (ImGui::IsKeyDown(ImGuiKey_W) || ImGui::IsKeyDown(ImGuiKey_UpArrow)) mf += spd;
                     if (ImGui::IsKeyDown(ImGuiKey_S) || ImGui::IsKeyDown(ImGuiKey_DownArrow)) mf -= spd;
                     if (ImGui::IsKeyDown(ImGuiKey_D) || ImGui::IsKeyDown(ImGuiKey_RightArrow)) mr += spd;
                     if (ImGui::IsKeyDown(ImGuiKey_A) || ImGui::IsKeyDown(ImGuiKey_LeftArrow)) mr -= spd;
-                    if (ImGui::IsKeyDown(ImGuiKey_Space) || ImGui::IsKeyDown(ImGuiKey_PageUp)) mu += spd * 0.65f;
+                    if (ImGui::IsKeyDown(ImGuiKey_Space) || ImGui::IsKeyDown(ImGuiKey_PageUp)) mu += spd * (isFree3D ? 0.85f : 0.65f);
                     bool shiftDown = (ImGui::IsKeyDown(ImGuiKey_LeftShift) || ImGui::IsKeyDown(ImGuiKey_RightShift))
                                      && !ImGui::IsMouseDown(ImGuiMouseButton_Left) && !ui.world3d_selecting;
-                    if (shiftDown || ImGui::IsKeyDown(ImGuiKey_C) || ImGui::IsKeyDown(ImGuiKey_PageDown)) mu -= spd * 0.65f;
+                    if (shiftDown || ImGui::IsKeyDown(ImGuiKey_C) || ImGui::IsKeyDown(ImGuiKey_PageDown)) mu -= spd * (isFree3D ? 0.85f : 0.65f);
                     if (mf != 0.0f || mr != 0.0f || mu != 0.0f) move_camera_dir(mf, mr, mu);
 
-                    if (ImGui::IsKeyDown(ImGuiKey_Z)) ui.world3d_zoom = std::clamp(ui.world3d_zoom * (1.0f - 1.4f * dt), 3.0f, 180.0f);
-                    if (ImGui::IsKeyDown(ImGuiKey_X)) ui.world3d_zoom = std::clamp(ui.world3d_zoom * (1.0f + 1.4f * dt), 3.0f, 180.0f);
+                    if (!isFree3D) {
+                        if (ImGui::IsKeyDown(ImGuiKey_Z)) ui.world3d_zoom = std::clamp(ui.world3d_zoom * (1.0f - 1.4f * dt), 3.0f, 180.0f);
+                        if (ImGui::IsKeyDown(ImGuiKey_X)) ui.world3d_zoom = std::clamp(ui.world3d_zoom * (1.0f + 1.4f * dt), 3.0f, 180.0f);
+                    }
 
                     if (!isTop2D && ImGui::IsKeyPressed(ImGuiKey_Q)) ui.world3d_yaw = std::fmod(ui.world3d_yaw - 90.0f + 360.0f, 360.0f);
                     if (!isTop2D && ImGui::IsKeyPressed(ImGuiKey_E)) ui.world3d_yaw = std::fmod(ui.world3d_yaw + 90.0f, 360.0f);
@@ -961,20 +990,26 @@ static void render_subtab_world(UiState& ui, const BotSnapshot& b, const Backend
                 } else if (ui.world3d_selecting && !ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
                     ui.world3d_selecting = false;
                 } else if (!io.KeyShift && ImGui::IsMouseDragging(ImGuiMouseButton_Left, 4.0f)) {
-                    // Left-drag: smooth ground-plane pan!
                     ImVec2 d = io.MouseDelta;
-                    float effYaw = isTop2D ? 0.0f : ui.world3d_yaw;
-                    float yawRad = effYaw * 3.14159265f / 180.0f;
-                    float scale = (ui.world3d_zoom * 2.0f) / std::max(1.0f, sz.y);
-                    float rightX = std::cos(yawRad);
-                    float rightZ = -std::sin(yawRad);
-                    float fwdX = -std::sin(yawRad);
-                    float fwdZ = -std::cos(yawRad);
-                    float effPitch = isTop2D ? 89.5f : ui.world3d_pitch;
-                    float pitchScale = 1.0f / std::max(0.28f, std::sin(effPitch * 3.14159265f / 180.0f));
-                    ui.world3d_pan_x += (-d.x * rightX + d.y * fwdX * pitchScale) * scale;
-                    ui.world3d_pan_z += (-d.x * rightZ + d.y * fwdZ * pitchScale) * scale;
-                    ui.world3d_follow_bot = false;
+                    if (isFree3D) {
+                        // Di Freecam 3D: drag kiri = lihat sekeliling dengan mulus (tanpa geser tanah aneh!)
+                        ui.world3d_yaw = std::fmod(ui.world3d_yaw - d.x * 0.30f + 360.0f, 360.0f);
+                        ui.world3d_pitch = std::clamp(ui.world3d_pitch + d.y * 0.28f, -85.0f, 85.0f);
+                    } else {
+                        // Left-drag: smooth ground-plane pan!
+                        float effYaw = isTop2D ? 0.0f : ui.world3d_yaw;
+                        float yawRad = effYaw * 3.14159265f / 180.0f;
+                        float scale = (ui.world3d_zoom * 2.0f) / std::max(1.0f, sz.y);
+                        float rightX = std::cos(yawRad);
+                        float rightZ = -std::sin(yawRad);
+                        float fwdX = -std::sin(yawRad);
+                        float fwdZ = -std::cos(yawRad);
+                        float effPitch = isTop2D ? 89.5f : ui.world3d_pitch;
+                        float pitchScale = 1.0f / std::max(0.28f, std::sin(effPitch * 3.14159265f / 180.0f));
+                        ui.world3d_pan_x += (-d.x * rightX + d.y * fwdX * pitchScale) * scale;
+                        ui.world3d_pan_z += (-d.x * rightZ + d.y * fwdZ * pitchScale) * scale;
+                        ui.world3d_follow_bot = false;
+                    }
                 } else if (!io.KeyShift && ImGui::IsMouseReleased(ImGuiMouseButton_Left)) {
                     ImVec2 drag_d = ImGui::GetMouseDragDelta(ImGuiMouseButton_Left);
                     if (std::hypot(drag_d.x, drag_d.y) < 4.0f && hoverHit.hit) {
@@ -1234,7 +1269,7 @@ static void render_subtab_world(UiState& ui, const BotSnapshot& b, const Backend
                 ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 8.0f);
                 if (ImGui::BeginChild("##w3campad", ImVec2(padW, padH), ImGuiChildFlags_Borders, ImGuiWindowFlags_NoScrollbar)) {
                     float dt = std::clamp(io.DeltaTime, 0.004f, 0.05f);
-                    float step = std::max(14.0f, ui.world3d_zoom * 0.95f) * dt;
+                    float step = (isFree3D ? 15.0f : std::max(14.0f, ui.world3d_zoom * 0.95f)) * dt;
                     auto hold_btn = [&](const char* lbl, float w) -> bool {
                         ImGui::Button(lbl, ImVec2(w, 22));
                         return ImGui::IsItemActive();
@@ -1243,18 +1278,22 @@ static void render_subtab_world(UiState& ui, const BotSnapshot& b, const Backend
                     ImGui::SetCursorPos(ImVec2(8, 7));
                     if (hold_btn("Maju (W)##cw", 90)) move_camera_dir(step, 0, 0);
                     ImGui::SameLine(0, 6);
-                    if (hold_btn("Naik##cu", 42)) move_camera_dir(0, 0, step * 0.6f);
-                    ImGui::SameLine(0, 4);
-                    if (hold_btn("Z+##czi", 42)) ui.world3d_zoom = std::clamp(ui.world3d_zoom * (1.0f - 1.4f * dt), 3.0f, 180.0f);
+                    if (hold_btn("Naik##cu", isFree3D ? 88.0f : 42.0f)) move_camera_dir(0, 0, step * (isFree3D ? 0.85f : 0.6f));
+                    if (!isFree3D) {
+                        ImGui::SameLine(0, 4);
+                        if (hold_btn("Z+##czi", 42)) ui.world3d_zoom = std::clamp(ui.world3d_zoom * (1.0f - 1.4f * dt), 3.0f, 180.0f);
+                    }
 
                     ImGui::SetCursorPos(ImVec2(8, 33));
                     if (hold_btn("Kiri##cl", 43)) move_camera_dir(0, -step, 0);
                     ImGui::SameLine(0, 4);
                     if (hold_btn("Kanan##cr", 43)) move_camera_dir(0, step, 0);
                     ImGui::SameLine(0, 6);
-                    if (hold_btn("Turun##cd", 42)) move_camera_dir(0, 0, -step * 0.6f);
-                    ImGui::SameLine(0, 4);
-                    if (hold_btn("Z-##czo", 42)) ui.world3d_zoom = std::clamp(ui.world3d_zoom * (1.0f + 1.4f * dt), 3.0f, 180.0f);
+                    if (hold_btn("Turun##cd", isFree3D ? 88.0f : 42.0f)) move_camera_dir(0, 0, -step * (isFree3D ? 0.85f : 0.6f));
+                    if (!isFree3D) {
+                        ImGui::SameLine(0, 4);
+                        if (hold_btn("Z-##czo", 42)) ui.world3d_zoom = std::clamp(ui.world3d_zoom * (1.0f + 1.4f * dt), 3.0f, 180.0f);
+                    }
 
                     ImGui::SetCursorPos(ImVec2(8, 59));
                     if (hold_btn("Mundur (S)##cs", 90)) move_camera_dir(-step, 0, 0);
@@ -1267,7 +1306,7 @@ static void render_subtab_world(UiState& ui, const BotSnapshot& b, const Backend
                     if (!isTop2D) {
                         ImGui::SetCursorPos(ImVec2(8, 88));
                         ImGui::SetNextItemWidth(188);
-                        ImGui::SliderFloat("##w3tilt", &ui.world3d_pitch, 12.0f, 89.0f, "Tilt %.0f°");
+                        ImGui::SliderFloat("##w3tilt", &ui.world3d_pitch, isFree3D ? -85.0f : 12.0f, isFree3D ? 85.0f : 89.0f, "Tilt %.0f°");
                     }
                 }
                 ImGui::EndChild();

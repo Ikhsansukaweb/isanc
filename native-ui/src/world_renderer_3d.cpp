@@ -1144,8 +1144,9 @@ void WorldRenderer3D::computeMatrices(
     float outCenter[3]
 ) const {
     float aspect = (height > 0) ? (static_cast<float>(width) / static_cast<float>(height)) : 1.0f;
+    bool usePersp = (cam.perspective && !cam.topDown2D);
     float yawDeg = cam.topDown2D ? 0.0f : cam.yawDeg;
-    float pitchDeg = cam.topDown2D ? 89.5f : std::clamp(cam.pitchDeg, 10.0f, 89.5f);
+    float pitchDeg = cam.topDown2D ? 89.5f : (usePersp ? std::clamp(cam.pitchDeg, -85.0f, 85.0f) : std::clamp(cam.pitchDeg, 10.0f, 89.5f));
     float yaw = yawDeg * 3.14159265f / 180.0f;
     float pitch = pitchDeg * 3.14159265f / 180.0f;
 
@@ -1180,14 +1181,14 @@ void WorldRenderer3D::computeMatrices(
     outUp[2] = outRight[0] * outFwd[1] - outRight[1] * outFwd[0];
 
     float cx = (cam.followBot ? snap.botX : 0.0f) + cam.panX;
-    float cyPos = (cam.followBot ? snap.botY : 0.0f) + cam.panY;
+    float cyPos = (cam.followBot ? snap.botY : 0.0f) + cam.panY + (usePersp ? 1.8f : 0.0f);
     float cz = (cam.followBot ? snap.botZ : 0.0f) + cam.panZ;
     outCenter[0] = cx;
     outCenter[1] = cyPos;
     outCenter[2] = cz;
 
-    bool usePersp = (cam.perspective && !cam.topDown2D);
-    float dist = usePersp ? std::clamp(cam.zoom * 1.45f, 4.0f, 280.0f) : 340.0f;
+    // Free 3D = true Minecraft Spectator Freecam (no orbit zoom! eye right at position, or fixed 7.5-block chase if Follow ON)
+    float dist = usePersp ? (cam.followBot ? 7.5f : 0.0f) : 340.0f;
     float ex = cx + eyeDir[0] * dist;
     float ey = cyPos + eyeDir[1] * dist;
     float ez = cz + eyeDir[2] * dist;
@@ -1571,7 +1572,7 @@ World3DVoxelHit WorldRenderer3D::raycast(
     float ox = 0.0f, oy = 0.0f, oz = 0.0f;
     float rdx = fwd[0], rdy = fwd[1], rdz = fwd[2];
     if (cam.perspective && !cam.topDown2D) {
-        float dist = std::clamp(cam.zoom * 1.45f, 4.0f, 280.0f);
+        float dist = cam.followBot ? 7.5f : 0.0f;
         ox = center[0] - fwd[0] * dist;
         oy = center[1] - fwd[1] * dist;
         oz = center[2] - fwd[2] * dist;
@@ -1647,7 +1648,7 @@ bool WorldRenderer3D::raycastGroundPlane(
     float ox = 0.0f, oy = 0.0f, oz = 0.0f;
     float rdx = fwd[0], rdy = fwd[1], rdz = fwd[2];
     if (cam.perspective && !cam.topDown2D) {
-        float dist = std::clamp(cam.zoom * 1.45f, 4.0f, 280.0f);
+        float dist = cam.followBot ? 7.5f : 0.0f;
         ox = center[0] - fwd[0] * dist;
         oy = center[1] - fwd[1] * dist;
         oz = center[2] - fwd[2] * dist;
