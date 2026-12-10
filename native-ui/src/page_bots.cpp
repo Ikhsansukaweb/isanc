@@ -280,7 +280,7 @@ static bool draw_vec_icon_tile(const char* id, VecGlyph glyph, const char* toolt
     return clicked;
 }
 
-static bool draw_inventory_slot_box(UiState& ui, const char* id, const InvSlot& sl, ImVec2 size, bool highlighted) {
+static bool draw_inventory_slot_box(UiState& ui, const char* id, const InvSlot& sl, ImVec2 size, bool highlighted, const char* empty_label = nullptr) {
     ImVec2 p = ImGui::GetCursorScreenPos();
     bool clicked = ImGui::InvisibleButton(id, size);
     bool hovered = ImGui::IsItemHovered();
@@ -302,6 +302,13 @@ static bool draw_inventory_slot_box(UiState& ui, const char* id, const InvSlot& 
 
     if (sl.empty) {
         dl->AddRect(ImVec2(p.x + 2, p.y + 2), ImVec2(p_max.x - 2, p_max.y - 2), IM_COL32(255, 255, 255, 10), rad - 1.5f);
+        if (empty_label && empty_label[0]) {
+            ImFont* f = g_fonts.regular ? g_fonts.regular : ImGui::GetFont();
+            ImVec2 ts = f->CalcTextSizeA(11.0f, size.x - 6.0f, 0.0f, empty_label);
+            dl->AddText(f, 11.0f,
+                        ImVec2(p.x + (size.x - ts.x) * 0.5f, p.y + (size.y - ts.y) * 0.5f),
+                        IM_COL32(150, 165, 190, 120), empty_label);
+        }
     } else {
         dl->AddLine(ImVec2(p.x + 8, p.y + 2), ImVec2(p_max.x - 8, p.y + 2), IM_COL32(255, 255, 255, 36), 1.5f);
 
@@ -746,27 +753,8 @@ static void render_subtab_main(UiState& ui, const BotSnapshot& b, const BackendS
 }
 
 static void render_subtab_world(UiState& ui, const BotSnapshot& b, const BackendSnapshot& snap) {
-    float avail_w = ImGui::GetContentRegionAvail().x;
-    float half_w = (avail_w - 6.0f) * 0.5f;
-
-    auto wtab = [&](const char* lbl, int idx) {
-        bool act = (ui.world_subtab == idx);
-        ImGui::PushStyleColor(ImGuiCol_Button, act ? g_theme.accent_dim : g_theme.bg_card);
-        ImGui::PushStyleColor(ImGuiCol_Text, act ? g_theme.text_primary : g_theme.text_muted);
-        if (ImGui::Button(lbl, ImVec2(half_w, 28))) ui.world_subtab = idx;
-        if (act) {
-            ImVec2 a = ImGui::GetItemRectMin(), m = ImGui::GetItemRectMax();
-            ImGui::GetWindowDrawList()->AddRectFilled(ImVec2(a.x, m.y - 2.0f), m, ImGui::GetColorU32(g_theme.accent));
-        }
-        ImGui::PopStyleColor(2);
-    };
-    wtab("Worldview (3D Factorio)", 0);
-    ImGui::SameLine(0, 6);
-    wtab("Containers / Chest GUI", 1);
-    ImGui::Spacing();
-
-    if (ui.world_subtab == 0) {
-        // Mode switcher: 3D Isometrik (Factorio), Free 3D (Perspektif), & 2D Top-Down (Tekstur Minecraft dari atas!)
+    // Mode switcher: 3D Isometrik (Factorio), Free 3D (Perspektif), & 2D Top-Down (Tekstur Minecraft dari atas!)
+    {
         auto mode_btn = [&](const char* lbl, int modeId) {
             bool act = (ui.world_view_mode == modeId);
             ImGui::PushStyleColor(ImGuiCol_Button, act ? g_theme.accent : g_theme.bg_card);
@@ -1287,48 +1275,6 @@ static void render_subtab_world(UiState& ui, const BotSnapshot& b, const Backend
                 ImGui::PopStyleColor(2);
             }
         }
-    } else {
-        // Containers Tab
-        if (BeginCard("##chest_ctrl", FA_BOX "  Container", ImGui::GetContentRegionAvail())) {
-            if (!b.containerOpen) {
-                if (AccentButton("Buka Chest / Block di Depan", ImVec2(220, 30))) {
-                    post_bot(b.id, "/container/open");
-                    ui.show_toast("Mencoba buka chest di depan...");
-                }
-                ImGui::Spacing();
-                ImGui::SetNextItemWidth(130); ImGui::InputInt("X##cx", &ui.chest_x, 0, 0); ImGui::SameLine(0, 8);
-                ImGui::SetNextItemWidth(130); ImGui::InputInt("Y##cy", &ui.chest_y, 0, 0); ImGui::SameLine(0, 8);
-                ImGui::SetNextItemWidth(130); ImGui::InputInt("Z##cz", &ui.chest_z, 0, 0); ImGui::SameLine(0, 10);
-                if (SubtleButton("Buka Koordinat", ImVec2(148, 0))) {
-                    auto p = mini_json::Value::make_obj();
-                    p.obj["x"] = mini_json::Value::make_num(ui.chest_x);
-                    p.obj["y"] = mini_json::Value::make_num(ui.chest_y);
-                    p.obj["z"] = mini_json::Value::make_num(ui.chest_z);
-                    post_bot(b.id, "/container/open", p);
-                }
-            } else {
-                ImGui::TextColored(g_theme.online, "Container terbuka: %s (%zu slot)",
-                                   b.containerType.empty() ? "chest" : b.containerType.c_str(),
-                                   b.containerSlots.size());
-                ImGui::SameLine();
-                if (SubtleButton("Tutup Container")) post_bot(b.id, "/container/close");
-                ImGui::Spacing();
-
-                float cell_w = std::max(68.0f, (ImGui::GetContentRegionAvail().x - 48.0f) / 9.0f);
-                for (size_t i = 0; i < b.containerSlots.size(); ++i) {
-                    if (i % 9 != 0) ImGui::SameLine(0, 5);
-                    const auto& sl = b.containerSlots[i];
-                    char cid[32];
-                    std::snprintf(cid, sizeof(cid), "##cslot%zu", i);
-                    if (draw_inventory_slot_box(ui, cid, sl, ImVec2(cell_w, 56.0f), false)) {
-                        auto p = mini_json::Value::make_obj();
-                        p.obj["slot"] = mini_json::Value::make_num(static_cast<double>(i));
-                        post_bot(b.id, "/container/click", p);
-                    }
-                }
-            }
-        }
-        EndCard();
     }
 }
 
@@ -1539,7 +1485,12 @@ static void render_sign_and_form_banner(UiState& ui, const BotSnapshot& b) {
 }
 
 static void render_subtab_inventory(UiState& ui, const BotSnapshot& b) {
-    if (BeginCard("##inv_card", FA_BOX "  Inventory", ImGui::GetContentRegionAvail())) {
+    if (!ImGui::BeginChild("##inv_tab_scroll", ImGui::GetContentRegionAvail(), 0)) {
+        ImGui::EndChild();
+        return;
+    }
+
+    if (BeginCard("##inv_card", FA_BOX "  Inventory, Armor & Offhand", ImVec2(0, 0))) {
         if (AccentButton("Jual (/sell)")) {
             post_bot(b.id, "/sell");
             ui.show_toast("/sell dikirim");
@@ -1550,39 +1501,68 @@ static void render_subtab_inventory(UiState& ui, const BotSnapshot& b) {
         }
         if (ui.swap_selecting_dst) {
             ImGui::SameLine(0, 8);
-            ImGui::TextColored(g_theme.warning, "Pilih tujuan...");
+            ImGui::TextColored(g_theme.warning, "Pilih slot tujuan (Inventory / Armor / Offhand)...");
+        }
+
+        float cell_w = std::max(68.0f, (ImGui::GetContentRegionAvail().x - 48.0f) / 9.0f);
+
+        auto handle_slot_click = [&](const std::string& cont, int idx) {
+            if (ui.swap_selecting_dst) {
+                if (!(cont == ui.swap_src_container && idx == ui.swap_src_slot)) {
+                    auto p = mini_json::Value::make_obj();
+                    p.obj["sourceSlot"] = mini_json::Value::make_num(ui.swap_src_slot);
+                    p.obj["destSlot"] = mini_json::Value::make_num(idx);
+                    p.obj["sourceContainer"] = mini_json::Value::make_str(ui.swap_src_container);
+                    p.obj["destContainer"] = mini_json::Value::make_str(cont);
+                    post_bot(b.id, "/swap", p);
+                    ui.show_toast("Swap item dikirim");
+                }
+                ui.swap_selecting_dst = false;
+            } else {
+                ui.swap_src_slot = idx;
+                ui.swap_src_container = cont;
+                if (cont == "hotbar_and_inventory" && idx >= 0 && idx < 9) {
+                    auto p = mini_json::Value::make_obj();
+                    p.obj["slot"] = mini_json::Value::make_num(idx);
+                    post_bot(b.id, "/hotbar", p);
+                }
+            }
+        };
+
+        // Equipment row: 4 Armor Slots (Helm, Chest, Legs, Boots) + Offhand Slot
+        ImGui::Spacing();
+        ImGui::TextColored(g_theme.text_muted, "Armor & Offhand");
+        static const char* kArmorLabels[4] = { "Helm", "Chest", "Legs", "Boots" };
+        for (int a = 0; a < 4; ++a) {
+            if (a > 0) ImGui::SameLine(0, 5);
+            InvSlot sl = (static_cast<size_t>(a) < b.armor.size()) ? b.armor[a] : InvSlot{};
+            bool is_swap_src = (ui.swap_selecting_dst && ui.swap_src_container == "armor" && ui.swap_src_slot == a);
+            char id[32];
+            std::snprintf(id, sizeof(id), "##armor_slot_%d", a);
+            if (draw_inventory_slot_box(ui, id, sl, ImVec2(cell_w, 56.0f), is_swap_src, kArmorLabels[a])) {
+                handle_slot_click("armor", a);
+            }
+        }
+        ImGui::SameLine(0, 18);
+        {
+            bool is_swap_src = (ui.swap_selecting_dst && ui.swap_src_container == "offhand" && ui.swap_src_slot == 0);
+            if (draw_inventory_slot_box(ui, "##offhand_slot_0", b.offhand, ImVec2(cell_w, 56.0f), is_swap_src, "Offhand")) {
+                handle_slot_click("offhand", 0);
+            }
         }
 
         ImGui::Spacing();
         ImGui::TextColored(g_theme.text_muted, "Hotbar");
-        float cell_w = std::max(74.0f, (ImGui::GetContentRegionAvail().x - 48.0f) / 9.0f);
-
         auto draw_slot = [&](size_t idx) {
             InvSlot sl;
             if (idx < b.inventory.size()) sl = b.inventory[idx];
             bool active_hb = (static_cast<int>(idx) == b.selectedHotbarSlot);
-            bool is_swap_src = (ui.swap_selecting_dst && static_cast<int>(idx) == ui.swap_src_slot);
+            bool is_swap_src = (ui.swap_selecting_dst && ui.swap_src_container == "hotbar_and_inventory" && static_cast<int>(idx) == ui.swap_src_slot);
 
             char id[32];
             std::snprintf(id, sizeof(id), "##inv_slot_%zu", idx);
-            if (draw_inventory_slot_box(ui, id, sl, ImVec2(cell_w, 60.0f), active_hb || is_swap_src)) {
-                if (ui.swap_selecting_dst) {
-                    if (static_cast<int>(idx) != ui.swap_src_slot) {
-                        auto p = mini_json::Value::make_obj();
-                        p.obj["sourceSlot"] = mini_json::Value::make_num(ui.swap_src_slot);
-                        p.obj["destSlot"] = mini_json::Value::make_num(static_cast<double>(idx));
-                        post_bot(b.id, "/swap", p);
-                        ui.show_toast("Swap item dikirim");
-                    }
-                    ui.swap_selecting_dst = false;
-                } else {
-                    ui.swap_src_slot = static_cast<int>(idx);
-                    if (idx < 9) {
-                        auto p = mini_json::Value::make_obj();
-                        p.obj["slot"] = mini_json::Value::make_num(static_cast<double>(idx));
-                        post_bot(b.id, "/hotbar", p);
-                    }
-                }
+            if (draw_inventory_slot_box(ui, id, sl, ImVec2(cell_w, 56.0f), active_hb || is_swap_src)) {
+                handle_slot_click("hotbar_and_inventory", static_cast<int>(idx));
             }
         };
 
@@ -1599,6 +1579,52 @@ static void render_subtab_inventory(UiState& ui, const BotSnapshot& b) {
         }
     }
     EndCard();
+
+    ImGui::Spacing();
+
+    // Container / Chest GUI langsung di bawah Inventory (bukan di tab World)
+    if (BeginCard("##chest_ctrl", FA_BOX "  Container / Chest GUI", ImVec2(0, 0))) {
+        if (!b.containerOpen) {
+            if (AccentButton("Buka Chest / Block di Depan", ImVec2(210, 30))) {
+                post_bot(b.id, "/container/open");
+                ui.show_toast("Mencoba buka chest di depan...");
+            }
+            ImGui::SameLine(0, 12);
+            ImGui::SetNextItemWidth(92); ImGui::InputInt("X##cx", &ui.chest_x, 0, 0); ImGui::SameLine(0, 6);
+            ImGui::SetNextItemWidth(92); ImGui::InputInt("Y##cy", &ui.chest_y, 0, 0); ImGui::SameLine(0, 6);
+            ImGui::SetNextItemWidth(92); ImGui::InputInt("Z##cz", &ui.chest_z, 0, 0); ImGui::SameLine(0, 8);
+            if (SubtleButton("Buka Koordinat", ImVec2(132, 30))) {
+                auto p = mini_json::Value::make_obj();
+                p.obj["x"] = mini_json::Value::make_num(ui.chest_x);
+                p.obj["y"] = mini_json::Value::make_num(ui.chest_y);
+                p.obj["z"] = mini_json::Value::make_num(ui.chest_z);
+                post_bot(b.id, "/container/open", p);
+            }
+        } else {
+            ImGui::TextColored(g_theme.online, "Container terbuka: %s (%zu slot)",
+                               b.containerType.empty() ? "chest" : b.containerType.c_str(),
+                               b.containerSlots.size());
+            ImGui::SameLine();
+            if (SubtleButton("Tutup Container")) post_bot(b.id, "/container/close");
+            ImGui::Spacing();
+
+            float cell_w = std::max(68.0f, (ImGui::GetContentRegionAvail().x - 48.0f) / 9.0f);
+            for (size_t i = 0; i < b.containerSlots.size(); ++i) {
+                if (i % 9 != 0) ImGui::SameLine(0, 5);
+                const auto& sl = b.containerSlots[i];
+                char cid[32];
+                std::snprintf(cid, sizeof(cid), "##cslot%zu", i);
+                if (draw_inventory_slot_box(ui, cid, sl, ImVec2(cell_w, 56.0f), false)) {
+                    auto p = mini_json::Value::make_obj();
+                    p.obj["slot"] = mini_json::Value::make_num(static_cast<double>(i));
+                    post_bot(b.id, "/container/click", p);
+                }
+            }
+        }
+    }
+    EndCard();
+
+    ImGui::EndChild();
 }
 
 static void render_subtab_players(UiState& ui, const BotSnapshot& b) {
@@ -2563,7 +2589,7 @@ void render_page_bots(UiState& ui, const BackendSnapshot& snap) {
         static const int kWorld3DRadiusChoices[] = { 32, 64, 96, 128, 160 };
         int whs = kWorldRadiusChoices[std::clamp(ui.world_half_size_idx, 0, 4)];
         int w3r = kWorld3DRadiusChoices[std::clamp(ui.world3d_radius_idx, 0, 4)];
-        bool on_world_map = (ui.active_top_page == 0 && ui.active_bot_subtab == 1 && ui.world_subtab == 0);
+        bool on_world_map = (ui.active_top_page == 0 && ui.active_bot_subtab == 1);
         g_backend.set_focus_bot(info.id, ui.world_y_offset, false, whs, ui.world_lock_y, ui.world_locked_y,
                                 on_world_map, w3r, ui.world3d_cut_enabled, ui.world3d_cut_y);
 

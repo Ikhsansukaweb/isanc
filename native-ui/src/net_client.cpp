@@ -384,6 +384,12 @@ bool BackendClient::parse_bots_json(const std::string& body, std::vector<BotSnap
         for (const auto& sl : b.get("inventory").arr) {
             s.inventory.push_back(parse_slot(sl));
         }
+        s.armor.clear();
+        for (const auto& sl : b.get("armor").arr) {
+            s.armor.push_back(parse_slot(sl));
+        }
+        while (s.armor.size() < 4) s.armor.push_back(InvSlot{});
+        s.offhand = parse_slot(b.get("offhand"));
 
         const auto& cont = b.get("container");
         if (cont.is_object()) {

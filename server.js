@@ -316,8 +316,8 @@ app.post('/api/bot/:id/hotbar', (req, res) => {
 app.post('/api/bot/:id/swap', (req, res) => {
   const bot = getBot(req.params.id)
   if (!bot) return res.status(404).json({ error: 'bot tidak ditemukan' })
-  const { sourceSlot, destSlot } = req.body || {}
-  bot.swapSlots(sourceSlot, destSlot)
+  const { sourceSlot, destSlot, sourceContainer, destContainer } = req.body || {}
+  bot.swapSlots(sourceSlot, destSlot, sourceContainer, destContainer)
   res.json({ ok: true })
 })
 

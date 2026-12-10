@@ -230,6 +230,8 @@ struct BotSnapshot {
 
     int selectedHotbarSlot = 0;
     std::vector<InvSlot> inventory;
+    std::vector<InvSlot> armor; // 0=Helmet, 1=Chestplate, 2=Leggings, 3=Boots
+    InvSlot offhand;
     bool containerOpen = false;
     std::string containerType;
     std::vector<InvSlot> containerSlots;
@@ -470,6 +472,7 @@ struct UiState {
     int goto_x = 0, goto_y = 64, goto_z = 0;
     int chest_x = 0, chest_y = 64, chest_z = 0;
     int swap_src_slot = 0;
+    std::string swap_src_container = "hotbar_and_inventory";
     bool swap_selecting_dst = false;
 
     // Sign Editor & Modal Form edit buffers
