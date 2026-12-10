@@ -1026,7 +1026,8 @@ static void render_subtab_world(UiState& ui, const BotSnapshot& b, const Backend
                 (hovered && hoverHit.hit) ? &hoverHit : nullptr,
                 ui.world3d_has_sel && snapOk,
                 sMinX, sMinY, sMinZ, sMaxX, sMaxY, sMaxZ,
-                g_theme.accent.x, g_theme.accent.y, g_theme.accent.z
+                g_theme.accent.x, g_theme.accent.y, g_theme.accent.z,
+                b.username
             );
 
             ImDrawList* dl = ImGui::GetWindowDrawList();
@@ -1065,35 +1066,80 @@ static void render_subtab_world(UiState& ui, const BotSnapshot& b, const Backend
                     }
                 }
 
-                // Bot nameplate above 3D avatar
+                auto draw_skin_head = [&](ImVec2 topLeft, float iconSz, uint32_t skinTex, int sw, int sh) {
+                    if (!skinTex || sw <= 0 || sh <= 0) return;
+                    ImVec2 br(topLeft.x + iconSz, topLeft.y + iconSz);
+                    float invW = 1.0f / static_cast<float>(sw);
+                    float invH = 1.0f / static_cast<float>(sh);
+                    // Base head face (8,8)-(16,16)
+                    dl->AddImage(ImTextureRef(static_cast<ImTextureID>(skinTex)), topLeft, br,
+                                 ImVec2(8.0f * invW, 8.0f * invH), ImVec2(16.0f * invW, 16.0f * invH));
+                    // Hat/hair 2nd layer overlay (40,8)-(48,16) slightly larger
+                    dl->AddImage(ImTextureRef(static_cast<ImTextureID>(skinTex)),
+                                 ImVec2(topLeft.x - 1.0f, topLeft.y - 1.0f), ImVec2(br.x + 1.0f, br.y + 1.0f),
+                                 ImVec2(40.0f * invW, 8.0f * invH), ImVec2(48.0f * invW, 16.0f * invH));
+                };
+
+                auto draw_player_pill = [&](ImVec2 pos, const std::string& uname, ImU32 bg, ImU32 border, ImU32 txtCol) {
+                    uint32_t sTex = 0; int sw = 0, sh = 0;
+                    bool hasSkin = g_world3d_renderer.getSkinTexture(uname, sTex, sw, sh);
+                    ImVec2 ts = ImGui::CalcTextSize(uname.c_str());
+                    float iconSz = hasSkin ? 16.0f : 0.0f;
+                    float gap = hasSkin ? 5.0f : 0.0f;
+                    float totalW = iconSz + gap + ts.x;
+                    float totalH = std::max(ts.y, iconSz);
+                    ImVec2 a(pos.x - totalW * 0.5f - 6.0f, pos.y - totalH * 0.5f - 3.5f);
+                    ImVec2 c(pos.x + totalW * 0.5f + 6.0f, pos.y + totalH * 0.5f + 3.5f);
+                    dl->AddRectFilled(a, c, bg, 5.0f);
+                    dl->AddRect(a, c, border, 5.0f, 0, 1.2f);
+                    float xCur = a.x + 6.0f;
+                    if (hasSkin) {
+                        draw_skin_head(ImVec2(xCur, a.y + (c.y - a.y - iconSz) * 0.5f), iconSz, sTex, sw, sh);
+                        xCur += iconSz + gap;
+                    }
+                    dl->AddText(ImVec2(xCur, a.y + (c.y - a.y - ts.y) * 0.5f), txtCol, uname.c_str());
+                };
+
+                // Bot nameplate above 3D avatar (with live Minecraft head icon!)
                 {
                     ImVec2 bsp;
                     if (g_world3d_renderer.projectToScreen(cam, w3, w3.botX, w3.botY + 2.35f, w3.botZ, p0, sz, bsp)) {
-                        draw_pill(bsp, b.username.c_str(), IM_COL32(12, 17, 26, 220), ImGui::GetColorU32(g_theme.accent), IM_COL32(255, 255, 255, 255));
+                        draw_player_pill(bsp, b.username, IM_COL32(12, 17, 26, 225), ImGui::GetColorU32(g_theme.accent), IM_COL32(255, 255, 255, 255));
                     }
                 }
 
-                // Nearby player nameplates
+                // Nearby player nameplates (with live Minecraft head icons!)
                 for (const auto& pl : w3.players) {
                     ImVec2 psp;
                     if (g_world3d_renderer.projectToScreen(cam, w3, pl.dx, pl.dy + 2.3f, pl.dz, p0, sz, psp)) {
                         ImU32 bdr = pl.trusted ? IM_COL32(16, 185, 129, 230) : IM_COL32(239, 68, 68, 230);
-                        draw_pill(psp, pl.name.c_str(), IM_COL32(12, 16, 24, 215), bdr, IM_COL32(248, 250, 252, 255));
+                        draw_player_pill(psp, pl.name, IM_COL32(12, 16, 24, 220), bdr, IM_COL32(248, 250, 252, 255));
                     }
                 }
 
-                // Top-left Factorio Live Stats HUD
+                // Top-left Factorio Live Stats HUD + Real-Time Bot Skin Portrait
                 {
-                    char hud[192];
+                    uint32_t selfTex = 0; int selfW = 0, selfH = 0;
+                    bool hasSelfSkin = g_world3d_renderer.getSkinTexture(b.username, selfTex, selfW, selfH);
+                    char hud[224];
                     const char* dimName = (w3.dimension == 1) ? "Nether" : (w3.dimension == 2 ? "End" : "Overworld");
-                    std::snprintf(hud, sizeof(hud), "%s  |  %zu blok 3D  |  Chest: %d  |  Hopper: %d  |  Farm: %d  |  Lava: %d",
-                        dimName, w3.voxels.size(), w3.statChests, w3.statHoppers, w3.statMachines + w3.statCrops, w3.statLava);
+                    std::snprintf(hud, sizeof(hud), "%s  |  %zu blok 3D  |  Skin: %zu  |  Chest: %d  |  Farm: %d  |  Lava: %d",
+                        dimName, w3.voxels.size(), w3.skins.size(), w3.statChests, w3.statMachines + w3.statCrops, w3.statLava);
                     ImVec2 ts = ImGui::CalcTextSize(hud);
+                    float headSz = hasSelfSkin ? 24.0f : 0.0f;
+                    float padLeft = hasSelfSkin ? (headSz + 16.0f) : 8.0f;
+                    float boxH = std::max(ts.y + 10.0f, headSz + 10.0f);
                     ImVec2 ha(p0.x + 10, p0.y + 10);
-                    ImVec2 hb(ha.x + ts.x + 16, ha.y + ts.y + 10);
-                    dl->AddRectFilled(ha, hb, IM_COL32(12, 16, 24, 210), 6.0f);
-                    dl->AddRect(ha, hb, IM_COL32(82, 100, 130, 160), 6.0f, 0, 1.0f);
-                    dl->AddText(ImVec2(ha.x + 8, ha.y + 5), IM_COL32(236, 242, 250, 255), hud);
+                    ImVec2 hb(ha.x + padLeft + ts.x + 10.0f, ha.y + boxH);
+                    dl->AddRectFilled(ha, hb, IM_COL32(12, 16, 24, 215), 6.0f);
+                    dl->AddRect(ha, hb, IM_COL32(82, 100, 130, 165), 6.0f, 0, 1.0f);
+                    if (hasSelfSkin) {
+                        ImVec2 hPos(ha.x + 6.0f, ha.y + (boxH - headSz) * 0.5f);
+                        draw_skin_head(hPos, headSz, selfTex, selfW, selfH);
+                        dl->AddRect(ImVec2(hPos.x - 1, hPos.y - 1), ImVec2(hPos.x + headSz + 1, hPos.y + headSz + 1),
+                                    ImGui::GetColorU32(g_theme.accent), 2.0f, 0, 1.2f);
+                    }
+                    dl->AddText(ImVec2(ha.x + padLeft, ha.y + (boxH - ts.y) * 0.5f), IM_COL32(236, 242, 250, 255), hud);
                 }
 
                 // Top-right Mini Rotating Compass (N/E/S/W)

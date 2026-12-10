@@ -240,4 +240,59 @@ console.log('=== Offline Test Suite: mcText + QuarryMiner 3x2 + Player Dedup + W
   console.log('✓ WorldTracker.getBlockVolume3D occlusion culling, glass face merge & Factorio badges')
 }
 
+// 8. Non-occluding slabs (zero see-through holes) + smooth_stone full cube + Real-Time Player Skin Store
+{
+  const { loadBedrockPalette } = require('../lib/worldTracker')
+  const wt = new WorldTracker('1.26.60')
+  wt.palette = loadBedrockPalette('1.26.60')
+  const findRid = (name) => {
+    for (const [id, nm] of wt.palette.indexToName.entries()) {
+      if (nm === name) return id
+    }
+    return null
+  }
+  const stoneRid = findRid('stone')
+  const smoothStoneRid = findRid('smooth_stone')
+  const slabRid = findRid('stone_block_slab') || findRid('smooth_stone_slab') || findRid('oak_slab')
+  assert.ok(stoneRid != null && smoothStoneRid != null && slabRid != null, 'Expected palette entries for stone/smooth_stone/slab')
+
+  // Stone block at (0,61,0) with slab directly on top at (0,62,0), and smooth_stone at (2,62,0)
+  wt.blockOverrides.set('0,61,0', stoneRid)
+  wt.blockOverrides.set('0,62,0', slabRid)
+  wt.blockOverrides.set('2,62,0', smoothStoneRid)
+
+  const vol = wt.getBlockVolume3D(0, 62, 0, 6, 4, 4, null)
+  const raw = Buffer.from(vol.voxelsB64, 'base64')
+  let stoneUnderSlabTopVisible = false
+  let smoothStoneMat = -1
+  for (let i = 0; i < raw.length; i += 8) {
+    const dx = raw.readInt16LE(i)
+    const dy = raw.readInt16LE(i + 2)
+    const dz = raw.readInt16LE(i + 4)
+    const mat = raw[i + 6]
+    const mask = raw[i + 7]
+    if (dx === 0 && dy === -1 && dz === 0 && (mask & 1) !== 0) stoneUnderSlabTopVisible = true
+    if (dx === 2 && dy === 0 && dz === 0) smoothStoneMat = mat
+  }
+  assert.strictEqual(stoneUnderSlabTopVisible, true, 'Solid block under half-slab MUST keep its +Y face (no see-through gap!)')
+  assert.strictEqual(smoothStoneMat, 6, 'smooth_stone must be full cube matId=6, not half-slab matId=39')
+
+  // Real-time skin storage, 128x128 downsample -> 64x64, and live hash update via UUID
+  const bot = new Bot('t_skin', { host: '127.0.0.1', port: 19132, username: 'SkinTester', version: '1.26.60', offline: true })
+  const hdBuf = Buffer.alloc(128 * 128 * 4, 0xCC)
+  bot._storePlayerSkin('Alice', '1111-2222-3333', { skin_data: { width: 128, height: 128, data: hdBuf } })
+  const s1 = bot.getPlayerSkin('alice')
+  assert.ok(s1, 'Expected stored skin for Alice')
+  assert.strictEqual(s1.width, 64, '128x128 HD skin must downsample to 64x64')
+  assert.strictEqual(s1.height, 64)
+  assert.strictEqual(Buffer.from(s1.rgbaB64, 'base64').length, 64 * 64 * 4)
+
+  // Live skin change via UUID only (player_skin packet)
+  const updatedBuf = Buffer.alloc(64 * 64 * 4, 0x44)
+  bot._storePlayerSkin('', '1111-2222-3333', { skin_data: { width: 64, height: 64, data: updatedBuf } })
+  const s2 = bot.getPlayerSkin('Alice')
+  assert.ok(s2 && s2.hash !== s1.hash, 'Real-time skin change via UUID must update hash for username lookup')
+  console.log('✓ Non-occluding slabs (zero see-through) + smooth_stone full cube + Real-Time Player Skin Store')
+}
+
 console.log('ALL OFFLINE ASSERTIONS PASSED!')

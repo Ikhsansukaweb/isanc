@@ -4,8 +4,10 @@
 #include "mini_json.h"
 #include <cstdint>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 struct InvSlot {
@@ -282,9 +284,19 @@ struct World3DVoxel {
 
 struct World3DPlayer {
     std::string name;
+    std::string uuid;
     float dx = 0, dy = 0, dz = 0;
     float yaw = 0;
     bool trusted = false;
+    std::string skinHash;
+};
+
+struct PlayerSkinPixels {
+    std::string key;
+    std::string hash;
+    int width = 0;
+    int height = 0;
+    std::vector<uint8_t> rgba;
 };
 
 struct World3DVec3 {
@@ -309,11 +321,13 @@ struct World3DSnapshot {
     int renderDistance = 0;
     float botX = 0, botY = 0, botZ = 0;
     float yaw = 0, pitch = 0;
+    std::string botSkinHash;
     int statChests = 0, statHoppers = 0, statMachines = 0, statCrops = 0, statLava = 0, statWater = 0;
     std::vector<World3DVoxel> voxels;
     std::vector<World3DPlayer> players;
     std::vector<World3DVec3> path;
     std::vector<World3DBadge> badges;
+    std::unordered_map<std::string, std::shared_ptr<const PlayerSkinPixels>> skins;
 };
 
 struct ProxyItem {

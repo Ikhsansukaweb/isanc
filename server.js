@@ -199,6 +199,16 @@ app.get('/api/bot/:id/world3d', (req, res) => {
   res.json({ ok: true, world3d: bot.getWorld3D(radius, yBelow, yAbove, cutY) })
 })
 
+app.get('/api/bot/:id/skin/:key', (req, res) => {
+  const bot = getBot(req.params.id)
+  if (!bot) return res.status(404).json({ error: 'bot tidak ditemukan' })
+  const key = decodeURIComponent(req.params.key || '')
+  const uuid = req.query.uuid ? String(req.query.uuid) : null
+  const skin = bot.getPlayerSkin(key, uuid)
+  if (!skin) return res.status(404).json({ ok: false, error: 'skin belum tersedia' })
+  res.json({ ok: true, width: skin.width, height: skin.height, hash: skin.hash, rgbaB64: skin.rgbaB64 })
+})
+
 app.post('/api/bot/:id/disconnect', (req, res) => {
   removeBot(req.params.id)
   res.json({ ok: true })

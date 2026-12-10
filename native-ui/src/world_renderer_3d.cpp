@@ -384,6 +384,133 @@ static void emitWireBox(
     seg(x1, y0, z1, x1, y1, z1); seg(x0, y0, z1, x0, y1, z1);
 }
 
+static std::string lowerSkinKey(const std::string& s) {
+    std::string out = s;
+    for (char& c : out) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    return out;
+}
+
+static void emitSkinBox(
+    std::vector<BlockVert>& dst,
+    float px, float py, float pz,
+    float localX, float localY, float localZ,
+    float hx, float hy, float hz,
+    float yawRad,
+    int tx, int ty, int bw, int bh, int bd,
+    int texW, int texH
+) {
+    const float c = std::cos(yawRad), s = std::sin(yawRad);
+    const float invW = 1.0f / static_cast<float>(texW);
+    const float invH = 1.0f / static_cast<float>(texH);
+
+    auto xform = [&](float lx, float ly, float lz, float& ox, float& oy, float& oz) {
+        float rx = localX + lx;
+        float ry = localY + ly;
+        float rz = localZ + lz;
+        ox = px + rx * c - rz * s;
+        oy = py + ry;
+        oz = pz + rx * s + rz * c;
+    };
+
+    const float corners[8][3] = {
+        { -hx, -hy, -hz }, {  hx, -hy, -hz }, {  hx,  hy, -hz }, { -hx,  hy, -hz },
+        { -hx, -hy,  hz }, {  hx, -hy,  hz }, {  hx,  hy,  hz }, { -hx,  hy,  hz }
+    };
+    float p[8][3];
+    for (int i = 0; i < 8; ++i) xform(corners[i][0], corners[i][1], corners[i][2], p[i][0], p[i][1], p[i][2]);
+
+    // Official Minecraft skin UV layout for box (bw, bh, bd) at (tx, ty):
+    // 0:+Y(Top), 1:-Y(Bottom), 2:-X(Char Right), 3:+Z(Front), 4:+X(Char Left), 5:-Z(Back)
+    struct FaceSpec {
+        int idx[4];
+        int u, v, w, h;
+        float shade;
+    };
+    const FaceSpec faces[6] = {
+        { { 3, 7, 6, 2 }, tx + bd,             ty,      bw, bd, 1.00f }, // +Y Top
+        { { 4, 0, 1, 5 }, tx + bd + bw,        ty,      bw, bd, 0.62f }, // -Y Bottom
+        { { 3, 0, 4, 7 }, tx,                  ty + bd, bd, bh, 0.80f }, // -X Right side
+        { { 7, 4, 5, 6 }, tx + bd,             ty + bd, bw, bh, 0.94f }, // +Z Front face
+        { { 6, 5, 1, 2 }, tx + bd + bw,        ty + bd, bd, bh, 0.80f }, // +X Left side
+        { { 2, 1, 0, 3 }, tx + bd + bw + bd,   ty + bd, bw, bh, 0.84f }  // -Z Back
+    };
+
+    const float epsU = 0.0005f;
+    const float epsV = 0.0005f;
+
+    for (int f = 0; f < 6; ++f) {
+        const auto& fs = faces[f];
+        float u0 = static_cast<float>(fs.u) * invW + epsU;
+        float v0 = static_cast<float>(fs.v) * invH + epsV;
+        float u1 = static_cast<float>(fs.u + fs.w) * invW - epsU;
+        float v1 = static_cast<float>(fs.v + fs.h) * invH - epsV;
+        const float uvs[4][2] = { { u0, v0 }, { u0, v1 }, { u1, v1 }, { u1, v0 } };
+
+        BlockVert q[4];
+        for (int k = 0; k < 4; ++k) {
+            int ci = fs.idx[k];
+            q[k] = { p[ci][0], p[ci][1], p[ci][2], uvs[k][0], uvs[k][1], fs.shade, 0.0f };
+        }
+        dst.push_back(q[0]); dst.push_back(q[1]); dst.push_back(q[2]);
+        dst.push_back(q[0]); dst.push_back(q[2]); dst.push_back(q[3]);
+    }
+}
+
+static void emitSkinnedPlayerAvatar(
+    std::vector<BlockVert>& dst,
+    float x, float y, float z,
+    float yawDeg,
+    int texW, int texH
+) {
+    // Bedrock yaw=0 faces +Z, yaw=90 faces -X -> local (0,0,+1) rotates to (-sin(yaw), cos(yaw))
+    const float rad = yawDeg * 3.14159265f / 180.0f;
+    const float P = 0.06f; // 1 skin pixel = 0.06 blocks (total height 32*0.06 = 1.92 blocks, crisp on map)
+    const float ov = 0.022f; // 2nd-layer hat/jacket/sleeve/pants inflation
+    const bool modern64 = (texH >= 64);
+
+    // Base layer
+    // Right Leg (-X) & Left Leg (+X)
+    emitSkinBox(dst, x, y, z, -2.0f * P,  6.0f * P, 0.0f, 2.0f * P, 6.0f * P, 2.0f * P, rad, 0, 16, 4, 12, 4, texW, texH);
+    emitSkinBox(dst, x, y, z,  2.0f * P,  6.0f * P, 0.0f, 2.0f * P, 6.0f * P, 2.0f * P, rad,
+                modern64 ? 16 : 0, modern64 ? 48 : 16, 4, 12, 4, texW, texH);
+    // Torso
+    emitSkinBox(dst, x, y, z,  0.0f,     18.0f * P, 0.0f, 4.0f * P, 6.0f * P, 2.0f * P, rad, 16, 16, 8, 12, 4, texW, texH);
+    // Right Arm (-X) & Left Arm (+X)
+    emitSkinBox(dst, x, y, z, -6.0f * P, 18.0f * P, 0.0f, 2.0f * P, 6.0f * P, 2.0f * P, rad, 40, 16, 4, 12, 4, texW, texH);
+    emitSkinBox(dst, x, y, z,  6.0f * P, 18.0f * P, 0.0f, 2.0f * P, 6.0f * P, 2.0f * P, rad,
+                modern64 ? 32 : 40, modern64 ? 48 : 16, 4, 12, 4, texW, texH);
+    // Head
+    emitSkinBox(dst, x, y, z,  0.0f,     28.0f * P, 0.0f, 4.0f * P, 4.0f * P, 4.0f * P, rad, 0, 0, 8, 8, 8, texW, texH);
+
+    // Outer overlay layer (Hat always exists in 64x32 & 64x64; Jacket/Sleeves/Pants in 64x64)
+    emitSkinBox(dst, x, y, z,  0.0f,     28.0f * P, 0.0f, 4.0f * P + ov, 4.0f * P + ov, 4.0f * P + ov, rad, 32, 0, 8, 8, 8, texW, texH);
+    if (modern64) {
+        emitSkinBox(dst, x, y, z, -2.0f * P,  6.0f * P, 0.0f, 2.0f * P + ov * 0.7f, 6.0f * P + ov * 0.7f, 2.0f * P + ov * 0.7f, rad, 0, 32, 4, 12, 4, texW, texH);
+        emitSkinBox(dst, x, y, z,  2.0f * P,  6.0f * P, 0.0f, 2.0f * P + ov * 0.7f, 6.0f * P + ov * 0.7f, 2.0f * P + ov * 0.7f, rad, 0, 48, 4, 12, 4, texW, texH);
+        emitSkinBox(dst, x, y, z,  0.0f,     18.0f * P, 0.0f, 4.0f * P + ov * 0.8f, 6.0f * P + ov * 0.8f, 2.0f * P + ov * 0.8f, rad, 16, 32, 8, 12, 4, texW, texH);
+        emitSkinBox(dst, x, y, z, -6.0f * P, 18.0f * P, 0.0f, 2.0f * P + ov * 0.7f, 6.0f * P + ov * 0.7f, 2.0f * P + ov * 0.7f, rad, 40, 32, 4, 12, 4, texW, texH);
+        emitSkinBox(dst, x, y, z,  6.0f * P, 18.0f * P, 0.0f, 2.0f * P + ov * 0.7f, 6.0f * P + ov * 0.7f, 2.0f * P + ov * 0.7f, rad, 48, 48, 4, 12, 4, texW, texH);
+    }
+}
+
+static void emitFootRing(
+    std::vector<ColorVert>& lines,
+    float x, float y, float z,
+    float radius,
+    float r, float g, float b, float a
+) {
+    const int segs = 16;
+    const float ry = y + 0.06f;
+    for (int i = 0; i < segs; ++i) {
+        float a0 = (static_cast<float>(i) / segs) * 6.2831853f;
+        float a1 = (static_cast<float>(i + 1) / segs) * 6.2831853f;
+        lines.push_back({ x + std::cos(a0) * radius, ry, z + std::sin(a0) * radius, r, g, b, a });
+        lines.push_back({ x + std::cos(a1) * radius, ry, z + std::sin(a1) * radius, r, g, b, a });
+    }
+}
+
 static void emitPlayerAvatar(
     std::vector<ColorVert>& dst,
     float x, float y, float z,
@@ -392,7 +519,7 @@ static void emitPlayerAvatar(
     bool isSelf
 ) {
     // Bedrock yaw=0 faces +Z, yaw=90 faces -X
-    float rad = -yawDeg * 3.14159265f / 180.0f;
+    float rad = yawDeg * 3.14159265f / 180.0f;
     // Legs (dark jeans)
     emitColoredBox(dst, x, y + 0.36f, z, 0.22f, 0.36f, 0.14f, rad, 0.18f, 0.22f, 0.34f, 1.0f);
     // Torso (red/accent shirt like the Factorio video avatar!)
@@ -549,6 +676,19 @@ void main() {
     g_gl.EnableVertexAttribArray(1);
     g_gl.VertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, sizeof(ColorVert), (void*)(3 * sizeof(float)));
 
+    g_gl.GenVertexArrays(1, &skin_vao_);
+    g_gl.GenBuffers(1, &skin_vbo_);
+    g_gl.BindVertexArray(skin_vao_);
+    g_gl.BindBuffer(GL_ARRAY_BUFFER, skin_vbo_);
+    g_gl.EnableVertexAttribArray(0);
+    g_gl.VertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(BlockVert), (void*)0);
+    g_gl.EnableVertexAttribArray(1);
+    g_gl.VertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(BlockVert), (void*)(3 * sizeof(float)));
+    g_gl.EnableVertexAttribArray(2);
+    g_gl.VertexAttribPointer(2, 1, GL_FLOAT, GL_FALSE, sizeof(BlockVert), (void*)(5 * sizeof(float)));
+    g_gl.EnableVertexAttribArray(3);
+    g_gl.VertexAttribPointer(3, 1, GL_FLOAT, GL_FALSE, sizeof(BlockVert), (void*)(6 * sizeof(float)));
+
     g_gl.BindVertexArray(0);
     g_gl.BindBuffer(GL_ARRAY_BUFFER, 0);
 
@@ -572,9 +712,15 @@ void WorldRenderer3D::shutdown() {
     if (dyn_vbo_) g_gl.DeleteBuffers(1, &dyn_vbo_);
     if (line_vao_) g_gl.DeleteVertexArrays(1, &line_vao_);
     if (line_vbo_) g_gl.DeleteBuffers(1, &line_vbo_);
+    if (skin_vao_) g_gl.DeleteVertexArrays(1, &skin_vao_);
+    if (skin_vbo_) g_gl.DeleteBuffers(1, &skin_vbo_);
+    for (auto& kv : skin_textures_) {
+        if (kv.second.glTex) glDeleteTextures(1, &kv.second.glTex);
+    }
+    skin_textures_.clear();
     fbo_ = depth_rbo_ = color_tex_ = atlas_tex_ = 0;
     block_prog_ = color_prog_ = 0;
-    opaque_vao_ = opaque_vbo_ = trans_vao_ = trans_vbo_ = dyn_vao_ = dyn_vbo_ = line_vao_ = line_vbo_ = 0;
+    opaque_vao_ = opaque_vbo_ = trans_vao_ = trans_vbo_ = dyn_vao_ = dyn_vbo_ = line_vao_ = line_vbo_ = skin_vao_ = skin_vbo_ = 0;
     gl_ok_ = false;
     initialized_ = false;
 }
@@ -953,9 +1099,9 @@ void WorldRenderer3D::rebuildWorldMesh(const World3DSnapshot& snap) {
         float bz = static_cast<float>(v.dz);
         float sx = 1.0f, sy = 1.0f, sz = 1.0f;
 
-        // Subtle height nuance for Minecraft authenticity: water/lava slightly recessed, slabs half-height!
+        // Subtle height nuance for Minecraft authenticity: only recess exposed top water/lava (no cracks between stacked layers!), slabs half-height!
         if (v.matId == 15 || v.matId == 17) {
-            sy = 0.88f;
+            sy = ((v.faceMask & 1u) != 0) ? 0.88f : 1.0f;
         } else if (v.matId == 39) {
             sy = 0.55f;
         } else if (v.matId == 18) { // chest slightly inset
@@ -1083,6 +1229,44 @@ void WorldRenderer3D::computeMatrices(
     mat4Mul(P, V, outMVP);
 }
 
+void WorldRenderer3D::syncSkinTextures(const World3DSnapshot& snap) {
+    if (!gl_ok_) return;
+    for (const auto& kv : snap.skins) {
+        const std::string& key = kv.first;
+        const auto& sp = kv.second;
+        if (!sp || sp->width <= 0 || sp->height <= 0) continue;
+        if (sp->rgba.size() < static_cast<size_t>(sp->width) * static_cast<size_t>(sp->height) * 4u) continue;
+
+        auto& entry = skin_textures_[key];
+        if (entry.glTex != 0 && entry.hash == sp->hash && entry.width == sp->width && entry.height == sp->height) {
+            continue;
+        }
+        if (entry.glTex == 0) {
+            glGenTextures(1, &entry.glTex);
+        }
+        glBindTexture(GL_TEXTURE_2D, entry.glTex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, sp->width, sp->height, 0, GL_RGBA, GL_UNSIGNED_BYTE, sp->rgba.data());
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glBindTexture(GL_TEXTURE_2D, 0);
+        entry.hash = sp->hash;
+        entry.width = sp->width;
+        entry.height = sp->height;
+    }
+}
+
+bool WorldRenderer3D::getSkinTexture(const std::string& username, uint32_t& outTex, int& outW, int& outH) const {
+    if (username.empty()) return false;
+    auto it = skin_textures_.find(lowerSkinKey(username));
+    if (it == skin_textures_.end() || it->second.glTex == 0) return false;
+    outTex = it->second.glTex;
+    outW = it->second.width;
+    outH = it->second.height;
+    return true;
+}
+
 uint32_t WorldRenderer3D::render(
     const World3DSnapshot& snap,
     const World3DCamera& cam,
@@ -1092,12 +1276,16 @@ uint32_t WorldRenderer3D::render(
     bool hasSelection,
     int selMinX, int selMinY, int selMinZ,
     int selMaxX, int selMaxY, int selMaxZ,
-    float accentR, float accentG, float accentB
+    float accentR, float accentG, float accentB,
+    const std::string& botUsername
 ) {
     if (!init() || !ensureFbo(width, height)) return 0;
 
-    if (snap.valid && snap.version != cached_version_) {
-        rebuildWorldMesh(snap);
+    if (snap.valid) {
+        if (snap.version != cached_version_) {
+            rebuildWorldMesh(snap);
+        }
+        syncSkinTextures(snap);
     }
 
     // Save OpenGL state so ImGui is untouched
@@ -1132,8 +1320,9 @@ uint32_t WorldRenderer3D::render(
     glEnable(GL_DEPTH_TEST);
     glDepthFunc(GL_LEQUAL);
     glDepthMask(GL_TRUE);
-    glEnable(GL_CULL_FACE);
-    glCullFace(GL_BACK);
+    // Backend already performs exact 6-neighbor face culling; disable backface culling so
+    // overhangs, ceilings, bridges, and thin walls are NEVER see-through ("tembus")!
+    glDisable(GL_CULL_FACE);
     glDisable(GL_BLEND);
 
     float ambR = 1.0f, ambG = 1.0f, ambB = 1.0f;
@@ -1155,20 +1344,41 @@ uint32_t WorldRenderer3D::render(
         glDrawArrays(GL_TRIANGLES, 0, opaque_verts_);
     }
 
-    // 2) Dynamic 3D entities (Bot Avatar, Nearby Player Avatars, A* Path nodes)
+    // 2) Dynamic 3D entities (Skinned Bot & Player Avatars + fallback colored avatars + A* Path)
     std::vector<ColorVert> dynTris;
     std::vector<ColorVert> dynLines;
     dynTris.reserve(1024);
     dynLines.reserve(512);
 
-    if (snap.valid) {
-        // Bot avatar (brown hair + crimson/accent Factorio player look!)
-        emitPlayerAvatar(dynTris, snap.botX, snap.botY, snap.botZ, snap.yaw, 0.78f, 0.19f, 0.22f, true);
+    struct SkinnedDraw {
+        uint32_t glTex;
+        int width;
+        int height;
+        float x, y, z, yaw;
+    };
+    std::vector<SkinnedDraw> skinnedDraws;
 
-        // Nearby players
+    if (snap.valid) {
+        // Bot avatar (use real-time Minecraft skin when available, else Factorio fallback!)
+        uint32_t selfTex = 0; int selfW = 0, selfH = 0;
+        if (!botUsername.empty() && getSkinTexture(botUsername, selfTex, selfW, selfH)) {
+            skinnedDraws.push_back({ selfTex, selfW, selfH, snap.botX, snap.botY, snap.botZ, snap.yaw });
+            emitFootRing(dynLines, snap.botX, snap.botY, snap.botZ, 0.56f, accentR, accentG, accentB, 0.95f);
+        } else {
+            emitPlayerAvatar(dynTris, snap.botX, snap.botY, snap.botZ, snap.yaw, 0.78f, 0.19f, 0.22f, true);
+        }
+
+        // Nearby players (real-time Minecraft skins!)
         for (const auto& pl : snap.players) {
-            if (pl.trusted) emitPlayerAvatar(dynTris, pl.dx, pl.dy, pl.dz, pl.yaw, 0.10f, 0.72f, 0.48f, false);
-            else emitPlayerAvatar(dynTris, pl.dx, pl.dy, pl.dz, pl.yaw, 0.92f, 0.24f, 0.24f, false);
+            uint32_t pTex = 0; int pW = 0, pH = 0;
+            if (getSkinTexture(pl.name, pTex, pW, pH)) {
+                skinnedDraws.push_back({ pTex, pW, pH, pl.dx, pl.dy, pl.dz, pl.yaw });
+                if (pl.trusted) emitFootRing(dynLines, pl.dx, pl.dy, pl.dz, 0.50f, 0.10f, 0.85f, 0.52f, 0.90f);
+                else emitFootRing(dynLines, pl.dx, pl.dy, pl.dz, 0.50f, 0.95f, 0.30f, 0.30f, 0.90f);
+            } else {
+                if (pl.trusted) emitPlayerAvatar(dynTris, pl.dx, pl.dy, pl.dz, pl.yaw, 0.10f, 0.72f, 0.48f, false);
+                else emitPlayerAvatar(dynTris, pl.dx, pl.dy, pl.dz, pl.yaw, 0.92f, 0.24f, 0.24f, false);
+            }
         }
 
         // A* walk path ribbon in 3D!
@@ -1198,6 +1408,34 @@ uint32_t WorldRenderer3D::render(
             dynLines.push_back({ static_cast<float>(-rad), gy, static_cast<float>(i), 0.75f, 0.85f, 1.0f, a });
             dynLines.push_back({ static_cast<float>(rad), gy, static_cast<float>(i), 0.75f, 0.85f, 1.0f, a });
         }
+    }
+
+    if (!skinnedDraws.empty()) {
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        glDepthMask(GL_TRUE);
+        glDisable(GL_CULL_FACE);
+
+        g_gl.UseProgram(block_prog_);
+        g_gl.UniformMatrix4fv(g_gl.GetUniformLocation(block_prog_, "uMVP"), 1, GL_FALSE, mvp);
+        g_gl.Uniform1i(g_gl.GetUniformLocation(block_prog_, "uAtlas"), 0);
+        g_gl.Uniform3f(g_gl.GetUniformLocation(block_prog_, "uAmbient"), 1.0f, 1.0f, 1.0f);
+        g_gl.Uniform1f(g_gl.GetUniformLocation(block_prog_, "uHeightStrength"), 0.0f);
+        g_gl.ActiveTexture(GL_TEXTURE0);
+        g_gl.BindVertexArray(skin_vao_);
+        g_gl.BindBuffer(GL_ARRAY_BUFFER, skin_vbo_);
+
+        std::vector<BlockVert> skinMesh;
+        skinMesh.reserve(432);
+        for (const auto& sd : skinnedDraws) {
+            skinMesh.clear();
+            emitSkinnedPlayerAvatar(skinMesh, sd.x, sd.y, sd.z, sd.yaw, sd.width, sd.height);
+            glBindTexture(GL_TEXTURE_2D, sd.glTex);
+            g_gl.BufferData(GL_ARRAY_BUFFER, static_cast<ptrdiff_t>(skinMesh.size() * sizeof(BlockVert)),
+                            skinMesh.data(), GL_DYNAMIC_DRAW);
+            glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(skinMesh.size()));
+        }
+        glDisable(GL_BLEND);
     }
 
     if (!dynTris.empty()) {

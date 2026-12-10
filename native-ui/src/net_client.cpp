@@ -270,7 +270,13 @@ void BackendClient::poll_loop() {
                 std::string url = "/api/bot/" + fbot + "/world3d?radius=" + std::to_string(w3d_rad) + "&yBelow=28&yAbove=36";
                 if (w3d_cut_en) url += "&cutY=" + std::to_string(w3d_cut_y);
                 HttpResponse w3_r = request_sync("GET", url, "", 3500);
-                if (w3_r.ok) parse_world3d_json(w3_r.body, fbot, next.world3d);
+                if (w3_r.ok && parse_world3d_json(w3_r.body, fbot, next.world3d)) {
+                    std::string bot_uname;
+                    for (const auto& b : next.bots) {
+                        if (b.id == fbot) { bot_uname = b.username; break; }
+                    }
+                    sync_world3d_skins(fbot, bot_uname, next.world3d);
+                }
             }
 
             if (tick % 4 == 0 || refresh_now_.exchange(false)) {
@@ -860,6 +866,7 @@ bool BackendClient::parse_world3d_json(const std::string& body, const std::strin
     out.botZ = static_cast<float>(w.get("botZ").as_double(0));
     out.yaw = static_cast<float>(w.get("yaw").as_double(0));
     out.pitch = static_cast<float>(w.get("pitch").as_double(0));
+    out.botSkinHash = w.get("botSkinHash").as_str();
 
     const auto& st = w.get("stats");
     out.statChests = st.get("chests").as_int(0);
@@ -901,14 +908,16 @@ bool BackendClient::parse_world3d_json(const std::string& body, const std::strin
 
     out.players.clear();
     for (const auto& p : w.get("players").arr) {
-        out.players.push_back({
-            p.get("name").as_str(),
-            static_cast<float>(p.get("dx").as_double(0)),
-            static_cast<float>(p.get("dy").as_double(0)),
-            static_cast<float>(p.get("dz").as_double(0)),
-            static_cast<float>(p.get("yaw").as_double(0)),
-            p.get("trusted").as_bool(false)
-        });
+        World3DPlayer wp;
+        wp.name = p.get("name").as_str();
+        wp.uuid = p.get("uuid").as_str();
+        wp.dx = static_cast<float>(p.get("dx").as_double(0));
+        wp.dy = static_cast<float>(p.get("dy").as_double(0));
+        wp.dz = static_cast<float>(p.get("dz").as_double(0));
+        wp.yaw = static_cast<float>(p.get("yaw").as_double(0));
+        wp.trusted = p.get("trusted").as_bool(false);
+        wp.skinHash = p.get("skinHash").as_str();
+        out.players.push_back(std::move(wp));
     }
 
     out.path.clear();
@@ -932,4 +941,98 @@ bool BackendClient::parse_world3d_json(const std::string& body, const std::strin
         });
     }
     return true;
+}
+
+static std::string to_lower_ascii(const std::string& s) {
+    std::string out = s;
+    for (char& c : out) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    return out;
+}
+
+static std::string url_encode_simple(const std::string& s) {
+    static const char* hex = "0123456789ABCDEF";
+    std::string out;
+    out.reserve(s.size() * 3);
+    for (unsigned char c : s) {
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~') {
+            out.push_back(static_cast<char>(c));
+        } else {
+            out.push_back('%');
+            out.push_back(hex[(c >> 4) & 0xF]);
+            out.push_back(hex[c & 0xF]);
+        }
+    }
+    return out;
+}
+
+void BackendClient::sync_world3d_skins(const std::string& bot_id, const std::string& bot_username, World3DSnapshot& w3d) {
+    struct SkinReq {
+        std::string name;
+        std::string uuid;
+        std::string hash;
+    };
+    std::vector<SkinReq> reqs;
+    reqs.reserve(w3d.players.size() + 1);
+    if (!bot_username.empty() && !w3d.botSkinHash.empty()) {
+        reqs.push_back({ bot_username, "", w3d.botSkinHash });
+    }
+    for (const auto& pl : w3d.players) {
+        if (!pl.name.empty() && !pl.skinHash.empty()) {
+            reqs.push_back({ pl.name, pl.uuid, pl.skinHash });
+        }
+    }
+
+    w3d.skins.clear();
+    int fetches = 0;
+    const int kMaxFetchesPerTick = 4;
+
+    for (const auto& r : reqs) {
+        std::string key = to_lower_ascii(r.name);
+        auto it = skin_cache_.find(key);
+        bool need_fetch = (it == skin_cache_.end() || !it->second || it->second->hash != r.hash);
+        if (need_fetch && fetches < kMaxFetchesPerTick) {
+            fetches++;
+            std::string path = "/api/bot/" + bot_id + "/skin/" + url_encode_simple(r.name);
+            if (!r.uuid.empty()) path += "?uuid=" + url_encode_simple(r.uuid);
+            HttpResponse sr = request_sync("GET", path, "", 1200);
+            if (sr.ok) {
+                mini_json::Value j;
+                if (mini_json::parse(sr.body, j) && j.get("ok").as_bool(false)) {
+                    int w = j.get("width").as_int(0);
+                    int h = j.get("height").as_int(0);
+                    std::string shash = j.get("hash").as_str();
+                    std::string b64 = j.get("rgbaB64").as_str();
+                    if (w > 0 && h > 0 && w <= 128 && h <= 128 && !b64.empty()) {
+                        std::vector<uint8_t> rgba = decode_base64_fast(b64);
+                        if (rgba.size() >= static_cast<size_t>(w) * static_cast<size_t>(h) * 4u) {
+                            auto sp = std::make_shared<PlayerSkinPixels>();
+                            sp->key = key;
+                            sp->hash = shash.empty() ? r.hash : shash;
+                            sp->width = w;
+                            sp->height = h;
+                            sp->rgba = std::move(rgba);
+                            skin_cache_[key] = sp;
+                            it = skin_cache_.find(key);
+                        }
+                    }
+                }
+            }
+        }
+        if (it != skin_cache_.end() && it->second) {
+            w3d.skins[key] = it->second;
+        }
+    }
+
+    if (skin_cache_.size() > 256) {
+        for (auto it = skin_cache_.begin(); it != skin_cache_.end() && skin_cache_.size() > 192; ) {
+            if (w3d.skins.find(it->first) == w3d.skins.end()) {
+                it = skin_cache_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
 }

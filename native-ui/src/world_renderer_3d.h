@@ -3,6 +3,8 @@
 #include "app_state.h"
 #include "imgui.h"
 #include <cstdint>
+#include <string>
+#include <unordered_map>
 #include <vector>
 
 struct World3DVoxelHit {
@@ -46,8 +48,12 @@ public:
         bool hasSelection,
         int selMinX, int selMinY, int selMinZ,
         int selMaxX, int selMaxY, int selMaxZ,
-        float accentR, float accentG, float accentB
+        float accentR, float accentG, float accentB,
+        const std::string& botUsername = ""
     );
+
+    // Retrieve uploaded OpenGL skin texture for a player (for crisp 2D head portraits in HUD/nameplates)
+    bool getSkinTexture(const std::string& username, uint32_t& outTex, int& outW, int& outH) const;
 
     // Project a point (relative to snap origin) onto screen coordinates inside canvas [p0..p0+sz]
     bool projectToScreen(
@@ -106,10 +112,22 @@ private:
     uint32_t line_vao_ = 0;
     uint32_t line_vbo_ = 0;
 
+    uint32_t skin_vao_ = 0;
+    uint32_t skin_vbo_ = 0;
+
+    struct SkinGlTex {
+        uint32_t glTex = 0;
+        std::string hash;
+        int width = 0;
+        int height = 0;
+    };
+    std::unordered_map<std::string, SkinGlTex> skin_textures_;
+
     uint64_t cached_version_ = 0;
 
     bool ensureFbo(int w, int h);
     void buildProceduralAtlas();
+    void syncSkinTextures(const World3DSnapshot& snap);
     void rebuildWorldMesh(const World3DSnapshot& snap);
     void computeMatrices(
         const World3DCamera& cam,

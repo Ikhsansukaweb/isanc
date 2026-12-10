@@ -58,6 +58,7 @@ private:
     bool world3d_cut_enabled_ = false;
     int world3d_cut_y_ = 80;
     uint64_t world3d_ver_counter_ = 0;
+    std::unordered_map<std::string, std::shared_ptr<const PlayerSkinPixels>> skin_cache_;
 
     struct QueuedOp {
         std::string method;
@@ -84,6 +85,7 @@ private:
     bool parse_schematics_json(const std::string& body, std::vector<std::string>& out);
     bool parse_worldslice_json(const std::string& body, const std::string& bot_id, WorldSlice& out);
     bool parse_world3d_json(const std::string& body, const std::string& bot_id, World3DSnapshot& out);
+    void sync_world3d_skins(const std::string& bot_id, const std::string& bot_username, World3DSnapshot& w3d);
 };
 
 extern BackendClient g_backend;
