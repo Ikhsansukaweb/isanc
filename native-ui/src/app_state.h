@@ -474,6 +474,7 @@ struct UiState {
     int swap_src_slot = 0;
     std::string swap_src_container = "hotbar_and_inventory";
     bool swap_selecting_dst = false;
+    bool swap_has_src = false;
 
     // Sign Editor & Modal Form edit buffers
     int64_t sign_synced_opened_at = 0;

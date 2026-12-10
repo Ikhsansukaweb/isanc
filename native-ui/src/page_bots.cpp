@@ -1490,44 +1490,211 @@ static void render_subtab_inventory(UiState& ui, const BotSnapshot& b) {
         return;
     }
 
+    struct DragSlotPayload {
+        char container[24];
+        int slot;
+    };
+
+    auto send_swap = [&](const std::string& srcCont, int srcSlot, const std::string& dstCont, int dstSlot) {
+        if (srcCont == dstCont && srcSlot == dstSlot) return;
+        auto p = mini_json::Value::make_obj();
+        p.obj["sourceSlot"] = mini_json::Value::make_num(srcSlot);
+        p.obj["destSlot"] = mini_json::Value::make_num(dstSlot);
+        p.obj["sourceContainer"] = mini_json::Value::make_str(srcCont);
+        p.obj["destContainer"] = mini_json::Value::make_str(dstCont);
+        post_bot(b.id, "/swap", p);
+    };
+
+    auto find_empty_inv_slot = [&]() -> int {
+        for (int i = 0; i < 36; ++i) {
+            if (static_cast<size_t>(i) >= b.inventory.size() || b.inventory[i].empty) return i;
+        }
+        return -1;
+    };
+
+    auto find_empty_container_slot = [&]() -> int {
+        if (!b.containerOpen) return -1;
+        for (size_t i = 0; i < b.containerSlots.size(); ++i) {
+            if (b.containerSlots[i].empty) return static_cast<int>(i);
+        }
+        return -1;
+    };
+
+    auto armor_slot_for_item = [&](const std::string& itemName) -> int {
+        std::string nm = to_lower(itemName);
+        if (nm.find("helmet") != std::string::npos || nm.find("turtle_shell") != std::string::npos || nm.find("carved_pumpkin") != std::string::npos) return 0;
+        if (nm.find("chestplate") != std::string::npos || nm.find("elytra") != std::string::npos) return 1;
+        if (nm.find("leggings") != std::string::npos) return 2;
+        if (nm.find("boots") != std::string::npos) return 3;
+        return -1;
+    };
+
+    auto slot_human_label = [&](const std::string& cont, int idx) -> std::string {
+        if (cont == "armor") {
+            static const char* kA[4] = { "Helm", "Chest", "Legs", "Boots" };
+            return (idx >= 0 && idx < 4) ? kA[idx] : "Armor";
+        }
+        if (cont == "offhand") return "Offhand";
+        if (cont == "container") return "Container #" + std::to_string(idx + 1);
+        return (idx < 9) ? ("Hotbar #" + std::to_string(idx + 1)) : ("Tas #" + std::to_string(idx + 1));
+    };
+
+    auto handle_right_click_quick = [&](const std::string& cont, int idx, const InvSlot& sl) {
+        if (sl.empty) return;
+        if (cont == "container") {
+            int dst = find_empty_inv_slot();
+            if (dst >= 0) {
+                send_swap("container", idx, "hotbar_and_inventory", dst);
+                ui.show_toast("Ambil cepat ke Tas!");
+            } else {
+                ui.show_toast("Tas penuh!");
+            }
+        } else if (cont == "armor" || cont == "offhand") {
+            int dst = find_empty_inv_slot();
+            if (dst >= 0) {
+                send_swap(cont, idx, "hotbar_and_inventory", dst);
+                ui.show_toast(cont == "armor" ? "Lepas armor ke Tas!" : "Pindah offhand ke Tas!");
+            } else {
+                ui.show_toast("Tas penuh!");
+            }
+        } else {
+            // Inventory / Hotbar right-click:
+            // 1) Jika container terbuka -> pindah cepat ke container
+            // 2) Jika item armor -> pasang cepat ke slot armor
+            // 3) Selain itu -> pindah cepat ke offhand
+            if (b.containerOpen) {
+                int dst = find_empty_container_slot();
+                if (dst >= 0) {
+                    send_swap("hotbar_and_inventory", idx, "container", dst);
+                    ui.show_toast("Pindah cepat ke Container!");
+                } else {
+                    ui.show_toast("Container penuh!");
+                }
+            } else {
+                int aSlot = armor_slot_for_item(sl.name);
+                if (aSlot >= 0) {
+                    send_swap("hotbar_and_inventory", idx, "armor", aSlot);
+                    ui.show_toast("Pasang armor!");
+                } else {
+                    send_swap("hotbar_and_inventory", idx, "offhand", 0);
+                    ui.show_toast("Pindah ke Offhand!");
+                }
+            }
+        }
+    };
+
+    auto draw_interactive_slot = [&](const char* id, const std::string& cont, int idx, const InvSlot& sl, ImVec2 sz, bool extra_hl, const char* empty_label = nullptr) {
+        bool is_move_src = (ui.swap_selecting_dst && ui.swap_has_src && ui.swap_src_container == cont && ui.swap_src_slot == idx);
+        bool clicked = draw_inventory_slot_box(ui, id, sl, sz, extra_hl || is_move_src, empty_label);
+
+        // Drag source (item non-kosong dari Tas / Hotbar / Armor / Offhand / Container)
+        if (!sl.empty && ImGui::BeginDragDropSource(ImGuiDragDropFlags_SourceAllowNullID)) {
+            DragSlotPayload pl{};
+            std::snprintf(pl.container, sizeof(pl.container), "%s", cont.c_str());
+            pl.slot = idx;
+            ImGui::SetDragDropPayload("ISANC_INV_SLOT", &pl, sizeof(pl));
+            const UiTexture* tex = ui.art.get_item_icon(sl.name);
+            if (tex && tex->gl_id != 0) {
+                ImGui::Image(ImTextureRef(static_cast<ImTextureID>(tex->gl_id)), ImVec2(24, 24));
+                ImGui::SameLine(0, 6);
+            }
+            ImGui::Text("Pindah: %s x%d", sl.displayName.empty() ? sl.name.c_str() : sl.displayName.c_str(), sl.count);
+            ImGui::EndDragDropSource();
+        }
+
+        // Drop target (bisa drop ke SEMUA slot: Tas / Hotbar / Armor / Offhand / Container)
+        if (ImGui::BeginDragDropTarget()) {
+            if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload("ISANC_INV_SLOT")) {
+                if (payload->DataSize == static_cast<int>(sizeof(DragSlotPayload))) {
+                    const auto* src = static_cast<const DragSlotPayload*>(payload->Data);
+                    std::string sCont(src->container);
+                    if (!(sCont == cont && src->slot == idx)) {
+                        send_swap(sCont, src->slot, cont, idx);
+                        ui.show_toast(("Pindah " + slot_human_label(sCont, src->slot) + " -> " + slot_human_label(cont, idx)).c_str());
+                    }
+                }
+            }
+            ImGui::EndDragDropTarget();
+        }
+
+        // Right-Click = Quick-Move (Tas <-> Container, Equip/Unequip Armor, Swap Offhand)
+        if (ImGui::IsItemClicked(ImGuiMouseButton_Right)) {
+            handle_right_click_quick(cont, idx, sl);
+            return;
+        }
+
+        // Left-Click handling
+        if (clicked) {
+            if (ui.swap_selecting_dst) {
+                if (!ui.swap_has_src) {
+                    if (!sl.empty) {
+                        ui.swap_src_container = cont;
+                        ui.swap_src_slot = idx;
+                        ui.swap_has_src = true;
+                    }
+                } else {
+                    if (!(cont == ui.swap_src_container && idx == ui.swap_src_slot)) {
+                        send_swap(ui.swap_src_container, ui.swap_src_slot, cont, idx);
+                        ui.show_toast(("Pindah " + slot_human_label(ui.swap_src_container, ui.swap_src_slot) + " -> " + slot_human_label(cont, idx)).c_str());
+                    }
+                    ui.swap_has_src = false;
+                }
+            } else {
+                if (cont == "hotbar_and_inventory" && idx >= 0 && idx < 9) {
+                    auto p = mini_json::Value::make_obj();
+                    p.obj["slot"] = mini_json::Value::make_num(idx);
+                    post_bot(b.id, "/hotbar", p);
+                } else if (cont == "container") {
+                    // Klik kiri biasa di container = klik menu GUI (/shop, /order, /ah, dll)
+                    auto p = mini_json::Value::make_obj();
+                    p.obj["slot"] = mini_json::Value::make_num(idx);
+                    post_bot(b.id, "/container/click", p);
+                } else {
+                    // Klik kiri di Tas / Armor / Offhand otomatis mulai 2-click move biar praktis!
+                    if (!sl.empty) {
+                        ui.swap_selecting_dst = true;
+                        ui.swap_has_src = true;
+                        ui.swap_src_container = cont;
+                        ui.swap_src_slot = idx;
+                    }
+                }
+            }
+        }
+    };
+
+    if (ImGui::IsKeyPressed(ImGuiKey_Escape) && ui.swap_selecting_dst) {
+        ui.swap_selecting_dst = false;
+        ui.swap_has_src = false;
+    }
+
     if (BeginCard("##inv_card", FA_BOX "  Inventory, Armor & Offhand", ImVec2(0, 0))) {
         if (AccentButton("Jual (/sell)")) {
             post_bot(b.id, "/sell");
             ui.show_toast("/sell dikirim");
         }
         ImGui::SameLine(0, 10);
-        if (SubtleButton(ui.swap_selecting_dst ? "Batal Swap" : "Swap Item")) {
-            ui.swap_selecting_dst = !ui.swap_selecting_dst;
-        }
         if (ui.swap_selecting_dst) {
+            if (AccentButton("Selesai Pindah (Esc)")) {
+                ui.swap_selecting_dst = false;
+                ui.swap_has_src = false;
+            }
             ImGui::SameLine(0, 8);
-            ImGui::TextColored(g_theme.warning, "Pilih slot tujuan (Inventory / Armor / Offhand)...");
+            if (ui.swap_has_src) {
+                ImGui::TextColored(g_theme.warning, "Sumber: %s  ->  klik slot tujuan (Tas / Armor / Offhand / Container)...",
+                                   slot_human_label(ui.swap_src_container, ui.swap_src_slot).c_str());
+            } else {
+                ImGui::TextColored(g_theme.warning, "Klik item sumber yang mau dipindah...");
+            }
+        } else {
+            if (SubtleButton("Mode Pindah / Swap")) {
+                ui.swap_selecting_dst = true;
+                ui.swap_has_src = false;
+            }
+            ImGui::SameLine(0, 10);
+            ImGui::TextColored(g_theme.text_muted, "Drag & Drop = Pindah bebas  |  Klik Kanan = Quick-Move / Armor / Offhand");
         }
 
         float cell_w = std::max(68.0f, (ImGui::GetContentRegionAvail().x - 48.0f) / 9.0f);
-
-        auto handle_slot_click = [&](const std::string& cont, int idx) {
-            if (ui.swap_selecting_dst) {
-                if (!(cont == ui.swap_src_container && idx == ui.swap_src_slot)) {
-                    auto p = mini_json::Value::make_obj();
-                    p.obj["sourceSlot"] = mini_json::Value::make_num(ui.swap_src_slot);
-                    p.obj["destSlot"] = mini_json::Value::make_num(idx);
-                    p.obj["sourceContainer"] = mini_json::Value::make_str(ui.swap_src_container);
-                    p.obj["destContainer"] = mini_json::Value::make_str(cont);
-                    post_bot(b.id, "/swap", p);
-                    ui.show_toast("Swap item dikirim");
-                }
-                ui.swap_selecting_dst = false;
-            } else {
-                ui.swap_src_slot = idx;
-                ui.swap_src_container = cont;
-                if (cont == "hotbar_and_inventory" && idx >= 0 && idx < 9) {
-                    auto p = mini_json::Value::make_obj();
-                    p.obj["slot"] = mini_json::Value::make_num(idx);
-                    post_bot(b.id, "/hotbar", p);
-                }
-            }
-        };
 
         // Equipment row: 4 Armor Slots (Helm, Chest, Legs, Boots) + Offhand Slot
         ImGui::Spacing();
@@ -1536,53 +1703,39 @@ static void render_subtab_inventory(UiState& ui, const BotSnapshot& b) {
         for (int a = 0; a < 4; ++a) {
             if (a > 0) ImGui::SameLine(0, 5);
             InvSlot sl = (static_cast<size_t>(a) < b.armor.size()) ? b.armor[a] : InvSlot{};
-            bool is_swap_src = (ui.swap_selecting_dst && ui.swap_src_container == "armor" && ui.swap_src_slot == a);
             char id[32];
             std::snprintf(id, sizeof(id), "##armor_slot_%d", a);
-            if (draw_inventory_slot_box(ui, id, sl, ImVec2(cell_w, 56.0f), is_swap_src, kArmorLabels[a])) {
-                handle_slot_click("armor", a);
-            }
+            draw_interactive_slot(id, "armor", a, sl, ImVec2(cell_w, 56.0f), false, kArmorLabels[a]);
         }
         ImGui::SameLine(0, 18);
-        {
-            bool is_swap_src = (ui.swap_selecting_dst && ui.swap_src_container == "offhand" && ui.swap_src_slot == 0);
-            if (draw_inventory_slot_box(ui, "##offhand_slot_0", b.offhand, ImVec2(cell_w, 56.0f), is_swap_src, "Offhand")) {
-                handle_slot_click("offhand", 0);
-            }
-        }
+        draw_interactive_slot("##offhand_slot_0", "offhand", 0, b.offhand, ImVec2(cell_w, 56.0f), false, "Offhand");
 
         ImGui::Spacing();
         ImGui::TextColored(g_theme.text_muted, "Hotbar");
-        auto draw_slot = [&](size_t idx) {
-            InvSlot sl;
-            if (idx < b.inventory.size()) sl = b.inventory[idx];
-            bool active_hb = (static_cast<int>(idx) == b.selectedHotbarSlot);
-            bool is_swap_src = (ui.swap_selecting_dst && ui.swap_src_container == "hotbar_and_inventory" && static_cast<int>(idx) == ui.swap_src_slot);
-
-            char id[32];
-            std::snprintf(id, sizeof(id), "##inv_slot_%zu", idx);
-            if (draw_inventory_slot_box(ui, id, sl, ImVec2(cell_w, 56.0f), active_hb || is_swap_src)) {
-                handle_slot_click("hotbar_and_inventory", static_cast<int>(idx));
-            }
-        };
-
         for (size_t i = 0; i < 9; ++i) {
             if (i > 0) ImGui::SameLine(0, 5);
-            draw_slot(i);
+            InvSlot sl = (i < b.inventory.size()) ? b.inventory[i] : InvSlot{};
+            bool active_hb = (static_cast<int>(i) == b.selectedHotbarSlot);
+            char id[32];
+            std::snprintf(id, sizeof(id), "##inv_slot_%zu", i);
+            draw_interactive_slot(id, "hotbar_and_inventory", static_cast<int>(i), sl, ImVec2(cell_w, 56.0f), active_hb);
         }
 
         ImGui::Spacing();
         ImGui::TextColored(g_theme.text_muted, "Tas");
         for (size_t i = 9; i < 36; ++i) {
             if ((i - 9) % 9 != 0) ImGui::SameLine(0, 5);
-            draw_slot(i);
+            InvSlot sl = (i < b.inventory.size()) ? b.inventory[i] : InvSlot{};
+            char id[32];
+            std::snprintf(id, sizeof(id), "##inv_slot_%zu", i);
+            draw_interactive_slot(id, "hotbar_and_inventory", static_cast<int>(i), sl, ImVec2(cell_w, 56.0f), false);
         }
     }
     EndCard();
 
     ImGui::Spacing();
 
-    // Container / Chest GUI langsung di bawah Inventory (bukan di tab World)
+    // Container / Chest GUI langsung di bawah Inventory (bisa Drag & Drop / Quick-Move / 2-Klik dari & ke Inventory/Armor/Offhand!)
     if (BeginCard("##chest_ctrl", FA_BOX "  Container / Chest GUI", ImVec2(0, 0))) {
         if (!b.containerOpen) {
             if (AccentButton("Buka Chest / Block di Depan", ImVec2(210, 30))) {
@@ -1606,6 +1759,8 @@ static void render_subtab_inventory(UiState& ui, const BotSnapshot& b) {
                                b.containerSlots.size());
             ImGui::SameLine();
             if (SubtleButton("Tutup Container")) post_bot(b.id, "/container/close");
+            ImGui::SameLine(0, 10);
+            ImGui::TextColored(g_theme.text_muted, "Klik Kiri = Klik Menu  |  Drag/Klik Kanan = Pindah Item");
             ImGui::Spacing();
 
             float cell_w = std::max(68.0f, (ImGui::GetContentRegionAvail().x - 48.0f) / 9.0f);
@@ -1614,11 +1769,7 @@ static void render_subtab_inventory(UiState& ui, const BotSnapshot& b) {
                 const auto& sl = b.containerSlots[i];
                 char cid[32];
                 std::snprintf(cid, sizeof(cid), "##cslot%zu", i);
-                if (draw_inventory_slot_box(ui, cid, sl, ImVec2(cell_w, 56.0f), false)) {
-                    auto p = mini_json::Value::make_obj();
-                    p.obj["slot"] = mini_json::Value::make_num(static_cast<double>(i));
-                    post_bot(b.id, "/container/click", p);
-                }
+                draw_interactive_slot(cid, "container", static_cast<int>(i), sl, ImVec2(cell_w, 56.0f), false);
             }
         }
     }
