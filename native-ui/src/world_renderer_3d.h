@@ -16,11 +16,13 @@ struct World3DVoxelHit {
 
 struct World3DCamera {
     float yawDeg = 45.0f;      // 45° = classic Factorio isometric corner
-    float pitchDeg = 48.0f;    // 48° = isometric; 88.5° = straight top-down
-    float zoom = 26.0f;        // half-height in world blocks (smaller = zoomed in)
+    float pitchDeg = 48.0f;    // 48° = isometric; 89.5° = straight 2D top-down
+    float zoom = 38.0f;        // ortho half-height / perspective distance in world blocks
     float panX = 0.0f;         // world offset relative to bot origin
     float panY = 0.0f;
     float panZ = 0.0f;
+    bool perspective = false;  // false = Factorio Ortho Isometric / 2D Top-Down, true = Free 3D Perspective
+    bool topDown2D = false;    // true = crisp 2D Top-Down Minecraft textured map with elevation shading
     bool followBot = true;
     bool showBadges = true;
     bool showGrid = false;

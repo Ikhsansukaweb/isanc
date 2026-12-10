@@ -267,9 +267,9 @@ void BackendClient::poll_loop() {
                 if (ws_r.ok) parse_worldslice_json(ws_r.body, fbot, next.worldSlice);
             }
             if (need_w3d && !fbot.empty()) {
-                std::string url = "/api/bot/" + fbot + "/world3d?radius=" + std::to_string(w3d_rad) + "&yBelow=12&yAbove=24";
+                std::string url = "/api/bot/" + fbot + "/world3d?radius=" + std::to_string(w3d_rad) + "&yBelow=28&yAbove=36";
                 if (w3d_cut_en) url += "&cutY=" + std::to_string(w3d_cut_y);
-                HttpResponse w3_r = request_sync("GET", url, "", 2200);
+                HttpResponse w3_r = request_sync("GET", url, "", 3500);
                 if (w3_r.ok) parse_world3d_json(w3_r.body, fbot, next.world3d);
             }
 
@@ -871,17 +871,31 @@ bool BackendClient::parse_world3d_json(const std::string& body, const std::strin
 
     out.voxels.clear();
     const std::string& b64 = w.get("voxelsB64").as_str();
+    const std::string& fmt = w.get("format").as_str();
     if (!b64.empty()) {
         std::vector<uint8_t> raw = decode_base64_fast(b64);
-        size_t n = raw.size() / 5;
-        out.voxels.resize(n);
-        for (size_t i = 0; i < n; ++i) {
-            size_t o = i * 5;
-            out.voxels[i].dx = static_cast<int8_t>(raw[o + 0]);
-            out.voxels[i].dy = static_cast<int8_t>(raw[o + 1]);
-            out.voxels[i].dz = static_cast<int8_t>(raw[o + 2]);
-            out.voxels[i].matId = raw[o + 3];
-            out.voxels[i].faceMask = raw[o + 4];
+        if (fmt == "i16_v2") {
+            size_t n = raw.size() / 8;
+            out.voxels.resize(n);
+            for (size_t i = 0; i < n; ++i) {
+                size_t o = i * 8;
+                out.voxels[i].dx = static_cast<int16_t>(static_cast<uint16_t>(raw[o + 0]) | (static_cast<uint16_t>(raw[o + 1]) << 8));
+                out.voxels[i].dy = static_cast<int16_t>(static_cast<uint16_t>(raw[o + 2]) | (static_cast<uint16_t>(raw[o + 3]) << 8));
+                out.voxels[i].dz = static_cast<int16_t>(static_cast<uint16_t>(raw[o + 4]) | (static_cast<uint16_t>(raw[o + 5]) << 8));
+                out.voxels[i].matId = raw[o + 6];
+                out.voxels[i].faceMask = raw[o + 7];
+            }
+        } else {
+            size_t n = raw.size() / 5;
+            out.voxels.resize(n);
+            for (size_t i = 0; i < n; ++i) {
+                size_t o = i * 5;
+                out.voxels[i].dx = static_cast<int8_t>(raw[o + 0]);
+                out.voxels[i].dy = static_cast<int8_t>(raw[o + 1]);
+                out.voxels[i].dz = static_cast<int8_t>(raw[o + 2]);
+                out.voxels[i].matId = raw[o + 3];
+                out.voxels[i].faceMask = raw[o + 4];
+            }
         }
     }
 

@@ -218,15 +218,16 @@ console.log('=== Offline Test Suite: mcText + QuarryMiner 3x2 + Player Dedup + W
   assert.ok(vol.badges.some(b => b.kind === 'chest' && b.count === 2), 'Expected clustered 2x Chest badge')
 
   const raw = Buffer.from(vol.voxelsB64, 'base64')
-  assert.strictEqual(raw.length, vol.count * 5, 'Expected 5 bytes per voxel')
+  assert.strictEqual(vol.format, 'i16_v2', 'Expected i16_v2 format')
+  assert.strictEqual(raw.length, vol.count * 8, 'Expected 8 bytes per voxel')
   let foundBuriedCenter = false
   let foundGlassWithCulledSharedFace = false
-  for (let i = 0; i < raw.length; i += 5) {
-    const dx = raw.readInt8(i)
-    const dy = raw.readInt8(i + 1)
-    const dz = raw.readInt8(i + 2)
-    const mat = raw[i + 3]
-    const mask = raw[i + 4]
+  for (let i = 0; i < raw.length; i += 8) {
+    const dx = raw.readInt16LE(i)
+    const dy = raw.readInt16LE(i + 2)
+    const dz = raw.readInt16LE(i + 4)
+    const mat = raw[i + 6]
+    const mask = raw[i + 7]
     if (dx === 0 && dy === -1 && dz === 0) foundBuriedCenter = true
     if (dx === 4 && dy === 0 && dz === 0 && mat === 14) {
       // +X neighbor (5,62,0) is also glass -> bit 2 (+X = 4) must be culled!

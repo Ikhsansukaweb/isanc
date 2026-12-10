@@ -766,37 +766,42 @@ static void render_subtab_world(UiState& ui, const BotSnapshot& b, const Backend
     ImGui::Spacing();
 
     if (ui.world_subtab == 0) {
-        // Mode switcher: 3D Factorio Isometric vs Classic 2D Slice
-        auto mode_btn = [&](const char* lbl, bool is3d) {
-            bool act = (ui.world_mode_3d == is3d);
+        // Mode switcher: 3D Isometrik (Factorio), Free 3D (Perspektif), & 2D Top-Down (Tekstur Minecraft dari atas!)
+        auto mode_btn = [&](const char* lbl, int modeId) {
+            bool act = (ui.world_view_mode == modeId);
             ImGui::PushStyleColor(ImGuiCol_Button, act ? g_theme.accent : g_theme.bg_card);
             ImGui::PushStyleColor(ImGuiCol_Text, act ? ImVec4(0.05f, 0.07f, 0.10f, 1.0f) : g_theme.text_muted);
-            if (ImGui::Button(lbl, ImVec2(0, 26))) ui.world_mode_3d = is3d;
+            if (ImGui::Button(lbl, ImVec2(0, 26))) {
+                ui.world_view_mode = modeId;
+                if (modeId == 0 && ui.world3d_pitch > 78.0f) ui.world3d_pitch = 48.0f;
+                if (modeId == 1 && ui.world3d_pitch > 75.0f) ui.world3d_pitch = 38.0f;
+            }
             ImGui::PopStyleColor(2);
         };
-        mode_btn("3D Factorio##wm3d", true);
+        mode_btn("3D Isometrik##wm0", 0);
         ImGui::SameLine(0, 4);
-        mode_btn("2D Slice##wm2d", false);
+        mode_btn("Free 3D##wm1", 1);
+        ImGui::SameLine(0, 4);
+        mode_btn("2D Top-Down##wm2", 2);
         ImGui::SameLine(0, 10);
 
-        if (ui.world_mode_3d) {
+        {
             const World3DSnapshot& w3 = snap.world3d;
+            const bool isTop2D = (ui.world_view_mode == 2);
+            const bool isFree3D = (ui.world_view_mode == 1);
 
-            // Camera Presets (persis seperti video Factorio in Minecraft!)
-            if (SubtleButton("Isometrik##w3iso")) { ui.world3d_yaw = 45.0f; ui.world3d_pitch = 48.0f; }
-            ImGui::SameLine(0, 4);
-            if (SubtleButton("Top-Down##w3top")) { ui.world3d_pitch = 88.5f; }
-            ImGui::SameLine(0, 4);
-            if (SubtleButton("Low 3D##w3low")) { ui.world3d_pitch = 26.0f; }
-            ImGui::SameLine(0, 4);
-            if (SubtleButton("< 90°##w3rl")) { ui.world3d_yaw = std::fmod(ui.world3d_yaw - 90.0f + 360.0f, 360.0f); }
-            ImGui::SameLine(0, 4);
-            if (SubtleButton("90° >##w3rr")) { ui.world3d_yaw = std::fmod(ui.world3d_yaw + 90.0f, 360.0f); }
-            ImGui::SameLine(0, 8);
+            if (!isTop2D) {
+                if (SubtleButton("Low 3D##w3low")) { ui.world3d_pitch = 24.0f; }
+                ImGui::SameLine(0, 4);
+                if (SubtleButton("< 90°##w3rl")) { ui.world3d_yaw = std::fmod(ui.world3d_yaw - 90.0f + 360.0f, 360.0f); }
+                ImGui::SameLine(0, 4);
+                if (SubtleButton("90° >##w3rr")) { ui.world3d_yaw = std::fmod(ui.world3d_yaw + 90.0f, 360.0f); }
+                ImGui::SameLine(0, 8);
+            }
 
-            const char* r3_opts[] = { "R=24", "R=32", "R=48", "R=64" };
-            ImGui::SetNextItemWidth(76);
-            ImGui::Combo("##w3rad", &ui.world3d_radius_idx, r3_opts, 4);
+            const char* r3_opts[] = { "R=32 (65x65)", "R=64 (129x129)", "R=96 (193x193)", "R=128 (257x257)", "R=160 (321x321)" };
+            ImGui::SetNextItemWidth(134);
+            ImGui::Combo("##w3rad", &ui.world3d_radius_idx, r3_opts, 5);
             ImGui::SameLine(0, 8);
 
             if (ImGui::Checkbox("Follow##w3fol", &ui.world3d_follow_bot) && ui.world3d_follow_bot) {
@@ -821,7 +826,7 @@ static void render_subtab_world(UiState& ui, const BotSnapshot& b, const Backend
             }
             ImGui::SameLine(0, 8);
             if (SubtleButton("Reset##w3rst")) {
-                ui.world3d_yaw = 45.0f; ui.world3d_pitch = 48.0f; ui.world3d_zoom = 24.0f;
+                ui.world3d_yaw = 45.0f; ui.world3d_pitch = isFree3D ? 38.0f : 48.0f; ui.world3d_zoom = 38.0f;
                 ui.world3d_pan_x = 0.0f; ui.world3d_pan_y = 0.0f; ui.world3d_pan_z = 0.0f;
                 ui.world3d_follow_bot = true;
                 ui.world3d_has_sel = false;
@@ -829,7 +834,7 @@ static void render_subtab_world(UiState& ui, const BotSnapshot& b, const Backend
 
             // Hint bar ringkas
             ImGui::TextColored(g_theme.text_muted,
-                "Kontrol: Klik Kiri = Walk-To | Drag Kiri = Pan | Drag Kanan = Orbit/Tilt | Scroll = Zoom | Shift+Drag = Box Select | Q/E = Putar | T = Top-Down");
+                "Kamera: W/A/S/D atau Panah = Maju/Mundur/Geser | Space/C = Naik/Turun | Scroll = Zoom | Drag Kiri = Pan | Drag Kanan = Orbit | Klik Kiri = Walk-To | Shift+Drag = Box");
 
             ImVec2 p0 = ImGui::GetCursorScreenPos();
             ImVec2 sz = ImGui::GetContentRegionAvail();
@@ -848,29 +853,63 @@ static void render_subtab_world(UiState& ui, const BotSnapshot& b, const Backend
             cam.panX = ui.world3d_pan_x;
             cam.panY = ui.world3d_pan_y;
             cam.panZ = ui.world3d_pan_z;
+            cam.perspective = isFree3D;
+            cam.topDown2D = isTop2D;
             cam.followBot = ui.world3d_follow_bot;
             cam.showBadges = ui.world3d_show_badges;
             cam.showGrid = ui.world3d_show_grid;
 
             ImGuiIO& io = ImGui::GetIO();
+            auto move_camera_dir = [&](float fwdAmt, float rightAmt, float upAmt) {
+                float effYaw = isTop2D ? 0.0f : ui.world3d_yaw;
+                float yr = effYaw * 3.14159265f / 180.0f;
+                // Camera horizontal forward = (-sin(yaw), -cos(yaw)), right = (cos(yaw), -sin(yaw))
+                float fx = -std::sin(yr), fz = -std::cos(yr);
+                float rx = std::cos(yr), rz = -std::sin(yr);
+                ui.world3d_pan_x += fx * fwdAmt + rx * rightAmt;
+                ui.world3d_pan_z += fz * fwdAmt + rz * rightAmt;
+                ui.world3d_pan_y = std::clamp(ui.world3d_pan_y + upAmt, -48.0f, 64.0f);
+                ui.world3d_follow_bot = false;
+            };
+
             if (hovered) {
-                // Smooth scroll zoom
+                // Smooth scroll zoom (3 blok sangat dekat s/d 180 blok full map!)
                 if (io.MouseWheel != 0.0f) {
-                    ui.world3d_zoom = std::clamp(ui.world3d_zoom * (io.MouseWheel > 0 ? 0.85f : 1.17f), 5.0f, 95.0f);
+                    ui.world3d_zoom = std::clamp(ui.world3d_zoom * (io.MouseWheel > 0 ? 0.85f : 1.17f), 3.0f, 180.0f);
                 }
                 // Right-drag or Middle-drag: smooth 3D orbit (Yaw + Pitch!)
-                if (ImGui::IsMouseDragging(ImGuiMouseButton_Right) || ImGui::IsMouseDragging(ImGuiMouseButton_Middle)) {
+                if (!isTop2D && (ImGui::IsMouseDragging(ImGuiMouseButton_Right) || ImGui::IsMouseDragging(ImGuiMouseButton_Middle))) {
                     ImVec2 d = io.MouseDelta;
                     ui.world3d_yaw = std::fmod(ui.world3d_yaw - d.x * 0.45f + 360.0f, 360.0f);
-                    ui.world3d_pitch = std::clamp(ui.world3d_pitch + d.y * 0.38f, 15.0f, 89.0f);
+                    ui.world3d_pitch = std::clamp(ui.world3d_pitch + d.y * 0.38f, 12.0f, 89.0f);
                 }
-                // Keyboard shortcuts while hovering map
+                // Keyboard camera fly/move (W/A/S/D, panah, Space/C, Z/X, Q/E, F, T, R)
                 if (!io.WantTextInput) {
-                    if (ImGui::IsKeyPressed(ImGuiKey_Q)) ui.world3d_yaw = std::fmod(ui.world3d_yaw - 90.0f + 360.0f, 360.0f);
-                    if (ImGui::IsKeyPressed(ImGuiKey_E)) ui.world3d_yaw = std::fmod(ui.world3d_yaw + 90.0f, 360.0f);
-                    if (ImGui::IsKeyPressed(ImGuiKey_T)) ui.world3d_pitch = (ui.world3d_pitch > 70.0f) ? 48.0f : 88.5f;
+                    float dt = std::clamp(io.DeltaTime, 0.004f, 0.05f);
+                    float spd = std::max(12.0f, ui.world3d_zoom * 0.95f) * (io.KeyShift ? 2.2f : 1.0f) * dt;
+                    float mf = 0.0f, mr = 0.0f, mu = 0.0f;
+                    if (ImGui::IsKeyDown(ImGuiKey_W) || ImGui::IsKeyDown(ImGuiKey_UpArrow)) mf += spd;
+                    if (ImGui::IsKeyDown(ImGuiKey_S) || ImGui::IsKeyDown(ImGuiKey_DownArrow)) mf -= spd;
+                    if (ImGui::IsKeyDown(ImGuiKey_D) || ImGui::IsKeyDown(ImGuiKey_RightArrow)) mr += spd;
+                    if (ImGui::IsKeyDown(ImGuiKey_A) || ImGui::IsKeyDown(ImGuiKey_LeftArrow)) mr -= spd;
+                    if (ImGui::IsKeyDown(ImGuiKey_Space) || ImGui::IsKeyDown(ImGuiKey_PageUp)) mu += spd * 0.65f;
+                    if (ImGui::IsKeyDown(ImGuiKey_C) || ImGui::IsKeyDown(ImGuiKey_PageDown)) mu -= spd * 0.65f;
+                    if (mf != 0.0f || mr != 0.0f || mu != 0.0f) move_camera_dir(mf, mr, mu);
+
+                    if (ImGui::IsKeyDown(ImGuiKey_Z)) ui.world3d_zoom = std::clamp(ui.world3d_zoom * (1.0f - 1.4f * dt), 3.0f, 180.0f);
+                    if (ImGui::IsKeyDown(ImGuiKey_X)) ui.world3d_zoom = std::clamp(ui.world3d_zoom * (1.0f + 1.4f * dt), 3.0f, 180.0f);
+
+                    if (!isTop2D && ImGui::IsKeyPressed(ImGuiKey_Q)) ui.world3d_yaw = std::fmod(ui.world3d_yaw - 90.0f + 360.0f, 360.0f);
+                    if (!isTop2D && ImGui::IsKeyPressed(ImGuiKey_E)) ui.world3d_yaw = std::fmod(ui.world3d_yaw + 90.0f, 360.0f);
+                    if (ImGui::IsKeyPressed(ImGuiKey_F)) {
+                        ui.world3d_follow_bot = true;
+                        ui.world3d_pan_x = 0.0f; ui.world3d_pan_y = 0.0f; ui.world3d_pan_z = 0.0f;
+                    }
+                    if (ImGui::IsKeyPressed(ImGuiKey_T)) {
+                        ui.world_view_mode = (ui.world_view_mode == 2) ? 0 : 2;
+                    }
                     if (ImGui::IsKeyPressed(ImGuiKey_R)) {
-                        ui.world3d_yaw = 45.0f; ui.world3d_pitch = 48.0f; ui.world3d_zoom = 24.0f;
+                        ui.world3d_yaw = 45.0f; ui.world3d_pitch = isFree3D ? 38.0f : 48.0f; ui.world3d_zoom = 38.0f;
                         ui.world3d_pan_x = 0.0f; ui.world3d_pan_y = 0.0f; ui.world3d_pan_z = 0.0f;
                         ui.world3d_follow_bot = true;
                     }
@@ -881,10 +920,16 @@ static void render_subtab_world(UiState& ui, const BotSnapshot& b, const Backend
                 }
             }
 
-            // Re-sync camera after orbit/zoom
+            // Re-sync camera after orbit/zoom/WASD
             cam.yawDeg = ui.world3d_yaw;
             cam.pitchDeg = ui.world3d_pitch;
             cam.zoom = ui.world3d_zoom;
+            cam.panX = ui.world3d_pan_x;
+            cam.panY = ui.world3d_pan_y;
+            cam.panZ = ui.world3d_pan_z;
+            cam.followBot = ui.world3d_follow_bot;
+            cam.perspective = (ui.world_view_mode == 1);
+            cam.topDown2D = (ui.world_view_mode == 2);
 
             bool snapOk = (w3.valid && w3.botId == b.id);
             World3DVoxelHit hoverHit;
@@ -928,13 +973,15 @@ static void render_subtab_world(UiState& ui, const BotSnapshot& b, const Backend
                 } else if (!io.KeyShift && ImGui::IsMouseDragging(ImGuiMouseButton_Left, 4.0f)) {
                     // Left-drag: smooth ground-plane pan!
                     ImVec2 d = io.MouseDelta;
-                    float yawRad = ui.world3d_yaw * 3.14159265f / 180.0f;
+                    float effYaw = isTop2D ? 0.0f : ui.world3d_yaw;
+                    float yawRad = effYaw * 3.14159265f / 180.0f;
                     float scale = (ui.world3d_zoom * 2.0f) / std::max(1.0f, sz.y);
                     float rightX = std::cos(yawRad);
                     float rightZ = -std::sin(yawRad);
                     float fwdX = -std::sin(yawRad);
                     float fwdZ = -std::cos(yawRad);
-                    float pitchScale = 1.0f / std::max(0.28f, std::sin(ui.world3d_pitch * 3.14159265f / 180.0f));
+                    float effPitch = isTop2D ? 89.5f : ui.world3d_pitch;
+                    float pitchScale = 1.0f / std::max(0.28f, std::sin(effPitch * 3.14159265f / 180.0f));
                     ui.world3d_pan_x += (-d.x * rightX + d.y * fwdX * pitchScale) * scale;
                     ui.world3d_pan_z += (-d.x * rightZ + d.y * fwdZ * pitchScale) * scale;
                     ui.world3d_follow_bot = false;
@@ -1054,7 +1101,7 @@ static void render_subtab_world(UiState& ui, const BotSnapshot& b, const Backend
                     ImVec2 cc(p1.x - 32, p0.y + 32);
                     dl->AddCircleFilled(cc, 22.0f, IM_COL32(12, 16, 24, 205), 24);
                     dl->AddCircle(cc, 22.0f, IM_COL32(90, 108, 138, 175), 24, 1.2f);
-                    float yr = ui.world3d_yaw * 3.14159265f / 180.0f;
+                    float yr = (isTop2D ? 0.0f : ui.world3d_yaw) * 3.14159265f / 180.0f;
                     // North (-Z) vector projected in screen plane
                     float nx = -std::sin(yr) * 14.0f;
                     float ny = -std::cos(yr) * 14.0f;
@@ -1140,225 +1187,57 @@ static void render_subtab_world(UiState& ui, const BotSnapshot& b, const Backend
                 ImGui::PopStyleVar();
                 ImGui::PopStyleColor(2);
             }
-        } else {
-        const WorldSlice& ws = snap.worldSlice;
-        int n = ws.size > 0 ? ws.size : 129;
 
-        int* active_y = ui.world_lock_y ? &ui.world_locked_y : &ui.world_y_offset;
-        if (ImGui::Checkbox("Pin Y##wpin", &ui.world_lock_y) && ui.world_lock_y && ws.valid && ws.botId == b.id) {
-            ui.world_locked_y = ws.centerY;
-        }
-        ImGui::SameLine(0, 8);
-        ImGui::AlignTextToFramePadding(); ImGui::TextColored(g_theme.text_muted, ui.world_lock_y ? "Lock Y" : "Offset Y");
-        ImGui::SameLine(0, 6);
-        if (SubtleButton("-10##y10")) *active_y -= 10;
-        ImGui::SameLine(0, 4);
-        if (SubtleButton("-1##y1")) *active_y -= 1;
-        ImGui::SameLine(0, 4);
-        ImGui::SetNextItemWidth(64);
-        ImGui::InputInt("##wy", active_y, 0, 0);
-        ImGui::SameLine(0, 4);
-        if (SubtleButton("+1##y1p")) *active_y += 1;
-        ImGui::SameLine(0, 4);
-        if (SubtleButton("+10##y10p")) *active_y += 10;
-        ImGui::SameLine(0, 4);
-        if (SubtleButton(ui.world_lock_y ? "Bot##y0" : "0##y0")) {
-            if (ui.world_lock_y) {
-                ui.world_locked_y = static_cast<int>(std::floor(b.posY - 1.62 + 0.15));
-            } else {
-                ui.world_y_offset = 0;
-            }
-        }
+            // On-Screen Floating Camera Control Pad (pojok kanan-bawah: bisa klik/tahan untuk maju/mundur/geser/zoom/tilt!)
+            if (sz.x > 340.0f && sz.y > 220.0f) {
+                float padW = 204.0f, padH = isTop2D ? 96.0f : 122.0f;
+                ImVec2 padPos(p1.x - padW - 10.0f, p1.y - padH - 10.0f);
+                ImGui::SetCursorScreenPos(padPos);
+                ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.05f, 0.07f, 0.11f, 0.88f));
+                ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.32f, 0.40f, 0.54f, 0.72f));
+                ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 8.0f);
+                if (ImGui::BeginChild("##w3campad", ImVec2(padW, padH), ImGuiChildFlags_Borders, ImGuiWindowFlags_NoScrollbar)) {
+                    float dt = std::clamp(io.DeltaTime, 0.004f, 0.05f);
+                    float step = std::max(14.0f, ui.world3d_zoom * 0.95f) * dt;
+                    auto hold_btn = [&](const char* lbl, float w) -> bool {
+                        ImGui::Button(lbl, ImVec2(w, 22));
+                        return ImGui::IsItemActive();
+                    };
 
-        ImGui::SameLine(0, 12);
-        const char* rad_opts[] = { "Auto (RD)", "64 (129x129)", "96 (193x193)", "128 (257x257)", "160 (321x321)" };
-        ImGui::SetNextItemWidth(134);
-        ImGui::Combo("##wrad", &ui.world_half_size_idx, rad_opts, 5);
+                    ImGui::SetCursorPos(ImVec2(8, 7));
+                    if (hold_btn("Maju (W)##cw", 90)) move_camera_dir(step, 0, 0);
+                    ImGui::SameLine(0, 6);
+                    if (hold_btn("Naik##cu", 42)) move_camera_dir(0, 0, step * 0.6f);
+                    ImGui::SameLine(0, 4);
+                    if (hold_btn("Z+##czi", 42)) ui.world3d_zoom = std::clamp(ui.world3d_zoom * (1.0f - 1.4f * dt), 3.0f, 180.0f);
 
-        ImGui::SameLine(0, 10);
-        if (SubtleButton("-##wz")) ui.world_zoom = std::clamp(ui.world_zoom * 0.78f, 0.04f, 8.0f);
-        ImGui::SameLine(0, 4);
-        ImGui::AlignTextToFramePadding();
-        ImGui::Text("%d%%", static_cast<int>(ui.world_zoom * 100));
-        ImGui::SameLine(0, 4);
-        if (SubtleButton("+##wz")) ui.world_zoom = std::clamp(ui.world_zoom * 1.28f, 0.04f, 8.0f);
-        ImGui::SameLine(0, 4);
-        bool want_fit = SubtleButton("Fit##wfit");
+                    ImGui::SetCursorPos(ImVec2(8, 33));
+                    if (hold_btn("Kiri##cl", 43)) move_camera_dir(0, -step, 0);
+                    ImGui::SameLine(0, 4);
+                    if (hold_btn("Kanan##cr", 43)) move_camera_dir(0, step, 0);
+                    ImGui::SameLine(0, 6);
+                    if (hold_btn("Turun##cd", 42)) move_camera_dir(0, 0, -step * 0.6f);
+                    ImGui::SameLine(0, 4);
+                    if (hold_btn("Z-##czo", 42)) ui.world3d_zoom = std::clamp(ui.world3d_zoom * (1.0f + 1.4f * dt), 3.0f, 180.0f);
 
-        // Row 2: Info map + Legenda warna yang ringkas (tidak terpotong kanan)
-        if (ws.valid && ws.botId == b.id) {
-            ImGui::TextColored(g_theme.text_muted, "Map: %dx%d  |  Y=%d  |  RD=%dc",
-                               ws.size, ws.size, ws.centerY, b.renderDistance > 0 ? b.renderDistance : ws.renderDistance);
-            ImGui::SameLine(0, 16);
-        }
-        auto leg = [&](const char* txt, ImU32 col) {
-            ImVec2 lp = ImGui::GetCursorScreenPos();
-            ImGui::GetWindowDrawList()->AddRectFilled(ImVec2(lp.x, lp.y + 3), ImVec2(lp.x + 10, lp.y + 13), col, 2.0f);
-            ImGui::Dummy(ImVec2(12, 16));
-            ImGui::SameLine(0, 3);
-            ImGui::TextColored(g_theme.text_muted, "%s", txt);
-            ImGui::SameLine(0, 9);
-        };
-        leg("Floor", IM_COL32(38, 49, 67, 255));
-        leg("Dinding", IM_COL32(71, 85, 105, 255));
-        leg("Atas", IM_COL32(124, 139, 161, 255));
-        leg("Gua", IM_COL32(24, 32, 48, 255));
-        leg("Water", IM_COL32(37, 99, 235, 255));
-        leg("Lava", IM_COL32(239, 68, 68, 255));
-        leg("Chest", IM_COL32(245, 158, 11, 255));
-        leg("Ore", IM_COL32(56, 189, 248, 255));
-        leg("Redstone", IM_COL32(251, 113, 133, 255));
-        ImGui::NewLine();
+                    ImGui::SetCursorPos(ImVec2(8, 59));
+                    if (hold_btn("Mundur (S)##cs", 90)) move_camera_dir(-step, 0, 0);
+                    ImGui::SameLine(0, 6);
+                    if (ImGui::Button("Bot (F)##cf", ImVec2(88, 22))) {
+                        ui.world3d_follow_bot = true;
+                        ui.world3d_pan_x = 0.0f; ui.world3d_pan_y = 0.0f; ui.world3d_pan_z = 0.0f;
+                    }
 
-        ImVec2 p0 = ImGui::GetCursorScreenPos();
-        ImVec2 sz = ImGui::GetContentRegionAvail();
-        if (sz.x < 120) sz.x = 120;
-        if (sz.y < 140) sz.y = 140;
-        ImVec2 p1(p0.x + sz.x, p0.y + sz.y);
-
-        // Skala dasar 8 px/blok pada zoom 100% supaya map terbaca jelas; "Fit" menghitung skala agar pas semua area
-        const float base_t = 8.0f;
-        if (want_fit) {
-            float fit_z = std::min(sz.x / (static_cast<float>(n) * base_t), sz.y / (static_cast<float>(n) * base_t));
-            ui.world_zoom = std::clamp(fit_z, 0.04f, 8.0f);
-            ui.world_pan_x = 0.0f;
-            ui.world_pan_y = 0.0f;
-        }
-
-        ImGui::InvisibleButton("##worldcanvas", sz,
-                               ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight);
-        bool hovered = ImGui::IsItemHovered();
-        if (hovered) {
-            float wheel = ImGui::GetIO().MouseWheel;
-            if (wheel != 0.0f) ui.world_zoom = std::clamp(ui.world_zoom * (wheel > 0 ? 1.18f : 0.84f), 0.04f, 8.0f);
-            if (ImGui::IsMouseDragging(ImGuiMouseButton_Right) || ImGui::IsMouseDragging(ImGuiMouseButton_Left, 4.0f)) {
-                ImVec2 d = ImGui::GetIO().MouseDelta;
-                ui.world_pan_x += d.x;
-                ui.world_pan_y += d.y;
-            }
-        }
-
-        ImDrawList* dl = ImGui::GetWindowDrawList();
-        dl->PushClipRect(p0, p1, true);
-        dl->AddRectFilled(p0, p1, IM_COL32(9, 12, 18, 255));
-
-        if (!ws.valid || ws.botId != b.id || ws.grid.empty()) {
-            dl->AddText(ImVec2(p0.x + 20, p0.y + 20), IM_COL32(160, 170, 190, 255),
-                        "Menunggu data chunk dari worldTracker...");
-        } else {
-            float tsz = base_t * ui.world_zoom;
-            float ox = p0.x + (sz.x - n * tsz) * 0.5f + ui.world_pan_x;
-            float oy = p0.y + (sz.y - n * tsz) * 0.5f + ui.world_pan_y;
-
-            auto tile_color = [](int code) -> ImU32 {
-                switch (code) {
-                    case 1:  return IM_COL32(38, 49, 67, 255);    // lantai (1 blok bawah)
-                    case 2:  return IM_COL32(71, 85, 105, 255);   // dinding batu/deepslate
-                    case 3:  return IM_COL32(56, 189, 248, 255);  // ore / berharga
-                    case 4:  return IM_COL32(37, 99, 235, 255);   // air / es
-                    case 5:  return IM_COL32(239, 68, 68, 255);   // lava / bahaya
-                    case 6:  return IM_COL32(245, 158, 11, 255);  // chest / hopper / crafter
-                    case 7:  return IM_COL32(124, 58, 237, 255);  // obsidian / bedrock
-                    case 8:  return IM_COL32(24, 32, 48, 255);    // gua / drop 2-4 blok
-                    case 9:  return IM_COL32(17, 22, 34, 255);    // udara terload (dalam chunk)
-                    case 10: return IM_COL32(251, 113, 133, 255); // redstone / piston / observer
-                    case 11: return IM_COL32(87, 128, 24, 255);   // kayu / tanah / alam
-                    case 12: return IM_COL32(124, 139, 161, 255); // dinding terbuka di atas
-                    default: return IM_COL32(15, 19, 28, 255);
-                }
-            };
-
-            float gap = (tsz >= 4.0f) ? 0.5f : 0.0f;
-            for (int dz = 0; dz < n; ++dz) {
-                float y = oy + dz * tsz;
-                if (y + tsz < p0.y || y > p1.y) continue;
-                for (int dx = 0; dx < n; ++dx) {
-                    float x = ox + dx * tsz;
-                    if (x + tsz < p0.x || x > p1.x) continue;
-                    size_t idx = static_cast<size_t>(dz * n + dx);
-                    if (idx >= ws.grid.size()) continue;
-                    int code = ws.grid[idx];
-                    if (code == 0) continue; // belum ter-decode
-                    dl->AddRectFilled(ImVec2(x, y), ImVec2(x + std::max(1.0f, tsz - gap), y + std::max(1.0f, tsz - gap)), tile_color(code));
-                }
-            }
-
-            // Garis batas chunk (setiap 16 blok) bila cukup jelas
-            if (tsz >= 2.2f) {
-                int min_wx = ws.centerX - ws.halfSize;
-                int min_wz = ws.centerZ - ws.halfSize;
-                int first_cx = ((min_wx >> 4) + 1) << 4;
-                for (int wx = first_cx; wx <= ws.centerX + ws.halfSize; wx += 16) {
-                    float gx_line = ox + static_cast<float>(wx - min_wx) * tsz;
-                    if (gx_line >= p0.x && gx_line <= p1.x) {
-                        dl->AddLine(ImVec2(gx_line, std::max(p0.y, oy)), ImVec2(gx_line, std::min(p1.y, oy + n * tsz)), IM_COL32(255, 255, 255, 22));
+                    if (!isTop2D) {
+                        ImGui::SetCursorPos(ImVec2(8, 88));
+                        ImGui::SetNextItemWidth(188);
+                        ImGui::SliderFloat("##w3tilt", &ui.world3d_pitch, 12.0f, 89.0f, "Tilt %.0f°");
                     }
                 }
-                int first_cz = ((min_wz >> 4) + 1) << 4;
-                for (int wz = first_cz; wz <= ws.centerZ + ws.halfSize; wz += 16) {
-                    float gz_line = oy + static_cast<float>(wz - min_wz) * tsz;
-                    if (gz_line >= p0.y && gz_line <= p1.y) {
-                        dl->AddLine(ImVec2(std::max(p0.x, ox), gz_line), ImVec2(std::min(p1.x, ox + n * tsz), gz_line), IM_COL32(255, 255, 255, 22));
-                    }
-                }
+                ImGui::EndChild();
+                ImGui::PopStyleVar();
+                ImGui::PopStyleColor(2);
             }
-
-            // Batas kotak map aktif
-            dl->AddRect(ImVec2(ox, oy), ImVec2(ox + n * tsz, oy + n * tsz), IM_COL32(75, 92, 122, 150));
-
-            // A* path
-            if (ws.path.size() >= 2) {
-                for (size_t i = 0; i + 1 < ws.path.size(); ++i) {
-                    ImVec2 a(ox + (ws.path[i].first + ws.halfSize + 0.5f) * tsz, oy + (ws.path[i].second + ws.halfSize + 0.5f) * tsz);
-                    ImVec2 c(ox + (ws.path[i + 1].first + ws.halfSize + 0.5f) * tsz, oy + (ws.path[i + 1].second + ws.halfSize + 0.5f) * tsz);
-                    dl->AddLine(a, c, ImGui::GetColorU32(g_theme.accent), 2.2f);
-                }
-            }
-
-            // Players around
-            for (const auto& pl : ws.players) {
-                float px = ox + (pl.dx + ws.halfSize + 0.5f) * tsz;
-                float py = oy + (pl.dz + ws.halfSize + 0.5f) * tsz;
-                ImU32 pcol = pl.trusted ? IM_COL32(16, 185, 129, 255) : IM_COL32(239, 68, 68, 255);
-                dl->AddCircleFilled(ImVec2(px, py), std::max(4.5f, tsz * 0.36f), pcol);
-                dl->AddText(ImVec2(px + 6, py - 7), IM_COL32(240, 244, 248, 240), pl.name.c_str());
-            }
-
-            // Bot marker + facing arrow at center
-            float bx = ox + (ws.halfSize + 0.5f) * tsz;
-            float by = oy + (ws.halfSize + 0.5f) * tsz;
-            float rad = ws.yaw * 3.14159265f / 180.0f;
-            float fx = -std::sin(rad) * std::max(10.0f, tsz * 0.8f);
-            float fz = std::cos(rad) * std::max(10.0f, tsz * 0.8f);
-            dl->AddLine(ImVec2(bx, by), ImVec2(bx + fx, by + fz), ImGui::GetColorU32(g_theme.accent), 2.5f);
-            dl->AddCircleFilled(ImVec2(bx, by), std::max(5.5f, tsz * 0.42f), IM_COL32(248, 250, 252, 255));
-            dl->AddCircle(ImVec2(bx, by), std::max(5.5f, tsz * 0.42f), ImGui::GetColorU32(g_theme.accent), 0, 2.0f);
-
-            if (hovered) {
-                ImVec2 mp = ImGui::GetIO().MousePos;
-                int gx = static_cast<int>(std::floor((mp.x - ox) / tsz));
-                int gz = static_cast<int>(std::floor((mp.y - oy) / tsz));
-                if (gx >= 0 && gz >= 0 && gx < n && gz < n) {
-                    int tx = ws.centerX + (gx - ws.halfSize);
-                    int tz = ws.centerZ + (gz - ws.halfSize);
-                    ImVec2 hp(ox + gx * tsz, oy + gz * tsz);
-                    dl->AddRect(hp, ImVec2(hp.x + std::max(2.0f, tsz), hp.y + std::max(2.0f, tsz)), ImGui::GetColorU32(g_theme.accent), 0.0f, 0, 2.0f);
-                    if (!ui.coords_hidden_runtime) {
-                        ImGui::SetTooltip("X=%d  Y=%d  Z=%d\n(Klik kiri: Walk-To | Drag: Geser)", tx, ws.centerY, tz);
-                    }
-                    ImVec2 drag_d = ImGui::GetMouseDragDelta(ImGuiMouseButton_Left);
-                    if (ImGui::IsMouseReleased(ImGuiMouseButton_Left) && std::hypot(drag_d.x, drag_d.y) < 4.0f) {
-                        auto p = mini_json::Value::make_obj();
-                        p.obj["x"] = mini_json::Value::make_num(tx);
-                        p.obj["y"] = mini_json::Value::make_num(ws.centerY);
-                        p.obj["z"] = mini_json::Value::make_num(tz);
-                        post_bot(b.id, "/goto", p);
-                        ui.show_toast("Walk-to dikirim");
-                    }
-                }
-            }
-        }
-        dl->PopClipRect();
         }
     } else {
         // Containers Tab
@@ -2633,14 +2512,12 @@ void render_page_bots(UiState& ui, const BackendSnapshot& snap) {
         sync_bot_edit_buffers(ui, info, snap);
 
         static const int kWorldRadiusChoices[] = { 0, 64, 96, 128, 160 };
-        static const int kWorld3DRadiusChoices[] = { 24, 32, 48, 64 };
+        static const int kWorld3DRadiusChoices[] = { 32, 64, 96, 128, 160 };
         int whs = kWorldRadiusChoices[std::clamp(ui.world_half_size_idx, 0, 4)];
-        int w3r = kWorld3DRadiusChoices[std::clamp(ui.world3d_radius_idx, 0, 3)];
+        int w3r = kWorld3DRadiusChoices[std::clamp(ui.world3d_radius_idx, 0, 4)];
         bool on_world_map = (ui.active_top_page == 0 && ui.active_bot_subtab == 1 && ui.world_subtab == 0);
-        bool need_ws = on_world_map && !ui.world_mode_3d;
-        bool need_w3d = on_world_map && ui.world_mode_3d;
-        g_backend.set_focus_bot(info.id, ui.world_y_offset, need_ws, whs, ui.world_lock_y, ui.world_locked_y,
-                                need_w3d, w3r, ui.world3d_cut_enabled, ui.world3d_cut_y);
+        g_backend.set_focus_bot(info.id, ui.world_y_offset, false, whs, ui.world_lock_y, ui.world_locked_y,
+                                on_world_map, w3r, ui.world3d_cut_enabled, ui.world3d_cut_y);
 
         // Simple Minimal Header Strip
         float hdr_w = ImGui::GetContentRegionAvail().x;

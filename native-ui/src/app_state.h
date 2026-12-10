@@ -273,9 +273,9 @@ struct WorldSlice {
 };
 
 struct World3DVoxel {
-    int8_t dx = 0;
-    int8_t dy = 0;
-    int8_t dz = 0;
+    int16_t dx = 0;
+    int16_t dy = 0;
+    int16_t dz = 0;
     uint8_t matId = 0;
     uint8_t faceMask = 0;
 };
@@ -531,8 +531,8 @@ struct UiState {
     bool prof_autopay = false;
     char prof_autopay_target[64] = "";
 
-    // Worldview (2D & 3D Factorio Isometric)
-    bool world_mode_3d = true;
+    // Worldview (3D Factorio Isometric, Free 3D Perspective, & 2D Top-Down Textured)
+    int world_view_mode = 0; // 0: 3D Isometrik (Factorio), 1: Free 3D (Perspektif), 2: 2D Top-Down (Tekstur Minecraft)
     float world_zoom = 1.0f;
     float world_pan_x = 0.0f;
     float world_pan_y = 0.0f;
@@ -541,12 +541,12 @@ struct UiState {
     int world_locked_y = -59;
     int world_half_size_idx = 0; // 0:Auto (RD), 1:64, 2:96, 3:128, 4:160
 
-    int world3d_radius_idx = 1; // 0:24, 1:32, 2:48, 3:64
+    int world3d_radius_idx = 1; // 0:32, 1:64, 2:96, 3:128, 4:160 (Full)
     bool world3d_cut_enabled = false;
     int world3d_cut_y = 80;
     float world3d_yaw = 45.0f;
     float world3d_pitch = 48.0f;
-    float world3d_zoom = 24.0f;
+    float world3d_zoom = 38.0f;
     float world3d_pan_x = 0.0f;
     float world3d_pan_y = 0.0f;
     float world3d_pan_z = 0.0f;

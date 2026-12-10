@@ -447,27 +447,32 @@ in vec2 aUV;
 in float aShade;
 in float aEmissive;
 uniform mat4 uMVP;
+uniform float uHeightStrength;
 out vec2 vUV;
 out float vShade;
 out float vEmissive;
+out float vHeightTint;
 void main() {
     gl_Position = uMVP * vec4(aPos, 1.0);
     vUV = aUV;
     vShade = aShade;
     vEmissive = aEmissive;
+    float h = clamp(0.92 + aPos.y * 0.0085, 0.72, 1.16);
+    vHeightTint = mix(1.0, h, uHeightStrength);
 }
 )";
     const char* blockFS = R"(#version 130
 in vec2 vUV;
 in float vShade;
 in float vEmissive;
+in float vHeightTint;
 uniform sampler2D uAtlas;
 uniform vec3 uAmbient;
 out vec4 FragColor;
 void main() {
     vec4 tex = texture(uAtlas, vUV);
     if (tex.a < 0.05) discard;
-    float light = mix(vShade, 1.08, vEmissive);
+    float light = mix(vShade * vHeightTint, 1.08, vEmissive);
     vec3 col = tex.rgb * light * mix(uAmbient, vec3(1.0), vEmissive);
     FragColor = vec4(col, tex.a);
 }
@@ -993,10 +998,11 @@ void WorldRenderer3D::computeMatrices(
     float outCenter[3]
 ) const {
     float aspect = (height > 0) ? (static_cast<float>(width) / static_cast<float>(height)) : 1.0f;
-    float yaw = cam.yawDeg * 3.14159265f / 180.0f;
-    float pitch = std::clamp(cam.pitchDeg, 12.0f, 89.2f) * 3.14159265f / 180.0f;
+    float yawDeg = cam.topDown2D ? 0.0f : cam.yawDeg;
+    float pitchDeg = cam.topDown2D ? 89.5f : std::clamp(cam.pitchDeg, 10.0f, 89.5f);
+    float yaw = yawDeg * 3.14159265f / 180.0f;
+    float pitch = pitchDeg * 3.14159265f / 180.0f;
 
-    // Camera looks FROM +camDir TOWARD center (orthographic Factorio RTS camera!)
     float cp = std::cos(pitch), sp = std::sin(pitch);
     float cy = std::cos(yaw), sy = std::sin(yaw);
 
@@ -1012,7 +1018,12 @@ void WorldRenderer3D::computeMatrices(
     float ry = 0.0f;
     float rz = outFwd[0];
     float rlen = std::sqrt(rx * rx + rz * rz);
-    if (rlen < 1e-5f) { rx = 1.0f; rz = 0.0f; rlen = 1.0f; }
+    if (rlen < 1e-5f) {
+        rx = cy;
+        rz = -sy;
+        rlen = std::sqrt(rx * rx + rz * rz);
+        if (rlen < 1e-5f) { rx = 1.0f; rz = 0.0f; rlen = 1.0f; }
+    }
     outRight[0] = rx / rlen;
     outRight[1] = ry;
     outRight[2] = rz / rlen;
@@ -1029,7 +1040,8 @@ void WorldRenderer3D::computeMatrices(
     outCenter[1] = cyPos;
     outCenter[2] = cz;
 
-    float dist = 160.0f;
+    bool usePersp = (cam.perspective && !cam.topDown2D);
+    float dist = usePersp ? std::clamp(cam.zoom * 1.45f, 4.0f, 280.0f) : 340.0f;
     float ex = cx + eyeDir[0] * dist;
     float ey = cyPos + eyeDir[1] * dist;
     float ez = cz + eyeDir[2] * dist;
@@ -1045,17 +1057,28 @@ void WorldRenderer3D::computeMatrices(
         1.0f
     };
 
-    float halfH = std::clamp(cam.zoom, 4.0f, 110.0f);
-    float halfW = halfH * aspect;
-    float zn = -180.0f;
-    float zf = 420.0f;
-
     float P[16] = {};
-    P[0] = 1.0f / halfW;
-    P[5] = 1.0f / halfH;
-    P[10] = -2.0f / (zf - zn);
-    P[14] = -(zf + zn) / (zf - zn);
-    P[15] = 1.0f;
+    if (usePersp) {
+        float fovRad = 52.0f * 3.14159265f / 180.0f;
+        float f = 1.0f / std::tan(fovRad * 0.5f);
+        float zn = 0.5f;
+        float zf = 820.0f;
+        P[0] = f / aspect;
+        P[5] = f;
+        P[10] = (zf + zn) / (zn - zf);
+        P[11] = -1.0f;
+        P[14] = (2.0f * zf * zn) / (zn - zf);
+    } else {
+        float halfH = std::clamp(cam.zoom, 3.0f, 185.0f);
+        float halfW = halfH * aspect;
+        float zn = -520.0f;
+        float zf = 960.0f;
+        P[0] = 1.0f / halfW;
+        P[5] = 1.0f / halfH;
+        P[10] = -2.0f / (zf - zn);
+        P[14] = -(zf + zn) / (zf - zn);
+        P[15] = 1.0f;
+    }
 
     mat4Mul(P, V, outMVP);
 }
@@ -1116,11 +1139,14 @@ uint32_t WorldRenderer3D::render(
     float ambR = 1.0f, ambG = 1.0f, ambB = 1.0f;
     if (snap.dimension == 1) { ambR = 1.05f; ambG = 0.88f; ambB = 0.84f; }
 
+    float heightStrength = cam.topDown2D ? 1.0f : 0.45f;
+
     // 1) Opaque Minecraft blocks pass
     g_gl.UseProgram(block_prog_);
     g_gl.UniformMatrix4fv(g_gl.GetUniformLocation(block_prog_, "uMVP"), 1, GL_FALSE, mvp);
     g_gl.Uniform1i(g_gl.GetUniformLocation(block_prog_, "uAtlas"), 0);
     g_gl.Uniform3f(g_gl.GetUniformLocation(block_prog_, "uAmbient"), ambR, ambG, ambB);
+    g_gl.Uniform1f(g_gl.GetUniformLocation(block_prog_, "uHeightStrength"), heightStrength);
     g_gl.ActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, atlas_tex_);
 
@@ -1159,13 +1185,14 @@ uint32_t WorldRenderer3D::render(
         }
     }
 
-    // Optional chunk/ground reference grid
+    // Optional chunk/ground reference grid (supports full R=160)
     if (cam.showGrid || !snap.valid || snap.voxels.empty()) {
-        int rad = snap.valid ? std::min(snap.radius, 48) : 24;
+        int rad = snap.valid ? std::min(snap.radius, 160) : 32;
+        int step = (rad > 64) ? 16 : 4;
         float gy = 0.02f;
-        for (int i = -rad; i <= rad; i += 4) {
+        for (int i = -rad; i <= rad; i += step) {
             bool major = (i % 16 == 0);
-            float a = major ? 0.26f : 0.10f;
+            float a = major ? 0.28f : 0.10f;
             dynLines.push_back({ static_cast<float>(i), gy, static_cast<float>(-rad), 0.75f, 0.85f, 1.0f, a });
             dynLines.push_back({ static_cast<float>(i), gy, static_cast<float>(rad), 0.75f, 0.85f, 1.0f, a });
             dynLines.push_back({ static_cast<float>(-rad), gy, static_cast<float>(i), 0.75f, 0.85f, 1.0f, a });
@@ -1193,6 +1220,7 @@ uint32_t WorldRenderer3D::render(
         g_gl.UniformMatrix4fv(g_gl.GetUniformLocation(block_prog_, "uMVP"), 1, GL_FALSE, mvp);
         g_gl.Uniform1i(g_gl.GetUniformLocation(block_prog_, "uAtlas"), 0);
         g_gl.Uniform3f(g_gl.GetUniformLocation(block_prog_, "uAmbient"), ambR, ambG, ambB);
+        g_gl.Uniform1f(g_gl.GetUniformLocation(block_prog_, "uHeightStrength"), heightStrength);
         g_gl.ActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, atlas_tex_);
         g_gl.BindVertexArray(trans_vao_);
@@ -1299,19 +1327,35 @@ World3DVoxelHit WorldRenderer3D::raycast(
     computeMatrices(cam, snap, static_cast<int>(canvasSize.x), static_cast<int>(canvasSize.y), mvp, right, up, fwd, center);
 
     float aspect = canvasSize.x / canvasSize.y;
-    float halfH = std::clamp(cam.zoom, 4.0f, 110.0f);
-    float halfW = halfH * aspect;
-
     float nx = ((mousePos.x - canvasPos.x) / canvasSize.x) * 2.0f - 1.0f;
     float ny = 1.0f - ((mousePos.y - canvasPos.y) / canvasSize.y) * 2.0f;
 
-    float ox = center[0] - fwd[0] * 160.0f + right[0] * (nx * halfW) + up[0] * (ny * halfH);
-    float oy = center[1] - fwd[1] * 160.0f + right[1] * (nx * halfW) + up[1] * (ny * halfH);
-    float oz = center[2] - fwd[2] * 160.0f + right[2] * (nx * halfW) + up[2] * (ny * halfH);
+    float ox = 0.0f, oy = 0.0f, oz = 0.0f;
+    float rdx = fwd[0], rdy = fwd[1], rdz = fwd[2];
+    if (cam.perspective && !cam.topDown2D) {
+        float dist = std::clamp(cam.zoom * 1.45f, 4.0f, 280.0f);
+        ox = center[0] - fwd[0] * dist;
+        oy = center[1] - fwd[1] * dist;
+        oz = center[2] - fwd[2] * dist;
+        float tanHalf = std::tan(52.0f * 0.5f * 3.14159265f / 180.0f);
+        float rx = nx * aspect * tanHalf;
+        float ry = ny * tanHalf;
+        rdx = fwd[0] + right[0] * rx + up[0] * ry;
+        rdy = fwd[1] + right[1] * rx + up[1] * ry;
+        rdz = fwd[2] + right[2] * rx + up[2] * ry;
+        float rlen = std::sqrt(rdx * rdx + rdy * rdy + rdz * rdz);
+        if (rlen > 1e-6f) { rdx /= rlen; rdy /= rlen; rdz /= rlen; }
+    } else {
+        float halfH = std::clamp(cam.zoom, 3.0f, 185.0f);
+        float halfW = halfH * aspect;
+        ox = center[0] - fwd[0] * 340.0f + right[0] * (nx * halfW) + up[0] * (ny * halfH);
+        oy = center[1] - fwd[1] * 340.0f + right[1] * (nx * halfW) + up[1] * (ny * halfH);
+        oz = center[2] - fwd[2] * 340.0f + right[2] * (nx * halfW) + up[2] * (ny * halfH);
+    }
 
-    float invDx = (std::fabs(fwd[0]) > 1e-6f) ? (1.0f / fwd[0]) : 1e9f;
-    float invDy = (std::fabs(fwd[1]) > 1e-6f) ? (1.0f / fwd[1]) : 1e9f;
-    float invDz = (std::fabs(fwd[2]) > 1e-6f) ? (1.0f / fwd[2]) : 1e9f;
+    float invDx = (std::fabs(rdx) > 1e-6f) ? (1.0f / rdx) : 1e9f;
+    float invDy = (std::fabs(rdy) > 1e-6f) ? (1.0f / rdy) : 1e9f;
+    float invDz = (std::fabs(rdz) > 1e-6f) ? (1.0f / rdz) : 1e9f;
 
     for (const auto& v : snap.voxels) {
         if (v.matId == 0) continue;
@@ -1358,21 +1402,35 @@ bool WorldRenderer3D::raycastGroundPlane(
     float mvp[16], right[3], up[3], fwd[3], center[3];
     computeMatrices(cam, snap, static_cast<int>(canvasSize.x), static_cast<int>(canvasSize.y), mvp, right, up, fwd, center);
 
-    if (std::fabs(fwd[1]) < 1e-4f) return false;
     float aspect = canvasSize.x / canvasSize.y;
-    float halfH = std::clamp(cam.zoom, 4.0f, 110.0f);
-    float halfW = halfH * aspect;
-
     float nx = ((mousePos.x - canvasPos.x) / canvasSize.x) * 2.0f - 1.0f;
     float ny = 1.0f - ((mousePos.y - canvasPos.y) / canvasSize.y) * 2.0f;
 
-    float ox = center[0] - fwd[0] * 160.0f + right[0] * (nx * halfW) + up[0] * (ny * halfH);
-    float oy = center[1] - fwd[1] * 160.0f + right[1] * (nx * halfW) + up[1] * (ny * halfH);
-    float oz = center[2] - fwd[2] * 160.0f + right[2] * (nx * halfW) + up[2] * (ny * halfH);
+    float ox = 0.0f, oy = 0.0f, oz = 0.0f;
+    float rdx = fwd[0], rdy = fwd[1], rdz = fwd[2];
+    if (cam.perspective && !cam.topDown2D) {
+        float dist = std::clamp(cam.zoom * 1.45f, 4.0f, 280.0f);
+        ox = center[0] - fwd[0] * dist;
+        oy = center[1] - fwd[1] * dist;
+        oz = center[2] - fwd[2] * dist;
+        float tanHalf = std::tan(52.0f * 0.5f * 3.14159265f / 180.0f);
+        float rx = nx * aspect * tanHalf;
+        float ry = ny * tanHalf;
+        rdx = fwd[0] + right[0] * rx + up[0] * ry;
+        rdy = fwd[1] + right[1] * rx + up[1] * ry;
+        rdz = fwd[2] + right[2] * rx + up[2] * ry;
+    } else {
+        float halfH = std::clamp(cam.zoom, 3.0f, 185.0f);
+        float halfW = halfH * aspect;
+        ox = center[0] - fwd[0] * 340.0f + right[0] * (nx * halfW) + up[0] * (ny * halfH);
+        oy = center[1] - fwd[1] * 340.0f + right[1] * (nx * halfW) + up[1] * (ny * halfH);
+        oz = center[2] - fwd[2] * 340.0f + right[2] * (nx * halfW) + up[2] * (ny * halfH);
+    }
 
-    float t = (planeY - oy) / fwd[1];
-    outX = ox + fwd[0] * t;
-    outZ = oz + fwd[2] * t;
+    if (std::fabs(rdy) < 1e-4f) return false;
+    float t = (planeY - oy) / rdy;
+    outX = ox + rdx * t;
+    outZ = oz + rdz * t;
     return true;
 }
 
