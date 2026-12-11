@@ -2,6 +2,7 @@ pub mod autolava;
 pub mod executor;
 pub mod mc_text;
 pub mod notify;
+pub mod pathfinder;
 pub mod quarry;
 pub mod schematic;
 

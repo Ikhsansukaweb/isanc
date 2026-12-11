@@ -982,6 +982,117 @@ pub fn decode_set_entity_motion(body: &[u8]) -> Result<(u64, [f32; 3])> {
     Ok((runtime_entity_id, velocity))
 }
 
+/// Decode `block_entity_data` (packet 56) for Sign / HangingSign NBT.
+/// Supports both Bedrock 1.20+ (`FrontText.Text` / `BackText.Text`) and legacy (`Text` / `Text1..4`).
+/// Returns `Ok(Some((pos, front_lines, back_lines)))` when the block entity carries sign text.
+pub fn decode_sign_block_entity_data(body: &[u8]) -> Result<Option<([i32; 3], [String; 4], [String; 4])>> {
+    let mut r = Reader::new(body);
+    let pos = r.read_block_coords()?;
+    let root_tag = r.read_u8()?;
+    if root_tag != 10 {
+        return Ok(None);
+    }
+    let root_name_len = r.read_var_u32()? as usize;
+    r.skip(root_name_len)?;
+
+    let mut is_sign = false;
+    let mut front_raw: Option<String> = None;
+    let mut back_raw: Option<String> = None;
+    let mut legacy_raw: Option<String> = None;
+    let mut legacy_lines: [Option<String>; 4] = [None, None, None, None];
+
+    fn read_sign_side_text(r: &mut Reader<'_>) -> Result<Option<String>> {
+        let mut text = None;
+        loop {
+            let tag = r.read_u8()?;
+            if tag == 0 {
+                break;
+            }
+            let klen = r.read_var_u32()? as usize;
+            let kbytes = r.read_bytes(klen)?;
+            if tag == 8 && kbytes == b"Text" {
+                text = Some(r.read_string()?);
+            } else {
+                skip_network_nbt_payload(r, tag, 2)?;
+            }
+        }
+        Ok(text)
+    }
+
+    loop {
+        let tag = r.read_u8()?;
+        if tag == 0 {
+            break;
+        }
+        let klen = r.read_var_u32()? as usize;
+        let kbytes = r.read_bytes(klen)?;
+        if tag == 8 && kbytes == b"id" {
+            let id_val = r.read_string()?;
+            let low = id_val.to_ascii_lowercase();
+            if low.contains("sign") {
+                is_sign = true;
+            }
+        } else if tag == 10 && kbytes == b"FrontText" {
+            is_sign = true;
+            front_raw = read_sign_side_text(&mut r)?;
+        } else if tag == 10 && kbytes == b"BackText" {
+            is_sign = true;
+            back_raw = read_sign_side_text(&mut r)?;
+        } else if tag == 8 && kbytes == b"Text" {
+            legacy_raw = Some(r.read_string()?);
+        } else if tag == 8 && kbytes == b"Text1" {
+            legacy_lines[0] = Some(r.read_string()?);
+        } else if tag == 8 && kbytes == b"Text2" {
+            legacy_lines[1] = Some(r.read_string()?);
+        } else if tag == 8 && kbytes == b"Text3" {
+            legacy_lines[2] = Some(r.read_string()?);
+        } else if tag == 8 && kbytes == b"Text4" {
+            legacy_lines[3] = Some(r.read_string()?);
+        } else {
+            skip_network_nbt_payload(&mut r, tag, 1)?;
+        }
+    }
+
+    if !is_sign && front_raw.is_none() && back_raw.is_none() && legacy_raw.is_none() && legacy_lines.iter().all(|l| l.is_none()) {
+        return Ok(None);
+    }
+
+    fn split_4_lines(s: &str) -> [String; 4] {
+        let mut out: [String; 4] = Default::default();
+        for (i, part) in s.split('\n').take(4).enumerate() {
+            // Strip § formatting codes cleanly so the Sign Editor input shows readable server text
+            let mut clean = String::with_capacity(part.len());
+            let mut chars = part.chars().peekable();
+            while let Some(c) = chars.next() {
+                if c == '§' {
+                    let _ = chars.next();
+                } else if c != '\r' {
+                    clean.push(c);
+                }
+            }
+            out[i] = clean;
+        }
+        out
+    }
+
+    let front = if let Some(ref f) = front_raw {
+        split_4_lines(f)
+    } else if let Some(ref l) = legacy_raw {
+        split_4_lines(l)
+    } else if legacy_lines.iter().any(|x| x.is_some()) {
+        let joined = legacy_lines
+            .iter()
+            .map(|x| x.as_deref().unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join("\n");
+        split_4_lines(&joined)
+    } else {
+        Default::default()
+    };
+    let back = back_raw.as_deref().map(split_4_lines).unwrap_or_default();
+    Ok(Some((pos, front, back)))
+}
+
 /// Decode `update_subchunk_blocks` (packet 172) primary layer (`blocks` array).
 /// Returns `(world_block_pos, block_runtime_id)` pairs.
 pub fn decode_update_subchunk_blocks(body: &[u8]) -> Result<Vec<([i32; 3], u32)>> {
@@ -1558,4 +1669,31 @@ pub fn decode_move_entity_delta(body: &[u8]) -> Result<DecodedMoveDelta> {
         z,
         yaw,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sign_block_entity_data_roundtrip() {
+        let lines = [
+            "".to_string(),
+            "§7^^^^^^^^^^^^^^^".to_string(),
+            "§eEnter Search".to_string(),
+            "§aDonutSMP".to_string(),
+        ];
+        let pkt = encode_sign_block_entity_data(12, 65, -34, &lines, true);
+        // Strip leading packet ID varint (`56` = 1 byte)
+        let mut r = Reader::new(&pkt);
+        let pid = r.read_var_u32().unwrap();
+        assert_eq!(pid, id::BLOCK_ENTITY_DATA);
+        let body = r.read_bytes(r.remaining()).unwrap();
+        let decoded = decode_sign_block_entity_data(body).unwrap().expect("sign decoded");
+        assert_eq!(decoded.0, [12, 65, -34]);
+        assert_eq!(decoded.1[0], "");
+        assert_eq!(decoded.1[1], "^^^^^^^^^^^^^^^");
+        assert_eq!(decoded.1[2], "Enter Search");
+        assert_eq!(decoded.1[3], "DonutSMP");
+    }
 }
