@@ -180,7 +180,7 @@ int main(int argc, char** argv) {
     apply_polished_style();
 
     ImGui_ImplSDL2_InitForOpenGL(window, gl_ctx);
-    isanc_clip::install_native_clipboard_handlers();
+    isanc_clip::install_native_clipboard_handlers(window);
     ImGui_ImplOpenGL3_Init(glsl_version);
 
     char key_path_buf[512] = {};
@@ -316,8 +316,14 @@ int main(int argc, char** argv) {
                 ImGui::InputText("##hwid", hwid_buf, sizeof(hwid_buf));
                 ImGui::SameLine();
                 if (ImGui::Button("Paste HWID", ImVec2(110.0f, 0))) {
-                    g_sfx.play(SfxKind::Click);
-                    isanc_clip::paste_into_buffer(hwid_buf, sizeof(hwid_buf), true);
+                    if (isanc_clip::paste_into_buffer(hwid_buf, sizeof(hwid_buf), true)) {
+                        g_sfx.play(SfxKind::Click);
+                        toast_msg = "HWID pasted";
+                    } else {
+                        g_sfx.play(SfxKind::Error);
+                        toast_msg = "Clipboard is empty";
+                    }
+                    toast_timer = 2.0f;
                 }
 
                 ImGui::TextColored(muted, "Duration (Days)");
@@ -415,8 +421,14 @@ int main(int argc, char** argv) {
                 ImGui::InputTextMultiline("##ver_tok", verify_token_buf, sizeof(verify_token_buf), ImVec2(-1, 110.0f));
                 float vbw = (ImGui::GetContentRegionAvail().x - 10.0f) * 0.5f;
                 if (ImGui::Button("Paste", ImVec2(vbw, 34))) {
-                    g_sfx.play(SfxKind::Click);
-                    isanc_clip::paste_into_buffer(verify_token_buf, sizeof(verify_token_buf), true);
+                    if (isanc_clip::paste_into_buffer(verify_token_buf, sizeof(verify_token_buf), true)) {
+                        g_sfx.play(SfxKind::Click);
+                        toast_msg = "License key pasted";
+                    } else {
+                        g_sfx.play(SfxKind::Error);
+                        toast_msg = "Clipboard is empty";
+                    }
+                    toast_timer = 2.0f;
                 }
                 ImGui::SameLine(0, 10);
                 ImGui::PushStyleColor(ImGuiCol_Button, cyan);

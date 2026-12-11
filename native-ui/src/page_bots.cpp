@@ -678,7 +678,12 @@ static void render_subtab_main(UiState& ui, const BotSnapshot& b, const BackendS
             ImGui::SameLine(0, 6);
             hold_vec("##mv_b", VecGlyph::MoveDown, "Back (Hold)", "back", key_sz);
             ImGui::SameLine(0, 6);
-            hold_vec("##mv_snk", VecGlyph::Sneak, "Sneak (Hold)", "sneak", key_sz);
+            if (draw_vec_icon_tile("##mv_snk", VecGlyph::Sneak, b.sneaking ? "Sneak (ON - Click to Stand)" : "Sneak (Toggle)", key_sz, b.sneaking)) {
+                auto p = mini_json::Value::make_obj();
+                p.obj["direction"] = mini_json::Value::make_str("sneak");
+                p.obj["active"] = mini_json::Value::make_bool(!b.sneaking);
+                post_bot(b.id, "/move", p);
+            }
 
             // RIGHT: Look Vector SVG Pad + Action Vector Pills
             ImGui::TableNextColumn();
@@ -707,7 +712,36 @@ static void render_subtab_main(UiState& ui, const BotSnapshot& b, const BackendS
             }
 
             ImGui::SetCursorPosX(lpad_x);
-            if (draw_vec_icon_tile("##act_atk", VecGlyph::Attack, "Attack / Break", key_sz, true)) post_bot(b.id, "/attack");
+            {
+                static double s_atk_down_at = -1.0;
+                static bool s_atk_holding_break = false;
+                static std::string s_atk_bot_id;
+                bool atk_clicked = draw_vec_icon_tile("##act_atk", VecGlyph::Attack, "Hit (Click) / Break Block (Hold)", key_sz, true);
+                if (ImGui::IsItemActivated()) {
+                    s_atk_down_at = ImGui::GetTime();
+                    s_atk_holding_break = false;
+                    s_atk_bot_id = b.id;
+                }
+                if (ImGui::IsItemActive() && s_atk_down_at >= 0.0 && !s_atk_holding_break) {
+                    if ((ImGui::GetTime() - s_atk_down_at) >= 0.24) {
+                        s_atk_holding_break = true;
+                        auto p = mini_json::Value::make_obj();
+                        p.obj["hold"] = mini_json::Value::make_bool(true);
+                        post_bot(b.id, "/break", p);
+                    }
+                }
+                if (ImGui::IsItemDeactivated()) {
+                    if (s_atk_holding_break) {
+                        auto p = mini_json::Value::make_obj();
+                        p.obj["hold"] = mini_json::Value::make_bool(false);
+                        post_bot(s_atk_bot_id.empty() ? b.id : s_atk_bot_id, "/break", p);
+                    } else if (atk_clicked) {
+                        post_bot(b.id, "/attack");
+                    }
+                    s_atk_down_at = -1.0;
+                    s_atk_holding_break = false;
+                }
+            }
             ImGui::SameLine(0, 6);
             if (draw_vec_icon_tile("##act_plc", VecGlyph::Place, "Place Block", key_sz)) post_bot(b.id, "/place");
             ImGui::SameLine(0, 6);
@@ -799,6 +833,7 @@ static void render_subtab_world(UiState& ui, const BotSnapshot& b, const Backend
     bool over_drawer = (drawer_vis_w > 4.0f) && (mpos.x >= p1.x - drawer_vis_w - 8.0f && mpos.x <= p1.x && mpos.y >= p0.y && mpos.y <= p1.y);
     bool over_selbar = (ui.world3d_has_sel && mpos.y >= p1.y - 50.0f && mpos.x <= p0.x + 660.0f);
 
+    ImGui::SetNextItemAllowOverlap();
     ImGui::InvisibleButton("##world3dcanvas", sz,
         ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight | ImGuiButtonFlags_MouseButtonMiddle);
     bool hovered = ImGui::IsItemHovered() && !over_fab && !over_drawer && !over_selbar;
@@ -1135,7 +1170,7 @@ static void render_subtab_world(UiState& ui, const BotSnapshot& b, const Backend
     }
     dl->PopClipRect();
 
-    // Circular Floating Toggle Button for Map Sidebar Drawer
+    // Circular Floating Toggle Button for Map Sidebar Drawer (dead-center vector gear / X)
     {
         ImGui::SetCursorScreenPos(ImVec2(fab_center.x - fab_r, fab_center.y - fab_r));
         bool fab_clicked = ImGui::InvisibleButton("##w3_drawer_fab", ImVec2(fab_r * 2.0f, fab_r * 2.0f));
@@ -1147,12 +1182,31 @@ static void render_subtab_world(UiState& ui, const BotSnapshot& b, const Backend
         ImVec4 bg_c = ui.world3d_drawer_open ? g_theme.accent
                     : (fab_hov ? ImVec4(0.16f, 0.20f, 0.29f, 0.96f) : ImVec4(0.06f, 0.08f, 0.13f, 0.92f));
         ImU32 bdr_c = ImGui::GetColorU32((ui.world3d_drawer_open || fab_hov) ? g_theme.accent_hover : g_theme.border);
-        dl->AddCircleFilled(fab_center, fab_r, ImGui::GetColorU32(bg_c), 32);
-        dl->AddCircle(fab_center, fab_r, bdr_c, 32, (ui.world3d_drawer_open || fab_hov) ? 2.0f : 1.3f);
-        const char* icon = ui.world3d_drawer_open ? FA_XMARK : FA_GEAR;
-        ImVec2 isz = ImGui::CalcTextSize(icon);
+        dl->AddCircleFilled(fab_center, fab_r, ImGui::GetColorU32(bg_c), 36);
+        dl->AddCircle(fab_center, fab_r, bdr_c, 36, (ui.world3d_drawer_open || fab_hov) ? 2.0f : 1.3f);
+
         ImU32 ic_col = ui.world3d_drawer_open ? IM_COL32(10, 14, 22, 255) : ImGui::GetColorU32(g_theme.text_primary);
-        dl->AddText(ImVec2(fab_center.x - isz.x * 0.5f, fab_center.y - isz.y * 0.5f), ic_col, icon);
+        if (ui.world3d_drawer_open) {
+            const float d = 5.5f;
+            dl->AddLine(ImVec2(fab_center.x - d, fab_center.y - d), ImVec2(fab_center.x + d, fab_center.y + d), ic_col, 2.3f);
+            dl->AddLine(ImVec2(fab_center.x + d, fab_center.y - d), ImVec2(fab_center.x - d, fab_center.y + d), ic_col, 2.3f);
+        } else {
+            // Mathematically centered 8-tooth vector gear icon
+            const float r_ring = 5.4f;
+            const float r_in = 6.0f;
+            const float r_out = 9.0f;
+            for (int t = 0; t < 8; ++t) {
+                float a = t * (3.14159265f * 0.25f);
+                float ca = std::cos(a), sa = std::sin(a);
+                dl->AddLine(
+                    ImVec2(fab_center.x + ca * r_in, fab_center.y + sa * r_in),
+                    ImVec2(fab_center.x + ca * r_out, fab_center.y + sa * r_out),
+                    ic_col, 2.5f
+                );
+            }
+            dl->AddCircle(fab_center, r_ring, ic_col, 24, 2.3f);
+            dl->AddCircleFilled(fab_center, 2.1f, ImGui::GetColorU32(bg_c), 16);
+        }
         if (fab_hov) ImGui::SetTooltip(ui.world3d_drawer_open ? "Close Map Controls" : "Map Controls");
     }
 

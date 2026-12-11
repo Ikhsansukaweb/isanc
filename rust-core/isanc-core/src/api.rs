@@ -616,10 +616,20 @@ pub fn dispatch(core: &IsancCore, method: &str, raw_path: &str, body_str: &str) 
                     bot.send(BotCmd::Goto { x, y, z });
                 }
                 "break" => {
-                    let x = body.get("x").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-                    let y = body.get("y").and_then(|v| v.as_i64()).unwrap_or(64) as i32;
-                    let z = body.get("z").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-                    bot.send(BotCmd::BreakBlock(x, y, z));
+                    if let Some(hold) = body.get("hold").and_then(|v| v.as_bool()) {
+                        if hold {
+                            bot.send(BotCmd::BreakCrosshair);
+                        } else {
+                            bot.send(BotCmd::AbortBreak);
+                        }
+                    } else if body.get("abort").and_then(|v| v.as_bool()).unwrap_or(false) {
+                        bot.send(BotCmd::AbortBreak);
+                    } else {
+                        let x = body.get("x").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                        let y = body.get("y").and_then(|v| v.as_i64()).unwrap_or(64) as i32;
+                        let z = body.get("z").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                        bot.send(BotCmd::BreakBlock(x, y, z));
+                    }
                 }
                 "attack" => bot.send(BotCmd::Attack),
                 "place" => bot.send(BotCmd::Place),

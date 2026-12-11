@@ -195,7 +195,7 @@ void BackendClient::poll_loop() {
         }
 
         tick++;
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < 2; ++i) {
             if (!running_.load() || refresh_now_.load()) break;
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
         }
@@ -240,6 +240,7 @@ bool BackendClient::parse_bots_json(const std::string& body, std::vector<BotSnap
         s.yaw = static_cast<float>(b.get("yaw").as_double(0));
         s.pitch = static_cast<float>(b.get("pitch").as_double(0));
         s.onGround = b.get("onGround").as_bool(true);
+        s.sneaking = b.get("sneaking").as_bool(false);
         s.health = b.get("health").as_double(20.0);
         s.food = b.get("food").as_double(20.0);
 

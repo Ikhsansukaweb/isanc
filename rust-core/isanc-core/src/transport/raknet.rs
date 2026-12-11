@@ -3,9 +3,9 @@ use crate::transport::BedrockTransport;
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use rand::Rng;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::UdpSocket;
@@ -134,6 +134,7 @@ pub struct RakNetTransport {
     tx_out: mpsc::Sender<Vec<u8>>,
     rx_in: Mutex<mpsc::Receiver<Vec<u8>>>,
     closed: Arc<AtomicBool>,
+    rtt_ms_atomic: Arc<AtomicI32>,
     label_str: String,
 }
 
@@ -243,6 +244,7 @@ impl RakNetTransport {
         let (tx_in, rx_in) = mpsc::channel::<Vec<u8>>(512);
         let (tx_out, mut rx_out) = mpsc::channel::<Vec<u8>>(512);
         let closed = Arc::new(AtomicBool::new(false));
+        let rtt_ms_atomic = Arc::new(AtomicI32::new(-1));
         let mut splits: HashMap<u16, SplitEntry> = HashMap::new();
         let mut accepted = false;
         let accept_deadline = Instant::now() + Duration::from_secs(6);
@@ -296,6 +298,7 @@ impl RakNetTransport {
         let b_rx = backend.clone();
         let ss_rx = send_state.clone();
         let closed_rx = closed.clone();
+        let rtt_rx = rtt_ms_atomic.clone();
         let tx_in_bg = tx_in.clone();
         tokio::spawn(async move {
             let mut rx_buf = [0u8; 4096];
@@ -303,6 +306,8 @@ impl RakNetTransport {
             let mut last_ping = Instant::now();
             let mut last_resend = Instant::now();
             let mut ack_batch: Vec<u32> = Vec::new();
+            let mut expected_in_seq: Option<u32> = None;
+            let mut missing_in_seqs: BTreeSet<u32> = BTreeSet::new();
 
             loop {
                 if closed_rx.load(Ordering::Relaxed) {
@@ -320,6 +325,35 @@ impl RakNetTransport {
                                     let _ = Self::send_ack_list(&b_rx, &ack_batch).await;
                                     ack_batch.clear();
                                 }
+                                // Track missing incoming datagram sequences and NACK gaps promptly
+                                match expected_in_seq {
+                                    None => {
+                                        expected_in_seq = Some(seq.wrapping_add(1) & 0x00ff_ffff);
+                                    }
+                                    Some(exp) => {
+                                        missing_in_seqs.remove(&seq);
+                                        let diff = seq.wrapping_sub(exp) & 0x00ff_ffff;
+                                        if diff == 0 {
+                                            expected_in_seq = Some(seq.wrapping_add(1) & 0x00ff_ffff);
+                                        } else if diff < 128 {
+                                            let mut newly_missing = Vec::new();
+                                            for step in 0..diff.min(64) {
+                                                let m = exp.wrapping_add(step) & 0x00ff_ffff;
+                                                missing_in_seqs.insert(m);
+                                                newly_missing.push(m);
+                                            }
+                                            if !newly_missing.is_empty() {
+                                                let _ = Self::send_nack_list(&b_rx, &newly_missing).await;
+                                            }
+                                            expected_in_seq = Some(seq.wrapping_add(1) & 0x00ff_ffff);
+                                            while missing_in_seqs.len() > 128 {
+                                                if let Some(&first) = missing_in_seqs.iter().next() {
+                                                    missing_in_seqs.remove(&first);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                                 let frames = Self::parse_frameset(&rx_buf[4..n], &mut split_map);
                                 for f in frames {
                                     if f.is_empty() { continue; }
@@ -332,7 +366,13 @@ impl RakNetTransport {
                                             pong.extend_from_slice(&now_ms_i64().to_be_bytes());
                                             let _ = Self::send_reliable_frame(&b_rx, &ss_rx, &pong).await;
                                         }
-                                        0x03 => {} // ConnectedPong
+                                        0x03 if f.len() >= 9 => {
+                                            // ConnectedPong -> compute clean RakNet RTT without fake Bedrock latency packets
+                                            let ping_ts = i64::from_be_bytes(f[1..9].try_into().unwrap_or([0; 8]));
+                                            let rtt = (now_ms_i64() - ping_ts).clamp(1, 9999) as i32;
+                                            rtt_rx.store(rtt, Ordering::Relaxed);
+                                        }
+                                        0x03 => {}
                                         0x15 => {
                                             // DisconnectNotification
                                             closed_rx.store(true, Ordering::Relaxed);
@@ -425,6 +465,7 @@ impl RakNetTransport {
             tx_out,
             rx_in: Mutex::new(rx_in),
             closed,
+            rtt_ms_atomic,
             label_str,
         })
     }
@@ -438,7 +479,15 @@ impl RakNetTransport {
         backend.send(&p).await
     }
 
+    async fn send_nack_list(backend: &UdpBackend, seqs: &[u32]) -> Result<()> {
+        Self::send_ack_or_nack_list(backend, 0xa0, seqs).await
+    }
+
     async fn send_ack_list(backend: &UdpBackend, seqs: &[u32]) -> Result<()> {
+        Self::send_ack_or_nack_list(backend, 0xc0, seqs).await
+    }
+
+    async fn send_ack_or_nack_list(backend: &UdpBackend, pkt_id: u8, seqs: &[u32]) -> Result<()> {
         if seqs.is_empty() { return Ok(()); }
         let mut sorted = seqs.to_vec();
         sorted.sort_unstable();
@@ -457,7 +506,7 @@ impl RakNetTransport {
         }
         records.push((start, end));
         let mut p = Vec::with_capacity(3 + records.len() * 7);
-        p.push(0xc0);
+        p.push(pkt_id);
         p.extend_from_slice(&(records.len() as u16).to_be_bytes());
         for (a, b) in records {
             if a == b {
@@ -649,6 +698,11 @@ impl BedrockTransport for RakNetTransport {
 
     fn label(&self) -> String {
         self.label_str.clone()
+    }
+
+    fn rtt_ms(&self) -> Option<i32> {
+        let v = self.rtt_ms_atomic.load(Ordering::Relaxed);
+        if v > 0 { Some(v) } else { None }
     }
 }
 

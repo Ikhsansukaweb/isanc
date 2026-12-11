@@ -326,7 +326,7 @@ static void render_license_gate(UiState& ui, LicenseUiState& lic, float time_sec
     float shake_x = (lic.shake_t > 0.0f) ? (std::sin(lic.shake_t * 52.0f) * lic.shake_t * 22.0f) : 0.0f;
     float slide_y = (1.0f - e) * 28.0f;
 
-    ImVec2 card_sz(610.0f, 476.0f);
+    ImVec2 card_sz(610.0f, 502.0f);
     ImVec2 card_pos(
         (vp->WorkSize.x - card_sz.x) * 0.5f + shake_x,
         (vp->WorkSize.y - card_sz.y) * 0.5f + slide_y
@@ -442,7 +442,7 @@ static void render_license_gate(UiState& ui, LicenseUiState& lic, float time_sec
         ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.045f, 0.052f, 0.075f, 0.92f));
         ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 11.0f);
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14, 12));
-        if (ImGui::BeginChild("##Step2Key", ImVec2(-1, 158.0f), ImGuiChildFlags_Borders)) {
+        if (ImGui::BeginChild("##Step2Key", ImVec2(-1, 178.0f), ImGuiChildFlags_Borders)) {
             if (g_fonts.semibold) ImGui::PushFont(g_fonts.semibold);
             ImGui::TextColored(g_theme.accent_hover, FA_KEY "  STEP 2 — LICENSE KEY");
             if (g_fonts.semibold) ImGui::PopFont();
@@ -463,11 +463,17 @@ static void render_license_gate(UiState& ui, LicenseUiState& lic, float time_sec
 
             ImGui::Spacing();
             float kbw = (ImGui::GetContentRegionAvail().x - 8.0f) * 0.5f;
-            if (SubtleButton("Paste Key", ImVec2(kbw, 28.0f))) {
-                isanc_clip::paste_into_buffer(lic.token_buf, sizeof(lic.token_buf), true);
+            if (SubtleButton("Paste Key", ImVec2(kbw, 30.0f))) {
+                if (isanc_clip::paste_into_buffer(lic.token_buf, sizeof(lic.token_buf), true)) {
+                    g_sfx.play(SfxKind::Click);
+                    ui.show_toast("License key pasted");
+                } else {
+                    g_sfx.play(SfxKind::Error);
+                    ui.show_toast("Clipboard is empty");
+                }
             }
             ImGui::SameLine(0, 8);
-            if (SubtleButton("Clear", ImVec2(kbw, 28.0f))) {
+            if (SubtleButton("Clear", ImVec2(kbw, 30.0f))) {
                 lic.token_buf[0] = '\0';
                 lic.feedback_msg[0] = '\0';
             }
@@ -951,7 +957,7 @@ int main(int argc, char** argv) {
     apply_lucifer_theme(ui.app_cfg_edit.themePreset, ui.app_cfg_edit.rounding, ui.custom_accent_rgb);
 
     ImGui_ImplSDL2_InitForOpenGL(window, gl_ctx);
-    isanc_clip::install_native_clipboard_handlers();
+    isanc_clip::install_native_clipboard_handlers(window);
     ImGui_ImplOpenGL3_Init(glsl_version);
     ui.art.load(ui.asset_dir, ui.project_root);
 

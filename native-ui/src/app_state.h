@@ -223,6 +223,7 @@ struct BotSnapshot {
     double posX = 0, posY = 64, posZ = 0;
     float yaw = 0, pitch = 0;
     bool onGround = true;
+    bool sneaking = false;
     double health = 20.0;
     double food = 20.0;
 

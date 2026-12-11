@@ -15,4 +15,8 @@ pub trait BedrockTransport: Send + Sync {
     async fn close(&self);
     /// Transport description (e.g. "RakNet UDP" or "NetherNet HTTP").
     fn label(&self) -> String;
+    /// Optional transport-level RTT in milliseconds (e.g. RakNet ConnectedPong).
+    fn rtt_ms(&self) -> Option<i32> {
+        None
+    }
 }

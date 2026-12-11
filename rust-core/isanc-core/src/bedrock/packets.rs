@@ -200,6 +200,9 @@ pub fn encode_player_auth_input(
     tick: u64,
     jumping: bool,
     sneaking: bool,
+    start_sneaking: bool,
+    stop_sneaking: bool,
+    horizontal_collision: bool,
     vertical_collision: bool,
     handled_teleport: bool,
     transaction_body: Option<&[u8]>,
@@ -217,14 +220,32 @@ pub fn encode_player_auth_input(
     let mut flags: Vec<i32> = Vec::new();
     if move_vec[1] > 0.1 { flags.push(10); } // up
     if move_vec[1] < -0.1 { flags.push(11); } // down
-    if move_vec[0] < -0.1 { flags.push(12); } // left
-    if move_vec[0] > 0.1 { flags.push(13); } // right
-    if jumping { flags.push(6); flags.push(31); } // jumping + start_jumping
-    if sneaking { flags.push(8); flags.push(27); } // sneaking + start_sneaking
+    if move_vec[0] > 0.1 { flags.push(12); } // left (Bedrock move_vector.x > 0 is left)
+    if move_vec[0] < -0.1 { flags.push(13); } // right (Bedrock move_vector.x < 0 is right)
+    if jumping {
+        flags.push(6);  // jumping
+        flags.push(31); // start_jumping
+        flags.push(60); // jump_pressed_raw
+        flags.push(61); // jump_current_raw
+    }
+    if sneaking {
+        flags.push(8);  // sneaking
+        flags.push(9);  // sneak_down
+        flags.push(64); // sneak_current_raw
+    }
+    if start_sneaking {
+        flags.push(27); // start_sneaking (rising edge only!)
+        flags.push(63); // sneak_pressed_raw
+    }
+    if stop_sneaking {
+        flags.push(28); // stop_sneaking (falling edge — required so server exits crouch!)
+        flags.push(62); // sneak_released_raw
+    }
     if transaction_body.is_some() { flags.push(34); } // item_interact
     if !block_actions.is_empty() { flags.push(35); } // block_action
     if item_stack_req_body.is_some() { flags.push(36); } // item_stack_request
     if handled_teleport { flags.push(37); } // handled_teleport
+    if horizontal_collision { flags.push(49); } // horizontal_collision
     if vertical_collision { flags.push(50); } // vertical_collision
     w.write_var_u32(flags.len() as u32);
     for f in flags { w.write_zigzag32(f); }
@@ -875,6 +896,42 @@ pub fn decode_move_player(body: &[u8]) -> Result<DecodedMovePlayer> {
         mode,
         on_ground,
     })
+}
+
+#[derive(Debug)]
+pub struct DecodedCorrectMovePrediction {
+    pub prediction_type: u8,
+    pub position: [f32; 3],
+    pub delta: [f32; 3],
+    pub on_ground: bool,
+    pub tick: u64,
+}
+
+pub fn decode_correct_player_move_prediction(body: &[u8]) -> Result<DecodedCorrectMovePrediction> {
+    let mut r = Reader::new(body);
+    let prediction_type = r.read_u8()?;
+    let position = r.read_vec3f()?;
+    let delta = r.read_vec3f()?;
+    let _rotation = r.read_vec2f()?;
+    if r.read_bool()? {
+        let _ang_vel = r.read_f32_le()?;
+    }
+    let on_ground = r.read_bool()?;
+    let tick = r.read_var_u64().unwrap_or(0);
+    Ok(DecodedCorrectMovePrediction {
+        prediction_type,
+        position,
+        delta,
+        on_ground,
+        tick,
+    })
+}
+
+pub fn decode_set_entity_motion(body: &[u8]) -> Result<(u64, [f32; 3])> {
+    let mut r = Reader::new(body);
+    let runtime_entity_id = r.read_var_u64()?;
+    let velocity = r.read_vec3f()?;
+    Ok((runtime_entity_id, velocity))
 }
 
 #[derive(Debug)]
