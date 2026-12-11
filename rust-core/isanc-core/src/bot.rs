@@ -56,6 +56,12 @@ pub struct InvSlot {
     pub stack_id: i32,
     #[serde(skip)]
     pub network_id: i32,
+    #[serde(skip)]
+    pub metadata: u32,
+    #[serde(skip)]
+    pub block_runtime_id: u32,
+    #[serde(skip)]
+    pub extra_raw: Vec<u8>,
 }
 
 impl InvSlot {
@@ -239,7 +245,10 @@ pub struct BotState {
     pub want_jump: bool,
     pub pending_handled_teleport: bool,
     pub pending_stack_req: Option<Vec<u8>>,
+    pub pending_transaction: Option<Vec<u8>>,
+    pub pending_place: Option<PendingPlace>,
     pub break_task: Option<ActiveBreak>,
+    pub last_block_action_ms: i64,
     pub eat_finish_at_ms: i64,
     pub eat_slot: u8,
     pub last_auto_eat_ms: i64,
@@ -248,11 +257,23 @@ pub struct BotState {
 }
 
 #[derive(Debug, Clone)]
+pub struct PendingPlace {
+    pub ref_pos: [i32; 3],
+    pub face: u8,
+    pub click_pos: [f32; 3],
+    pub hotbar_slot: u8,
+    pub ready_at_ms: i64,
+}
+
+#[derive(Debug, Clone)]
 pub struct ActiveBreak {
     pub pos: [i32; 3],
     pub face: i32,
-    pub phase: u8, // 0=start, 1=continue, 2=predict_sent
+    pub phase: u8, // 0=aim_wait, 1=continuing, 2=predicting
+    pub start_at_ms: i64,
     pub finish_at_ms: i64,
+    pub next_predict_ms: i64,
+    pub deadline_ms: i64,
 }
 
 impl BotState {
@@ -324,7 +345,10 @@ impl BotState {
             want_jump: false,
             pending_handled_teleport: false,
             pending_stack_req: None,
+            pending_transaction: None,
+            pending_place: None,
             break_task: None,
+            last_block_action_ms: 0,
             eat_finish_at_ms: 0,
             eat_slot: 0,
             last_auto_eat_ms: 0,
@@ -759,7 +783,7 @@ async fn bot_actor_loop(
             st.kick_reason.clear();
             st.msa_code = None;
             let msg = format!(
-                "Menghubungkan ke {}:{} ({})...",
+                "Connecting to {}:{} ({})...",
                 st.config.host, st.config.port, st.config.username
             );
             st.push_chat(true, "System", &msg, vec![]);
@@ -793,7 +817,7 @@ async fn bot_actor_loop(
                     st.error.clear();
                     st.kick_reason.clear();
                     st.msa_code = None;
-                    st.push_chat(true, "System", "Bot offline (terputus manual). Klik Connect untuk menyambung ulang.", vec![]);
+                    st.push_chat(true, "System", "Bot offline (disconnected). Click Connect to reconnect.", vec![]);
                     (false, true, 0)
                 }
                 Ok(_) => {
@@ -806,7 +830,7 @@ async fn bot_actor_loop(
                     st.error = msg.clone();
                     st.status = "error".into();
                     st.ping_ms = -1;
-                    st.push_chat(true, "Error", &format!("Koneksi gagal/putus: {}", msg), vec![]);
+                    st.push_chat(true, "Error", &format!("Connection error: {}", msg), vec![]);
                     (st.auto_reconnect, !st.auto_reconnect, st.pacing.reconnect_delay_ms.max(3000) as u64)
                 }
             }
@@ -911,7 +935,7 @@ async fn run_single_session(
             st.push_chat(
                 true,
                 "Xbox Auth",
-                &format!("Buka {} dan masukkan kode: {}", dc.verification_uri, dc.user_code),
+                &format!("Open {} and enter code: {}", dc.verification_uri, dc.user_code),
                 vec![],
             );
         })
@@ -929,16 +953,12 @@ async fn run_single_session(
     }
 
     // 3. Auto-detect NetherNet HTTP WebRTC vs RakNet UDP
+    // Always negotiate PROTOCOL_1_26_60 (2225) to match our exact embedded 1.26.60 block palette & wire codec!
     let nn_probe = probe_nethernet_http(&cfg.host, Some(ip), cfg.port, 3000).await;
-    let mut proto_ver = PROTOCOL_1_26_60;
+    let proto_ver = PROTOCOL_1_26_60;
     let (transport, is_nethernet): (Arc<dyn BedrockTransport>, bool) =
         if nn_probe.supported {
             let info = nn_probe.info.as_ref().unwrap();
-            if let Some(p) = info.protocol {
-                if p > 0 {
-                    proto_ver = p;
-                }
-            }
             let base_url = nn_probe.base_url.as_str();
             {
                 let mut st = state.lock().unwrap();
@@ -946,7 +966,7 @@ async fn run_single_session(
                 st.push_chat(
                     true,
                     "System",
-                    &format!("Server NetherNet terdeteksi ({}) — membuka WebRTC ICE+DTLS+SCTP (a=identity)...", base_url),
+                    &format!("NetherNet server detected ({}) — opening WebRTC session...", base_url),
                     vec![],
                 );
             }
@@ -1090,14 +1110,19 @@ async fn run_single_session(
                                     st.pitch = sg.pitch;
                                     st.yaw = sg.yaw;
                                     st.world.dimension = sg.dimension;
+                                    st.world.configure_palette(
+                                        sg.block_network_ids_are_hashes,
+                                        &sg.block_properties,
+                                    );
                                     st.status = "spawned".into();
                                     st.connected_at_ms = Utc::now().timestamp_millis();
                                     let spawn_msg = format!(
-                                        "Spawned di ({:.1}, {:.1}, {:.1}) dim={}",
-                                        st.pos_x, st.pos_y, st.pos_z, sg.dimension
+                                        "Spawned at ({:.1}, {:.1}, {:.1}) dim={} customBlocks={} hashes={}",
+                                        st.pos_x, st.pos_y, st.pos_z, sg.dimension,
+                                        sg.block_properties.len(), sg.block_network_ids_are_hashes
                                     );
                                     st.push_chat(true, "System", &spawn_msg, vec![]);
-                                    st.push_packet("in", "start_game", format!("eid={} dim={}", sg.runtime_entity_id, sg.dimension));
+                                    st.push_packet("in", "start_game", format!("eid={} dim={} custom={} hash={}", sg.runtime_entity_id, sg.dimension, sg.block_properties.len(), sg.block_network_ids_are_hashes));
                                 }
                                 replies.push(packets::encode_client_cache_status(false));
                                 replies.push(packets::encode_request_chunk_radius(target_rd));
@@ -1140,7 +1165,8 @@ async fn run_single_session(
                                 let mut record_sell: Option<i64> = None;
                                 {
                                     let mut st = state.lock().unwrap();
-                                    st.push_chat(txt.source_name.is_empty(), &txt.source_name, &plain, parsed.segments);
+                                    // All TEXT packets from the Minecraft server go into Server Chat (system=false)!
+                                    st.push_chat(false, &txt.source_name, &plain, parsed.segments);
                                     if let Some(amt) = parse_money_token(&plain) {
                                         if low.contains("balance") || low.contains("saldo") {
                                             st.autolava.on_balance_detected(amt);
@@ -1260,7 +1286,37 @@ async fn run_single_session(
                                 br.read_zigzag32(),
                                 br.read_var_u32(),
                             ) {
-                                state.lock().unwrap().world.set_block(x, y, z, rid);
+                                let _flags = br.read_var_u32().unwrap_or(0);
+                                let layer = br.read_var_u32().unwrap_or(0);
+                                // Layer 1 is the waterlog/liquid overlay (often air) — NEVER overwrite Layer 0 blocks!
+                                if layer == 0 {
+                                    let mut st = state.lock().unwrap();
+                                    st.world.set_block(x, y, z, rid);
+                                }
+                            }
+                        }
+                        id::LEVEL_EVENT => {
+                            if let Ok(ev) = packets::decode_level_event(body) {
+                                // 3600=block_start_break, 3602=block_break_speed
+                                if (ev.event == 3600 || ev.event == 3602) && ev.data > 0 {
+                                    let ex = ev.pos[0].floor() as i32;
+                                    let ey = ev.pos[1].floor() as i32;
+                                    let ez = ev.pos[2].floor() as i32;
+                                    let total_ticks = (65535.0 / ev.data as f64).ceil().max(1.0) as i64;
+                                    let exact_ms = (total_ticks * 50).clamp(50, 30_000);
+                                    let safe_ms = ((exact_ms as f64) * 1.15).ceil() as i64 + 150;
+                                    let mut st = state.lock().unwrap();
+                                    if ev.event == 3600 {
+                                        st.push_packet("in", "level_event", format!("start_break ({},{},{}) ~{}ms", ex, ey, ez, exact_ms));
+                                    }
+                                    if let Some(ref mut bt) = st.break_task {
+                                        if bt.pos == [ex, ey, ez] {
+                                            let new_finish = bt.start_at_ms + safe_ms;
+                                            bt.finish_at_ms = new_finish;
+                                            bt.deadline_ms = (new_finish + 3500).max(bt.deadline_ms);
+                                        }
+                                    }
+                                }
                             }
                         }
                         id::ITEM_REGISTRY => {
@@ -1487,7 +1543,7 @@ async fn run_single_session(
                                     st.pos_z = pos[2] as f64;
                                     st.health = 20.0;
                                     st.pending_handled_teleport = true;
-                                    st.push_chat(true, "Respawn", "Respawn server selesai, darah kembali 20.", vec![]);
+                                    st.push_chat(true, "Respawn", "Respawn complete (HP 20).", vec![]);
                                     st.runtime_entity_id
                                 };
                                 replies.push(packets::encode_respawn(pos, use_rid));
@@ -1551,14 +1607,19 @@ async fn run_single_session(
                     }
                     BotCmd::Chat(msg) => {
                         let m = msg.trim().to_string();
-                        if m.starts_with('/') {
-                            outgoing.push(packets::encode_command_request(&m));
-                        } else {
+                        if !m.is_empty() {
                             let (src, xuid) = {
-                                let st = state.lock().unwrap();
-                                (st.config.username.clone(), st.xuid.clone())
+                                let mut st = state.lock().unwrap();
+                                let s = st.config.username.clone();
+                                let x = st.xuid.clone();
+                                st.push_chat(false, &s, &format!("> {}", m), vec![]);
+                                (s, x)
                             };
-                            outgoing.push(packets::encode_text_chat(&src, &m, &xuid));
+                            if m.starts_with('/') {
+                                outgoing.push(packets::encode_command_request(&m));
+                            } else {
+                                outgoing.push(packets::encode_text_chat(&src, &m, &xuid));
+                            }
                         }
                     }
                     BotCmd::Move { x, z, duration_ms } => {
@@ -1600,18 +1661,20 @@ async fn run_single_session(
                     }
                     BotCmd::SelectHotbar(slot) => {
                         let sl = slot.min(8);
-                        let (rid, nid, cnt, sid) = {
+                        let pkt = {
                             let mut st = state.lock().unwrap();
                             st.selected_hotbar_slot = sl;
-                            let it = st.inventory.get(sl as usize);
-                            match it {
-                                Some(s) if !s.empty => (st.runtime_entity_id, s.network_id, s.count.max(1) as u16, s.stack_id),
-                                _ => (st.runtime_entity_id, 0, 0, 0),
+                            let rid = st.runtime_entity_id;
+                            if rid != 0 {
+                                let (_, item) = held_item_v4(&st);
+                                Some(packets::encode_mob_equipment(rid, sl, item))
+                            } else {
+                                None
                             }
                         };
                         outgoing.push(packets::encode_player_hotbar(sl as u32));
-                        if rid != 0 {
-                            outgoing.push(packets::encode_mob_equipment(rid, sl, nid, cnt, sid));
+                        if let Some(p) = pkt {
+                            outgoing.push(p);
                         }
                     }
                     BotCmd::SwapSlots { src_zone, src_slot, dst_zone, dst_slot } => {
@@ -1650,21 +1713,23 @@ async fn run_single_session(
                         swap_local_slots(&mut st, &src_zone, src_slot, &dst_zone, dst_slot);
                     }
                     BotCmd::OpenContainer(coords_opt) => {
-                        let st = state.lock().unwrap();
-                        let target = coords_opt.or_else(|| raycast_solid_block(&st, 5.5).map(|(b, _)| b));
-                        if let Some((bx, by, bz)) = target {
-                            let (sl, nid, cnt, sid) = held_item_info(&st);
+                        let mut st = state.lock().unwrap();
+                        let target = coords_opt
+                            .map(|b| (b, pick_open_face(&st.world, [b.0, b.1, b.2], st.pos_x, st.pos_y, st.pos_z)))
+                            .or_else(|| raycast_solid_block(&st, 5.5));
+                        if let Some(((bx, by, bz), face)) = target {
+                            let cpos = face_click_pos(face);
+                            aim_at(&mut st, bx as f64 + cpos[0] as f64, by as f64 + cpos[1] as f64, bz as f64 + cpos[2] as f64);
+                            let (sl, item) = held_item_v4(&st);
                             let block_rid = st.world.get_runtime_id(bx, by, bz).unwrap_or(0);
                             outgoing.push(packets::encode_inventory_transaction_use_item(
                                 0, // click_block
                                 [bx, by, bz],
-                                1, // top face
+                                face,
                                 sl as i32,
-                                nid,
-                                cnt,
-                                sid,
+                                item,
                                 [st.pos_x as f32, st.pos_y as f32, st.pos_z as f32],
-                                [0.5, 0.5, 0.5],
+                                cpos,
                                 block_rid,
                             ));
                             if st.runtime_entity_id != 0 {
@@ -1704,7 +1769,7 @@ async fn run_single_session(
                             let mut st = state.lock().unwrap();
                             st.sign_editor.lines = lines.clone();
                             st.sign_editor.open = false;
-                            st.push_chat(true, "Sign", &format!("Sign dikirim: {}", lines.join(" | ")), vec![]);
+                            st.push_chat(true, "Sign", &format!("Sign submitted: {}", lines.join(" | ")), vec![]);
                             (st.sign_editor.x, st.sign_editor.y, st.sign_editor.z, st.sign_editor.is_front)
                         };
                         outgoing.push(packets::encode_sign_block_entity_data(sx, sy, sz, &lines, is_front));
@@ -1731,16 +1796,8 @@ async fn run_single_session(
                     }
                     BotCmd::BreakBlock(x, y, z) => {
                         let mut st = state.lock().unwrap();
-                        let rid = st.runtime_entity_id;
-                        if rid != 0 {
-                            outgoing.push(packets::encode_animate_swing(rid));
-                        }
-                        st.break_task = Some(ActiveBreak {
-                            pos: [x, y, z],
-                            face: 1,
-                            phase: 0,
-                            finish_at_ms: Utc::now().timestamp_millis() + 650,
-                        });
+                        let now_ms = Utc::now().timestamp_millis();
+                        start_break_task(&mut st, [x, y, z], None, now_ms, &mut outgoing);
                     }
                     BotCmd::Respawn => {
                         let (rid, pos, hp) = {
@@ -1757,11 +1814,7 @@ async fn run_single_session(
                     BotCmd::Attack => {
                         let mut st = state.lock().unwrap();
                         let rid = st.runtime_entity_id;
-                        let (sl, nid, cnt, sid) = held_item_info(&st);
                         let ppos = [st.pos_x as f32, st.pos_y as f32, st.pos_z as f32];
-                        if rid != 0 {
-                            outgoing.push(packets::encode_animate_swing(rid));
-                        }
                         // Prefer nearest entity within 4.5m, else survival-break block in crosshair
                         let nearest_ent = st
                             .players
@@ -1772,50 +1825,54 @@ async fn run_single_session(
                             })
                             .min_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
                         if let Some((_, target_rid, tpos)) = nearest_ent {
+                            let (sl, item) = held_item_v4(&st);
+                            if rid != 0 {
+                                outgoing.push(packets::encode_animate_swing(rid));
+                            }
                             outgoing.push(packets::encode_inventory_transaction_use_item_on_entity(
-                                target_rid, 1, sl as i32, nid, cnt, sid, ppos, tpos,
+                                target_rid, 1, sl as i32, item, ppos, tpos,
                             ));
-                        } else if let Some(((bx, by, bz), face)) = raycast_solid_block(&st, 5.0) {
-                            st.break_task = Some(ActiveBreak {
-                                pos: [bx, by, bz],
-                                face: face as i32,
-                                phase: 0,
-                                finish_at_ms: Utc::now().timestamp_millis() + 650,
-                            });
+                        } else if let Some(((bx, by, bz), face)) = raycast_solid_block(&st, 4.8) {
+                            let now_ms = Utc::now().timestamp_millis();
+                            start_break_task(&mut st, [bx, by, bz], Some(face), now_ms, &mut outgoing);
+                        } else if rid != 0 {
+                            outgoing.push(packets::encode_animate_swing(rid));
                         }
                     }
                     BotCmd::Place => {
-                        let st = state.lock().unwrap();
-                        let rid = st.runtime_entity_id;
-                        let (sl, nid, cnt, sid) = held_item_info(&st);
-                        let ppos = [st.pos_x as f32, st.pos_y as f32, st.pos_z as f32];
-                        let ((bx, by, bz), face) = raycast_solid_block(&st, 5.0)
-                            .unwrap_or(((st.pos_x.floor() as i32, st.pos_y.floor() as i32 - 2, st.pos_z.floor() as i32), 1));
-                        let block_rid = st.world.get_runtime_id(bx, by, bz).unwrap_or(0);
-                        outgoing.push(packets::encode_inventory_transaction_use_item(
-                            0, // click_block
-                            [bx, by, bz],
-                            face,
-                            sl as i32,
-                            nid,
-                            cnt,
-                            sid,
-                            ppos,
-                            [0.5, 1.0, 0.5],
-                            block_rid,
-                        ));
-                        if rid != 0 {
-                            outgoing.push(packets::encode_animate_swing(rid));
+                        let mut st = state.lock().unwrap();
+                        let sl = st.selected_hotbar_slot.min(8);
+                        if st.inventory.get(sl as usize).map(|s| s.empty).unwrap_or(true) {
+                            st.push_chat(true, "Place", "Cannot place: active hotbar slot is empty.", vec![]);
+                        } else {
+                            // Prefer block in crosshair (within 4.8m), else solid block directly under feet
+                            let hit = raycast_solid_block(&st, 4.8).or_else(|| {
+                                let feet_y = st.pos_y - 1.62;
+                                let fx = st.pos_x.floor() as i32;
+                                let fy = (feet_y - 0.1).floor() as i32;
+                                let fz = st.pos_z.floor() as i32;
+                                if st.world.is_solid(fx, fy, fz) {
+                                    Some(((fx, fy, fz), 1u8))
+                                } else {
+                                    None
+                                }
+                            });
+                            if let Some(((bx, by, bz), face)) = hit {
+                                let now_ms = Utc::now().timestamp_millis();
+                                queue_place_block(&mut st, [bx, by, bz], face, sl, now_ms);
+                            } else {
+                                st.push_chat(true, "Place", "No solid target block within reach.", vec![]);
+                            }
                         }
                     }
                     BotCmd::Interact => {
                         let mut st = state.lock().unwrap();
                         let rid = st.runtime_entity_id;
-                        let (sl, nid, cnt, sid) = held_item_info(&st);
-                        let held_name = st.inventory.get(sl as usize).map(|s| s.name.clone()).unwrap_or_default();
+                        let held_name = st.inventory.get(st.selected_hotbar_slot.min(8) as usize).map(|s| s.name.clone()).unwrap_or_default();
                         let ppos = [st.pos_x as f32, st.pos_y as f32, st.pos_z as f32];
+                        let (sl, item) = held_item_v4(&st);
                         if rid != 0 {
-                            outgoing.push(packets::encode_mob_equipment(rid, sl, nid, cnt, sid));
+                            outgoing.push(packets::encode_mob_equipment(rid, sl, item));
                         }
                         // Send click_air (triggers Compass / Server Selector / Eat / Right-Click items!)
                         outgoing.push(packets::encode_inventory_transaction_use_item(
@@ -1823,9 +1880,7 @@ async fn run_single_session(
                             [0, 0, 0],
                             255,
                             sl as i32,
-                            nid,
-                            cnt,
-                            sid,
+                            item,
                             ppos,
                             [0.0, 0.0, 0.0],
                             0,
@@ -1835,17 +1890,17 @@ async fn run_single_session(
                             st.eat_slot = sl;
                             st.eat_finish_at_ms = Utc::now().timestamp_millis() + 1850;
                         } else if let Some(((bx, by, bz), face)) = raycast_solid_block(&st, 4.5) {
+                            let cpos = face_click_pos(face);
                             let block_rid = st.world.get_runtime_id(bx, by, bz).unwrap_or(0);
+                            let (sl2, item2) = held_item_v4(&st);
                             outgoing.push(packets::encode_inventory_transaction_use_item(
                                 0, // click_block
                                 [bx, by, bz],
                                 face,
-                                sl as i32,
-                                nid,
-                                cnt,
-                                sid,
+                                sl2 as i32,
+                                item2,
                                 ppos,
-                                [0.5, 0.5, 0.5],
+                                cpos,
                                 block_rid,
                             ));
                         }
@@ -1962,29 +2017,92 @@ async fn run_single_session(
                             delta[1] = -0.0784;
                         }
 
-                        // Survival block_action inside player_auth_input (matches GeyserMC / DonutSMP):
-                        // ONLY start_break(0) -> continue_break(27) -> predict_break(26) -> stop_break(2)!
+                        // Survival block_action inside player_auth_input (matches GeyserMC / DonutSMP / BDS 1.26.60):
+                        // Phase 0: wait 2-3 ticks so server gets our aimed (yaw, pitch) before start_break
+                        // Phase 1: send start_break(0) -> continue_break(27) every tick until server breaks it or finish_at_ms
+                        // Phase 2: send predict_break(26) (retrying every 250ms until UPDATE_BLOCK confirms air or deadline_ms -> abort_break(1))
                         let mut blk_actions: Vec<(i32, [i32; 3], i32)> = Vec::new();
                         if let Some(mut bt) = st.break_task.take() {
-                            if bt.phase == 0 {
-                                bt.phase = 1;
-                                blk_actions.push((0, bt.pos, bt.face)); // start_break
-                                st.break_task = Some(bt);
-                            } else if bt.phase == 1 && now_ms < bt.finish_at_ms {
-                                blk_actions.push((27, bt.pos, bt.face)); // continue_break
-                                if tick_counter % 4 == 0 && st.runtime_entity_id != 0 {
-                                    outgoing.push(packets::encode_animate_swing(st.runtime_entity_id));
+                            let still_solid = st.world.is_solid(bt.pos[0], bt.pos[1], bt.pos[2]);
+                            if !still_solid && bt.phase >= 1 {
+                                blk_actions.push((1, bt.pos, bt.face)); // abort_break cleanly
+                                st.last_block_action_ms = now_ms;
+                            } else if bt.phase == 0 {
+                                if now_ms >= bt.start_at_ms {
+                                    bt.phase = 1;
+                                    blk_actions.push((0, bt.pos, bt.face)); // start_break
+                                    if st.runtime_entity_id != 0 {
+                                        outgoing.push(packets::encode_animate_swing(st.runtime_entity_id));
+                                    }
                                 }
                                 st.break_task = Some(bt);
                             } else if bt.phase == 1 {
-                                bt.phase = 2;
-                                blk_actions.push((26, bt.pos, bt.face)); // predict_break
-                                if st.runtime_entity_id != 0 {
-                                    outgoing.push(packets::encode_animate_swing(st.runtime_entity_id));
+                                if now_ms < bt.finish_at_ms {
+                                    blk_actions.push((27, bt.pos, bt.face)); // continue_break
+                                    if tick_counter % 4 == 0 && st.runtime_entity_id != 0 {
+                                        outgoing.push(packets::encode_animate_swing(st.runtime_entity_id));
+                                    }
+                                    st.break_task = Some(bt);
+                                } else {
+                                    bt.phase = 2;
+                                    bt.next_predict_ms = now_ms + 250;
+                                    blk_actions.push((26, bt.pos, bt.face)); // predict_break
+                                    if st.runtime_entity_id != 0 {
+                                        outgoing.push(packets::encode_animate_swing(st.runtime_entity_id));
+                                    }
+                                    st.break_task = Some(bt);
+                                }
+                            } else if now_ms >= bt.deadline_ms {
+                                blk_actions.push((1, bt.pos, bt.face)); // abort_break on timeout
+                                st.last_block_action_ms = now_ms;
+                            } else {
+                                if now_ms >= bt.next_predict_ms {
+                                    bt.next_predict_ms = now_ms + 250;
+                                    blk_actions.push((26, bt.pos, bt.face)); // retry predict_break
+                                    if st.runtime_entity_id != 0 {
+                                        outgoing.push(packets::encode_animate_swing(st.runtime_entity_id));
+                                    }
+                                } else {
+                                    blk_actions.push((27, bt.pos, bt.face)); // keep continue_break alive
                                 }
                                 st.break_task = Some(bt);
-                            } else {
-                                blk_actions.push((1, bt.pos, bt.face)); // abort_break (GeyserMC rejects stop_break!)
+                            }
+                        }
+
+                        // Execute delayed PendingPlace once head orientation has been sent in player_auth_input
+                        let mut post_pai_packets: Vec<Vec<u8>> = Vec::new();
+                        if let Some(pp) = st.pending_place.take() {
+                            if now_ms < pp.ready_at_ms {
+                                st.pending_place = Some(pp);
+                            } else if st.world.is_solid(pp.ref_pos[0], pp.ref_pos[1], pp.ref_pos[2]) {
+                                let sl = pp.hotbar_slot.min(8);
+                                if st.selected_hotbar_slot != sl {
+                                    st.selected_hotbar_slot = sl;
+                                    post_pai_packets.push(packets::encode_player_hotbar(sl as u32));
+                                }
+                                let (hsl, item) = held_item_v4(&st);
+                                if item.network_id != 0 {
+                                    let rid = st.runtime_entity_id;
+                                    let ppos = [st.pos_x as f32, st.pos_y as f32, st.pos_z as f32];
+                                    let ref_rid = st.world.get_runtime_id(pp.ref_pos[0], pp.ref_pos[1], pp.ref_pos[2]).unwrap_or(0);
+                                    if rid != 0 {
+                                        post_pai_packets.push(packets::encode_mob_equipment(rid, hsl, item));
+                                    }
+                                    post_pai_packets.push(packets::encode_inventory_transaction_use_item(
+                                        0, // click_block
+                                        pp.ref_pos,
+                                        pp.face,
+                                        hsl as i32,
+                                        item,
+                                        ppos,
+                                        pp.click_pos,
+                                        ref_rid,
+                                    ));
+                                    if rid != 0 {
+                                        post_pai_packets.push(packets::encode_animate_swing(rid));
+                                    }
+                                    st.last_block_action_ms = now_ms;
+                                }
                             }
                         }
 
@@ -1992,14 +2110,15 @@ async fn run_single_session(
                         if st.eat_finish_at_ms > 0 && now_ms >= st.eat_finish_at_ms {
                             let esl = st.eat_slot.min(8);
                             st.eat_finish_at_ms = 0;
+                            let ppos = [st.pos_x as f32, st.pos_y as f32, st.pos_z as f32];
                             if let Some(it) = st.inventory.get(esl as usize) {
                                 if !it.empty {
+                                    let item = slot_to_item_v4(it);
                                     outgoing.push(packets::encode_inventory_transaction_item_release(
                                         1, // consume
                                         esl as i32,
-                                        it.network_id,
-                                        it.count.max(1) as u16,
-                                        [st.pos_x as f32, st.pos_y as f32, st.pos_z as f32],
+                                        item,
+                                        ppos,
                                     ));
                                 }
                             }
@@ -2007,6 +2126,7 @@ async fn run_single_session(
 
                         let handled_tp = st.pending_handled_teleport;
                         st.pending_handled_teleport = false;
+                        let tx_body = st.pending_transaction.take();
                         let stack_req = st.pending_stack_req.take();
 
                         outgoing.push(packets::encode_player_auth_input(
@@ -2020,9 +2140,11 @@ async fn run_single_session(
                             st.hold_sneak,
                             st.on_ground,
                             handled_tp,
+                            tx_body.as_deref(),
                             stack_req.as_deref(),
                             &blk_actions,
                         ));
+                        outgoing.extend(post_pai_packets);
 
                         // Periodic 250ms automation & safety tick
                         if do_auto_tick {
@@ -2038,8 +2160,8 @@ async fn run_single_session(
                                 if dist <= rad {
                                     let key = format!("stranger:{}:{}", st.id, crate::features::notify::normalize_player_name(&pl.name));
                                     alert_msg = Some((
-                                        format!("Stranger terdeteksi ({})", st.config.username),
-                                        format!("Pemain '{}' berada {:.1}m dari bot.", pl.name, dist),
+                                        format!("Stranger detected ({})", st.config.username),
+                                        format!("Player '{}' is {:.1}m away from bot.", pl.name, dist),
                                         key,
                                     ));
                                     if st.safety.stranger_action == "home" && !st.safety.home_command.is_empty() {
@@ -2050,7 +2172,29 @@ async fn run_single_session(
                             }
 
                             // 2) Quarry / Auto Area Mine (Zigzag Lane-by-Lane, Layer-by-Layer, 3x3 Drill)
-                            if st.quarry.state == "running" {
+                            if st.quarry.state == "running"
+                                && st.break_task.is_none()
+                                && st.pending_place.is_none()
+                                && st.goto_target.is_none()
+                            {
+                                // Auto-select best pickaxe in hotbar if not already holding one
+                                let cur_sl = st.selected_hotbar_slot.min(8) as usize;
+                                let holding_pick = st
+                                    .inventory
+                                    .get(cur_sl)
+                                    .map(|s| !s.empty && s.name.to_ascii_lowercase().contains("pickaxe"))
+                                    .unwrap_or(false);
+                                if !holding_pick {
+                                    if let Some(best_pick) = find_best_tool_in_hotbar(&st.inventory, "pickaxe") {
+                                        st.selected_hotbar_slot = best_pick;
+                                        outgoing.push(packets::encode_player_hotbar(best_pick as u32));
+                                        let rid = st.runtime_entity_id;
+                                        if rid != 0 {
+                                            let (_, item) = held_item_v4(&st);
+                                            outgoing.push(packets::encode_mob_equipment(rid, best_pick, item));
+                                        }
+                                    }
+                                }
                                 // Sync held pickaxe durability for HUD & safety
                                 let sl = st.selected_hotbar_slot.min(8) as usize;
                                 if let Some((d_cur, d_max, d_pct)) = st.inventory.get(sl).and_then(|h| {
@@ -2070,48 +2214,27 @@ async fn run_single_session(
                                         st.goto_target = Some((tx, ty, tz));
                                     }
                                     QuarryAction::BreakBlock(x, y, z) => {
-                                        // Smoothly aim crosshair straight at target block center (just like manual stripmining)
-                                        let dx = (x as f64 + 0.5) - st.pos_x;
-                                        let dy = (y as f64 + 0.5) - st.pos_y;
-                                        let dz = (z as f64 + 0.5) - st.pos_z;
-                                        let horiz = (dx * dx + dz * dz).sqrt().max(1e-4);
-                                        st.yaw = (-dx).atan2(dz).to_degrees() as f32;
-                                        st.pitch = (-dy).atan2(horiz).to_degrees().clamp(-89.0, 89.0) as f32;
-                                        if st.break_task.is_none() {
-                                            st.break_task = Some(ActiveBreak {
-                                                pos: [x, y, z],
-                                                face: 1,
-                                                phase: 0,
-                                                finish_at_ms: now_ms + 350,
-                                            });
-                                        }
-                                        if st.runtime_entity_id != 0 {
-                                            outgoing.push(packets::encode_animate_swing(st.runtime_entity_id));
-                                        }
+                                        start_break_task(&mut st, [x, y, z], None, now_ms, &mut outgoing);
                                     }
                                     QuarryAction::PlaceBridge(x, y, z) => {
-                                        let (sl, nid, cnt, sid) = held_item_info(&st);
-                                        let ppos = [st.pos_x as f32, st.pos_y as f32, st.pos_z as f32];
-                                        let below_rid = st.world.get_runtime_id(x, y - 1, z).unwrap_or(0);
-                                        outgoing.push(packets::encode_inventory_transaction_use_item(
-                                            0, [x, y - 1, z], 1, sl as i32, nid, cnt, sid, ppos, [0.5, 1.0, 0.5], below_rid,
-                                        ));
-                                        if let Some(stone) = crate::world::PALETTE.find_first_state("cobblestone") {
-                                            st.world.set_block(x, y, z, stone);
+                                        if let Some(blk_sl) = find_building_block_in_hotbar(&st.inventory) {
+                                            if let Some((ref_pos, face)) = find_bridge_support(&st.world, [x, y, z]) {
+                                                queue_place_block(&mut st, ref_pos, face, blk_sl, now_ms);
+                                            }
                                         }
                                     }
                                     QuarryAction::Pause(reason) => {
-                                        st.push_chat(true, "Quarry", &format!("Quarry dijeda: {}", reason), vec![]);
+                                        st.push_chat(true, "Quarry", &format!("Quarry paused: {}", reason), vec![]);
                                     }
                                     QuarryAction::Complete => {
-                                        st.push_chat(true, "Quarry", "Quarry selesai!", vec![]);
+                                        st.push_chat(true, "Quarry", "Quarry completed.", vec![]);
                                     }
                                     QuarryAction::None => {}
                                 }
                             }
 
                             // 3) Auto Lava tick
-                            if st.autolava.running {
+                            if st.autolava.running && st.pending_place.is_none() {
                                 let inv_snap = st.autolava_inv_snap();
                                 let bx = st.pos_x;
                                 let by = st.pos_y;
@@ -2128,23 +2251,21 @@ async fn run_single_session(
                                         st.goto_target = Some((tx, ty, tz));
                                     }
                                     AutoLavaStep::ScoopSource(x, y, z) => {
-                                        let (sl, nid, cnt, sid) = held_item_info(&st);
+                                        aim_at(&mut st, x as f64 + 0.5, y as f64 + 0.85, z as f64 + 0.5);
+                                        let (sl, item) = held_item_v4(&st);
                                         let ppos = [st.pos_x as f32, st.pos_y as f32, st.pos_z as f32];
                                         let block_rid = st.world.get_runtime_id(x, y, z).unwrap_or(0);
                                         outgoing.push(packets::encode_inventory_transaction_use_item(
-                                            0, [x, y, z], 1, sl as i32, nid, cnt, sid, ppos, [0.5, 0.5, 0.5], block_rid,
+                                            0, [x, y, z], 1, sl as i32, item, ppos, [0.5, 0.5, 0.5], block_rid,
                                         ));
-                                        st.world.set_block(x, y, z, crate::world::PALETTE.air_runtime_id);
+                                        let air_rid = st.world.air_runtime_id();
+                                        st.world.set_block(x, y, z, air_rid);
                                     }
                                     AutoLavaStep::BridgeAt(x, y, z) => {
-                                        let (sl, nid, cnt, sid) = held_item_info(&st);
-                                        let ppos = [st.pos_x as f32, st.pos_y as f32, st.pos_z as f32];
-                                        let below_rid = st.world.get_runtime_id(x, y - 1, z).unwrap_or(0);
-                                        outgoing.push(packets::encode_inventory_transaction_use_item(
-                                            0, [x, y - 1, z], 1, sl as i32, nid, cnt, sid, ppos, [0.5, 1.0, 0.5], below_rid,
-                                        ));
-                                        if let Some(dirt) = crate::world::PALETTE.find_first_state("dirt") {
-                                            st.world.set_block(x, y, z, dirt);
+                                        let blk_sl = find_building_block_in_hotbar(&st.inventory)
+                                            .unwrap_or(st.selected_hotbar_slot.min(8));
+                                        if let Some((ref_pos, face)) = find_bridge_support(&st.world, [x, y, z]) {
+                                            queue_place_block(&mut st, ref_pos, face, blk_sl, now_ms);
                                         }
                                     }
                                     AutoLavaStep::SellAll => {
@@ -2187,15 +2308,15 @@ async fn run_single_session(
                                         hb = target_hb;
                                     }
                                     st.selected_hotbar_slot = hb as u8;
-                                    let (sl, nid, cnt, sid) = held_item_info(&st);
                                     let rid = st.runtime_entity_id;
                                     let ppos = [st.pos_x as f32, st.pos_y as f32, st.pos_z as f32];
+                                    let (sl, item) = held_item_v4(&st);
                                     outgoing.push(packets::encode_player_hotbar(sl as u32));
                                     if rid != 0 {
-                                        outgoing.push(packets::encode_mob_equipment(rid, sl, nid, cnt, sid));
+                                        outgoing.push(packets::encode_mob_equipment(rid, sl, item));
                                     }
                                     outgoing.push(packets::encode_inventory_transaction_use_item(
-                                        1, [0, 0, 0], 255, sl as i32, nid, cnt, sid, ppos, [0.0, 0.0, 0.0], 0,
+                                        1, [0, 0, 0], 255, sl as i32, item, ppos, [0.0, 0.0, 0.0], 0,
                                     ));
                                     st.eat_slot = sl;
                                     st.eat_finish_at_ms = now_ms + 1850;
@@ -2278,6 +2399,9 @@ fn decoded_item_to_slot(
         durability_percent,
         stack_id: it.stack_id,
         network_id: it.network_id,
+        metadata: it.metadata,
+        block_runtime_id: it.block_runtime_id,
+        extra_raw: it.extra_raw.clone(),
     }
 }
 
@@ -2356,12 +2480,236 @@ fn find_best_food_slot(inv: &[InvSlot]) -> Option<usize> {
         .map(|(i, _)| i)
 }
 
-fn held_item_info(st: &BotState) -> (u8, i32, u16, i32) {
+fn slot_to_item_v4(s: &InvSlot) -> packets::ItemV4Ref<'_> {
+    if s.empty {
+        packets::ItemV4Ref::default()
+    } else {
+        packets::ItemV4Ref {
+            network_id: s.network_id,
+            count: s.count.max(1) as u16,
+            metadata: s.metadata,
+            block_runtime_id: s.block_runtime_id,
+            extra_raw: &s.extra_raw,
+        }
+    }
+}
+
+fn held_item_v4(st: &BotState) -> (u8, packets::ItemV4Ref<'_>) {
     let sl = st.selected_hotbar_slot.min(8);
     match st.inventory.get(sl as usize) {
-        Some(s) if !s.empty => (sl, s.network_id, s.count.max(1) as u16, s.stack_id),
-        _ => (sl, 0, 0, 0),
+        Some(s) if !s.empty => (sl, slot_to_item_v4(s)),
+        _ => (sl, packets::ItemV4Ref::default()),
     }
+}
+
+fn face_click_pos(face: u8) -> [f32; 3] {
+    match face {
+        0 => [0.5, 0.0, 0.5], // -Y bottom
+        1 => [0.5, 1.0, 0.5], // +Y top
+        2 => [0.5, 0.5, 0.0], // -Z north
+        3 => [0.5, 0.5, 1.0], // +Z south
+        4 => [0.0, 0.5, 0.5], // -X west
+        5 => [1.0, 0.5, 0.5], // +X east
+        _ => [0.5, 0.5, 0.5],
+    }
+}
+
+fn aim_at(st: &mut BotState, tx: f64, ty: f64, tz: f64) -> (f32, f32) {
+    let prev_yaw = st.yaw;
+    let prev_pitch = st.pitch;
+    let dx = tx - st.pos_x;
+    let dy = ty - st.pos_y;
+    let dz = tz - st.pos_z;
+    let horiz = (dx * dx + dz * dz).sqrt().max(1e-4);
+    st.yaw = (-dx).atan2(dz).to_degrees() as f32;
+    st.pitch = (-dy).atan2(horiz).to_degrees().clamp(-89.0, 89.0) as f32;
+    let dyaw = (((st.yaw - prev_yaw) + 540.0).rem_euclid(360.0) - 180.0).abs();
+    let dpitch = (st.pitch - prev_pitch).abs();
+    (dyaw, dpitch)
+}
+
+fn pick_open_face(world: &WorldTracker, pos: [i32; 3], eye_x: f64, eye_y: f64, eye_z: f64) -> u8 {
+    let candidates: [(u8, [i32; 3]); 6] = [
+        (0, [0, -1, 0]),
+        (1, [0, 1, 0]),
+        (2, [0, 0, -1]),
+        (3, [0, 0, 1]),
+        (4, [-1, 0, 0]),
+        (5, [1, 0, 0]),
+    ];
+    let mut best_face = 1u8;
+    let mut best_dist2 = f64::INFINITY;
+    for (face, off) in candidates {
+        let nx = pos[0] + off[0];
+        let ny = pos[1] + off[1];
+        let nz = pos[2] + off[2];
+        if world.is_solid(nx, ny, nz) {
+            continue;
+        }
+        let c = face_click_pos(face);
+        let fx = pos[0] as f64 + c[0] as f64;
+        let fy = pos[1] as f64 + c[1] as f64;
+        let fz = pos[2] as f64 + c[2] as f64;
+        let d2 = (fx - eye_x).powi(2) + (fy - eye_y).powi(2) + (fz - eye_z).powi(2);
+        if d2 < best_dist2 {
+            best_dist2 = d2;
+            best_face = face;
+        }
+    }
+    best_face
+}
+
+fn find_bridge_support(world: &WorldTracker, target: [i32; 3]) -> Option<([i32; 3], u8)> {
+    // Try placing against an existing solid neighbor of `target` (neighbor -> face pointing into target)
+    const NEIGHBORS: [([i32; 3], u8); 6] = [
+        ([0, -1, 0], 1), // solid below -> click top face (+Y)
+        ([0, 0, -1], 3), // solid north -> click south face (+Z)
+        ([0, 0, 1], 2),  // solid south -> click north face (-Z)
+        ([-1, 0, 0], 5), // solid west  -> click east face (+X)
+        ([1, 0, 0], 4),  // solid east  -> click west face (-X)
+        ([0, 1, 0], 0),  // solid above -> click bottom face (-Y)
+    ];
+    for (off, face) in NEIGHBORS {
+        let rx = target[0] + off[0];
+        let ry = target[1] + off[1];
+        let rz = target[2] + off[2];
+        if world.is_solid(rx, ry, rz) {
+            return Some(([rx, ry, rz], face));
+        }
+    }
+    None
+}
+
+fn find_best_tool_in_hotbar(inv: &[InvSlot], tool_kind: &str) -> Option<u8> {
+    let tier = |n: &str| -> i32 {
+        if n.contains("netherite") { 6 }
+        else if n.contains("diamond") { 5 }
+        else if n.contains("gold") { 4 }
+        else if n.contains("iron") { 3 }
+        else if n.contains("stone") { 2 }
+        else if n.contains("wood") { 1 }
+        else { 0 }
+    };
+    (0..9.min(inv.len()))
+        .filter(|&i| !inv[i].empty && inv[i].name.to_ascii_lowercase().contains(tool_kind))
+        .max_by_key(|&i| tier(&inv[i].name.to_ascii_lowercase()))
+        .map(|i| i as u8)
+}
+
+fn find_building_block_in_hotbar(inv: &[InvSlot]) -> Option<u8> {
+    const PREFERRED: &[&str] = &[
+        "dirt", "cobblestone", "cobbled_deepslate", "netherrack", "stone", "deepslate",
+        "tuff", "andesite", "diorite", "granite", "sandstone", "planks", "basalt", "blackstone",
+    ];
+    for pref in PREFERRED {
+        if let Some(i) = (0..9.min(inv.len())).find(|&i| !inv[i].empty && inv[i].name.to_ascii_lowercase().contains(pref)) {
+            return Some(i as u8);
+        }
+    }
+    (0..9.min(inv.len()))
+        .find(|&i| !inv[i].empty && inv[i].block_runtime_id != 0)
+        .map(|i| i as u8)
+}
+
+fn estimate_break_duration_ms(block_name: &str, held_name: &str) -> i64 {
+    let b = block_name.to_ascii_lowercase();
+    let h = held_name.to_ascii_lowercase();
+    let is_pick = h.contains("pickaxe");
+    let is_shovel = h.contains("shovel");
+    let is_axe = h.contains("axe") && !is_pick;
+    let fast_tier = h.contains("netherite") || h.contains("diamond") || h.contains("gold");
+
+    if b.contains("netherrack") || b.contains("slime") || b.contains("tnt") || b.contains("glass") {
+        return if is_pick && fast_tier { 200 } else { 450 };
+    }
+    if b.contains("dirt") || b.contains("grass") || b.contains("sand") || b.contains("gravel") || b.contains("clay") || b.contains("soul") {
+        return if is_shovel && fast_tier { 220 } else if is_shovel { 380 } else { 850 };
+    }
+    if b.contains("obsidian") || b.contains("ancient_debris") {
+        return if is_pick && fast_tier { 9500 } else { 25000 };
+    }
+    if b.contains("deepslate") || b.contains("end_stone") || b.contains("iron_block") || b.contains("diamond_block") {
+        return if is_pick && fast_tier { 850 } else if is_pick { 1600 } else { 14000 };
+    }
+    if b.contains("furnace") || b.contains("smoker") || b.contains("dispenser") || b.contains("dropper") || b.contains("hopper") || b.contains("observer") {
+        return if is_pick && fast_tier { 700 } else if is_pick { 1300 } else { 18000 };
+    }
+    if b.contains("stone") || b.contains("cobble") || b.contains("ore") || b.contains("brick") || b.contains("granite") || b.contains("andesite") || b.contains("diorite") || b.contains("tuff") || b.contains("basalt") || b.contains("terracotta") || b.contains("concrete") {
+        return if is_pick && fast_tier { 420 } else if is_pick { 850 } else { 7500 };
+    }
+    if b.contains("log") || b.contains("plank") || b.contains("wood") || b.contains("chest") || b.contains("fence") {
+        return if is_axe && fast_tier { 450 } else if is_axe { 850 } else { 2800 };
+    }
+    if b.contains("leaves") || b.contains("wool") || b.contains("snow") {
+        return 350;
+    }
+    1100
+}
+
+fn start_break_task(
+    st: &mut BotState,
+    pos: [i32; 3],
+    face_opt: Option<u8>,
+    now_ms: i64,
+    outgoing: &mut Vec<Vec<u8>>,
+) {
+    let reach = ((pos[0] as f64 + 0.5 - st.pos_x).powi(2)
+        + (pos[1] as f64 + 0.5 - st.pos_y).powi(2)
+        + (pos[2] as f64 + 0.5 - st.pos_z).powi(2))
+    .sqrt();
+    if reach > 5.2 {
+        st.push_chat(true, "Break", &format!("Target ({},{},{}) is out of reach ({:.1}m).", pos[0], pos[1], pos[2], reach), vec![]);
+        return;
+    }
+    if !st.world.is_solid(pos[0], pos[1], pos[2]) {
+        return;
+    }
+    let face = face_opt.unwrap_or_else(|| pick_open_face(&st.world, pos, st.pos_x, st.pos_y, st.pos_z));
+    let cpos = face_click_pos(face);
+    let (dyaw, dpitch) = aim_at(
+        st,
+        pos[0] as f64 + cpos[0] as f64,
+        pos[1] as f64 + cpos[1] as f64,
+        pos[2] as f64 + cpos[2] as f64,
+    );
+    let bname = st.world.get_block_name(pos[0], pos[1], pos[2]);
+    let sl = st.selected_hotbar_slot.min(8);
+    let hname = st.inventory.get(sl as usize).map(|s| s.name.clone()).unwrap_or_default();
+    let est_ms = estimate_break_duration_ms(&bname, &hname);
+    let aim_wait = if dyaw > 3.0 || dpitch > 3.0 { 120 } else { 0 };
+    let start_at = now_ms + aim_wait;
+    if st.runtime_entity_id != 0 {
+        let (_, item) = held_item_v4(st);
+        outgoing.push(packets::encode_mob_equipment(st.runtime_entity_id, sl, item));
+        outgoing.push(packets::encode_animate_swing(st.runtime_entity_id));
+    }
+    st.break_task = Some(ActiveBreak {
+        pos,
+        face: face as i32,
+        phase: 0,
+        start_at_ms: start_at,
+        finish_at_ms: start_at + est_ms,
+        next_predict_ms: start_at + est_ms,
+        deadline_ms: start_at + est_ms + 3000,
+    });
+}
+
+fn queue_place_block(st: &mut BotState, ref_pos: [i32; 3], face: u8, hotbar_slot: u8, now_ms: i64) {
+    let cpos = face_click_pos(face);
+    let (dyaw, dpitch) = aim_at(
+        st,
+        ref_pos[0] as f64 + cpos[0] as f64,
+        ref_pos[1] as f64 + cpos[1] as f64,
+        ref_pos[2] as f64 + cpos[2] as f64,
+    );
+    let wait_ms = if dyaw > 3.0 || dpitch > 3.0 { 110 } else { 0 };
+    st.pending_place = Some(PendingPlace {
+        ref_pos,
+        face,
+        click_pos: cpos,
+        hotbar_slot: hotbar_slot.min(8),
+        ready_at_ms: now_ms + wait_ms,
+    });
 }
 
 /// Raycast from bot eye position along (yaw, pitch) to find the first solid block within `max_dist`.
@@ -2759,7 +3107,7 @@ mod live_tests {
         let body = serde_json::json!({
             "host": "minesive.com",
             "port": 19132,
-            "username": "Isan8",
+            "username": "Isan5",
             "version": "1.26.60",
             "offline": false
         })
@@ -2802,6 +3150,29 @@ mod live_tests {
                     let bot_arc = core.bots.read().unwrap().get(&bid).cloned().unwrap();
                     let chunks_loaded = bot_arc.state.lock().unwrap().world.chunk_count();
                     let w3d = bot_arc.get_world_3d(32, 64, 64, None, &[], &[]);
+                    {
+                        let st = bot_arc.state.lock().unwrap();
+                        let bx = st.pos_x.floor() as i32;
+                        let by = st.pos_y.floor() as i32;
+                        let bz = st.pos_z.floor() as i32;
+                        let mut rid_counts: HashMap<u32, usize> = HashMap::new();
+                        for dx in -8..=8 {
+                            for dy in -6..=6 {
+                                for dz in -8..=8 {
+                                    if let Some(r) = st.world.get_runtime_id(bx + dx, by + dy, bz + dz) {
+                                        *rid_counts.entry(r).or_insert(0) += 1;
+                                    }
+                                }
+                            }
+                        }
+                        let mut top: Vec<(u32, usize)> = rid_counts.into_iter().collect();
+                        top.sort_by(|a, b| b.1.cmp(&a.1));
+                        let summary: Vec<String> = top.iter().take(15).map(|&(r, c)| {
+                            let info = st.world.palette.get(r);
+                            format!("rid={} -> {} (mat={}) x{}", r, st.world.palette.name(r), info.mat_id, c)
+                        }).collect();
+                        println!("TOP RIDS AROUND BOT ({},{},{}) air_id={} use_hashes={}: {:?}", bx, by, bz, st.world.palette.air_id, st.world.palette.use_hashes, summary);
+                    }
                     println!(
                         "LIVE VERIFY: health={} food={} chunks={} voxels3d={} players={} inv_items={:?}",
                         b2["health"],
@@ -3036,6 +3407,152 @@ mod live_tests {
         let b_final = snap();
         println!("[DONUT FINAL] status={} kick={} err={}", b_final["status"], b_final["kickReason"], b_final["error"]);
         assert_eq!(b_final["status"], "spawned", "Bot should stay spawned after ALL actions!");
+        core.shutdown();
+    }
+
+    #[test]
+    #[ignore]
+    fn live_donutsmp_place_break_verify() {
+        let core = crate::manager::IsancCore::new(PathBuf::from("/home/ikhsan/Documents/isanc/data"))
+            .expect("core init");
+        let body = serde_json::json!({
+            "host": "Donutsmp.net",
+            "port": 19132,
+            "username": "Isan5",
+            "version": "1.26.60",
+            "offline": false
+        })
+        .to_string();
+        let (st, resp) = crate::api::dispatch(&core, "POST", "/api/bot/connect", &body);
+        assert_eq!(st, 200);
+        let bid = serde_json::from_str::<serde_json::Value>(&resp).unwrap()["id"].as_str().unwrap().to_string();
+
+        let mut spawned = false;
+        for _ in 1..=25 {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            let (_, raw) = crate::api::dispatch(&core, "GET", "/api/bots", "");
+            let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            if v[0]["status"] == "spawned" {
+                spawned = true;
+                break;
+            }
+        }
+        assert!(spawned, "Isan5 did not spawn on DonutSMP");
+        std::thread::sleep(std::time::Duration::from_secs(3));
+
+        let bot_arc = core.bots.read().unwrap().get(&bid).cloned().unwrap();
+        let (bx, feet_y, bz, place_target, block_slot, found_in_bag) = {
+            let st = bot_arc.state.lock().unwrap();
+            let bx = st.pos_x.floor() as i32;
+            let feet_y = (st.pos_y - 1.62).floor() as i32;
+            let bz = st.pos_z.floor() as i32;
+            let mut found = None;
+            for &(dx, dz) in &[(2, 0), (-2, 0), (0, 2), (0, -2), (1, 1), (-1, 1)] {
+                let tx = bx + dx;
+                let tz = bz + dz;
+                let floor_solid = st.world.is_solid(tx, feet_y - 1, tz);
+                let target_empty = !st.world.is_solid(tx, feet_y, tz);
+                if floor_solid && target_empty {
+                    found = Some((tx, feet_y, tz));
+                    break;
+                }
+            }
+            let bag_idx = st.inventory.iter().position(|s| !s.empty && s.block_runtime_id != 0);
+            let bslot = find_building_block_in_hotbar(&st.inventory).unwrap_or(0);
+            let inv_summary: Vec<String> = st.inventory.iter().enumerate()
+                .filter(|(_, s)| !s.empty)
+                .map(|(i, s)| format!("[{}] {} nid={} brid={} x{}", i, s.name, s.network_id, s.block_runtime_id, s.count))
+                .collect();
+            println!(
+                "[PB] bot=({},{},{}) floor_under={} target={:?} inv={:?}",
+                bx, feet_y, bz, st.world.get_block_name(bx, feet_y - 1, bz), found, inv_summary
+            );
+            (bx, feet_y, bz, found, bslot, bag_idx)
+        };
+
+        let use_slot = if let Some(bi) = found_in_bag {
+            if bi >= 9 {
+                let sw = serde_json::json!({
+                    "sourceContainer": "hotbar_and_inventory",
+                    "sourceSlot": bi,
+                    "destContainer": "hotbar_and_inventory",
+                    "destSlot": 0
+                }).to_string();
+                crate::api::dispatch(&core, "POST", &format!("/api/bot/{}/swap", bid), &sw);
+                std::thread::sleep(std::time::Duration::from_millis(600));
+                0u8
+            } else {
+                bi as u8
+            }
+        } else {
+            block_slot
+        };
+
+        if let Some((tx, ty, tz)) = place_target {
+            // Select block slot, look directly at top face of floor (tx, ty-1, tz), and send /place!
+            crate::api::dispatch(&core, "POST", &format!("/api/bot/{}/hotbar", bid), &format!(r#"{{"slot":{}}}"#, use_slot));
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            {
+                let mut st = bot_arc.state.lock().unwrap();
+                aim_at(&mut st, tx as f64 + 0.5, (ty - 1) as f64 + 1.0, tz as f64 + 0.5);
+                let hit = raycast_solid_block(&st, 4.8);
+                println!("[PB] pre-place raycast={:?} yaw={:.1} pitch={:.1}", hit, st.yaw, st.pitch);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            let before_name = bot_arc.state.lock().unwrap().world.get_block_name(tx, ty, tz).to_string();
+            {
+                let st = bot_arc.state.lock().unwrap();
+                let sl0 = &st.inventory[use_slot as usize];
+                println!(
+                    "[PB] slot[{}] after swap: empty={} name={} nid={} brid={} sid={} cnt={}",
+                    use_slot, sl0.empty, sl0.name, sl0.network_id, sl0.block_runtime_id, sl0.stack_id, sl0.count
+                );
+                let isrs: Vec<String> = st.packet_logs.iter().map(|p| format!("{} {} {}", p.dir, p.name, p.summary)).collect();
+                println!("[PB] pkt_logs after swap: {:?}", isrs);
+            }
+            // Wait 1.9s after spawn/action (DonutSMP anti-cheat place cooldown!)
+            std::thread::sleep(std::time::Duration::from_millis(2000));
+            crate::api::dispatch(&core, "POST", &format!("/api/bot/{}/place", bid), "{}");
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            let after_place_name = bot_arc.state.lock().unwrap().world.get_block_name(tx, ty, tz).to_string();
+            let after_place_solid = bot_arc.state.lock().unwrap().world.is_solid(tx, ty, tz);
+            {
+                let st = bot_arc.state.lock().unwrap();
+                let chats: Vec<String> = st.chat.iter().rev().take(6).map(|c| c.message.clone()).collect();
+                let sl0 = &st.inventory[use_slot as usize];
+                println!("[PB] after place: slot[{}] cnt={} chats={:?}", use_slot, sl0.count, chats);
+            }
+            println!("[PB] PLACE ({},{},{}): '{}' -> '{}' (solid={})", tx, ty, tz, before_name, after_place_name, after_place_solid);
+
+            // Test BREAK on placed block (wait up to 25s since breaking furnace bare-handed takes ~17.5s!)
+            let (brk_x, brk_y, brk_z) = if after_place_solid { (tx, ty, tz) } else { (tx, ty - 1, tz) };
+            let brk_before = bot_arc.state.lock().unwrap().world.get_block_name(brk_x, brk_y, brk_z).to_string();
+            let brk_body = serde_json::json!({"x": brk_x, "y": brk_y, "z": brk_z}).to_string();
+            crate::api::dispatch(&core, "POST", &format!("/api/bot/{}/break", bid), &brk_body);
+            for _ in 0..105 {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                let st = bot_arc.state.lock().unwrap();
+                if !st.world.is_solid(brk_x, brk_y, brk_z) && st.break_task.is_none() {
+                    break;
+                }
+            }
+            let after_break_name = bot_arc.state.lock().unwrap().world.get_block_name(brk_x, brk_y, brk_z).to_string();
+            let after_break_solid = bot_arc.state.lock().unwrap().world.is_solid(brk_x, brk_y, brk_z);
+            let le_logs: Vec<String> = bot_arc.state.lock().unwrap().packet_logs.iter()
+                .filter(|p| p.name == "level_event")
+                .map(|p| p.summary.clone())
+                .collect();
+            println!("[PB] BREAK ({},{},{}): '{}' -> '{}' (solid={}) level_events={:?}", brk_x, brk_y, brk_z, brk_before, after_break_name, after_break_solid, le_logs);
+            assert!(after_place_solid, "Expected block placement to succeed!");
+            assert!(!after_break_solid, "Expected block break to succeed!");
+        } else {
+            println!("[PB] No open floor spot around ({},{},{})", bx, feet_y, bz);
+        }
+
+        let (_, raw) = crate::api::dispatch(&core, "GET", "/api/bots", "");
+        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        println!("[PB FINAL] status={} kick={}", v[0]["status"], v[0]["kickReason"]);
+        assert_eq!(v[0]["status"], "spawned");
         core.shutdown();
     }
 }

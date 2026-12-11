@@ -111,7 +111,7 @@ impl Notifier {
             .json(&payload)
             .send()
             .await
-            .map_err(|e| format!("Gagal konek Discord: {}", e))?;
+            .map_err(|e| format!("Failed to reach Discord: {}", e))?;
         if resp.status().is_success() {
             Ok(())
         } else {

@@ -2,6 +2,7 @@
 #include "net_client.h"
 #include "sfx_engine.h"
 #include "theme.h"
+#include "win32_clipboard.hpp"
 #include "imgui.h"
 #include <algorithm>
 #include <cctype>
@@ -53,43 +54,60 @@ void render_add_bot_modal(UiState& ui, const BackendSnapshot& snap) {
 
     if (ImGui::BeginPopupModal("Add bot##isanc_add_modal", nullptr, ImGuiWindowFlags_NoResize)) {
         if (ImGui::BeginTabBar("##add_tabs")) {
-            if (ImGui::BeginTabItem("Single bot")) {
+            if (ImGui::BeginTabItem("Single Bot")) {
                 ImGui::Spacing();
-                ImGui::InputText("Label / Server##ab_lbl", ui.add_label, sizeof(ui.add_label));
-                ImGui::InputText("Host##ab_h", ui.add_host, sizeof(ui.add_host));
-                ImGui::InputInt("Port##ab_p", &ui.add_port, 0, 0);
-                ImGui::InputTextWithHint("Username (Xbox/Offline)##ab_u", "mis. Isan5", ui.add_user, sizeof(ui.add_user));
-                ImGui::InputText("Version##ab_v", ui.add_version, sizeof(ui.add_version));
-                ImGui::Checkbox("Offline Mode (tanpa login Microsoft)##ab_off", &ui.add_offline);
+                ImGui::TextColored(g_theme.text_muted, "Label");
+                ImGui::SetNextItemWidth(-1); ImGui::InputText("##ab_lbl", ui.add_label, sizeof(ui.add_label));
+                if (ImGui::BeginTable("##ab_hp", 2, ImGuiTableFlags_SizingStretchProp)) {
+                    ImGui::TableSetupColumn("##h", ImGuiTableColumnFlags_WidthStretch, 0.72f);
+                    ImGui::TableSetupColumn("##p", ImGuiTableColumnFlags_WidthStretch, 0.28f);
+                    ImGui::TableNextRow();
+                    ImGui::TableNextColumn(); ImGui::TextColored(g_theme.text_muted, "Host"); ImGui::SetNextItemWidth(-1); ImGui::InputText("##ab_h", ui.add_host, sizeof(ui.add_host));
+                    ImGui::TableNextColumn(); ImGui::TextColored(g_theme.text_muted, "Port"); ImGui::SetNextItemWidth(-1); ImGui::InputInt("##ab_p", &ui.add_port, 0, 0);
+                    ImGui::EndTable();
+                }
+                if (ImGui::BeginTable("##ab_uv", 2, ImGuiTableFlags_SizingStretchProp)) {
+                    ImGui::TableSetupColumn("##u", ImGuiTableColumnFlags_WidthStretch, 0.65f);
+                    ImGui::TableSetupColumn("##v", ImGuiTableColumnFlags_WidthStretch, 0.35f);
+                    ImGui::TableNextRow();
+                    ImGui::TableNextColumn(); ImGui::TextColored(g_theme.text_muted, "Username"); ImGui::SetNextItemWidth(-1); ImGui::InputTextWithHint("##ab_u", "e.g. Isan5", ui.add_user, sizeof(ui.add_user));
+                    ImGui::TableNextColumn(); ImGui::TextColored(g_theme.text_muted, "Version"); ImGui::SetNextItemWidth(-1); ImGui::InputText("##ab_v", ui.add_version, sizeof(ui.add_version));
+                    ImGui::EndTable();
+                }
+                ImGui::Checkbox("Offline Mode##ab_off", &ui.add_offline);
 
                 if (!ui.add_offline) {
                     ImGui::Spacing();
-                    ImGui::TextColored(g_theme.accent_hover, FA_KEY "  Account Token / Cache JSON (Opsional — skip login kode)");
+                    ImGui::TextColored(g_theme.accent_hover, FA_KEY "  Account Token JSON (Optional)");
                     if (g_fonts.mono) ImGui::PushFont(g_fonts.mono);
-                    ImGui::InputTextMultiline("##ab_tok", ui.add_token_buf, sizeof(ui.add_token_buf), ImVec2(-1, 64.0f));
+                    ImGui::InputTextMultiline("##ab_tok", ui.add_token_buf, sizeof(ui.add_token_buf), ImVec2(-1, 58.0f));
                     if (g_fonts.mono) ImGui::PopFont();
-                    if (SubtleButton("Tempel Token##ab_pt", ImVec2(126, 24))) {
-                        if (const char* clip = ImGui::GetClipboardText()) {
-                            std::snprintf(ui.add_token_buf, sizeof(ui.add_token_buf), "%s", clip);
-                            g_sfx.play(SfxKind::Click);
+                    if (ImGui::BeginTable("##ab_tbtns", 2, ImGuiTableFlags_SizingStretchSame)) {
+                        ImGui::TableNextRow();
+                        ImGui::TableNextColumn();
+                        if (SubtleButton("Paste Token##ab_pt", ImVec2(-1, 26))) {
+                            if (isanc_clip::paste_into_buffer(ui.add_token_buf, sizeof(ui.add_token_buf), false)) {
+                                g_sfx.play(SfxKind::Click);
+                            }
                         }
+                        ImGui::TableNextColumn();
+                        if (SubtleButton("Clear##ab_ct", ImVec2(-1, 26))) {
+                            ui.add_token_buf[0] = '\0';
+                        }
+                        ImGui::EndTable();
                     }
-                    ImGui::SameLine(0, 6);
-                    if (SubtleButton("Clear##ab_ct", ImVec2(72, 24))) {
-                        ui.add_token_buf[0] = '\0';
-                    }
-                    ImGui::SameLine(0, 8);
-                    ImGui::TextColored(g_theme.text_muted, "Support JSON live-cache / msa / refresh_token");
                 }
 
                 ImGui::Separator();
-                std::string px_preview = "Direct (Host IP)";
+                std::string px_preview = "Direct";
                 if (ui.add_proxy_combo > 0 && ui.add_proxy_combo <= static_cast<int>(snap.proxies.size())) {
                     const auto& px = snap.proxies[ui.add_proxy_combo - 1];
                     px_preview = px.host + ":" + std::to_string(px.port) + " (" + px.status + ")";
                 }
-                if (ImGui::BeginCombo("SOCKS5 Proxy##ab_px", px_preview.c_str())) {
-                    if (ImGui::Selectable("Direct (Host IP)", ui.add_proxy_combo == 0)) ui.add_proxy_combo = 0;
+                ImGui::TextColored(g_theme.text_muted, "SOCKS5 Proxy");
+                ImGui::SetNextItemWidth(-1);
+                if (ImGui::BeginCombo("##ab_px", px_preview.c_str())) {
+                    if (ImGui::Selectable("Direct", ui.add_proxy_combo == 0)) ui.add_proxy_combo = 0;
                     for (int i = 0; i < static_cast<int>(snap.proxies.size()); ++i) {
                         const auto& px = snap.proxies[i];
                         std::string lbl = px.host + ":" + std::to_string(px.port) + " [" + px.status + "]";
@@ -98,42 +116,49 @@ void render_add_bot_modal(UiState& ui, const BackendSnapshot& snap) {
                     ImGui::EndCombo();
                 }
 
-                ImGui::Checkbox("Auto-Sell ON##ab_as", &ui.add_autosell); ImGui::SameLine(0, 18);
-                ImGui::Checkbox("Auto-Pay ON##ab_ap", &ui.add_autopay);
-                ImGui::InputText("Target Auto-Pay##ab_apt", ui.add_autopay_target, sizeof(ui.add_autopay_target));
+                ImGui::Checkbox("Auto-Sell##ab_as", &ui.add_autosell); ImGui::SameLine(0, 18);
+                ImGui::Checkbox("Auto-Pay##ab_ap", &ui.add_autopay);
+                ImGui::TextColored(g_theme.text_muted, "Auto-Pay Target");
+                ImGui::SetNextItemWidth(-1);
+                ImGui::InputText("##ab_apt", ui.add_autopay_target, sizeof(ui.add_autopay_target));
 
                 ImGui::Spacing();
-                if (SubtleButton("Batal##ab_c", ImVec2(110, 30))) ImGui::CloseCurrentPopup();
-                ImGui::SameLine(0, 10);
-                if (AccentButton(FA_PLAY "  Connect Bot", ImVec2(180, 30))) {
-                    if (ui.add_user[0] && ui.add_host[0]) {
-                        auto p = mini_json::Value::make_obj();
-                        p.obj["name"] = mini_json::Value::make_str(ui.add_label);
-                        p.obj["host"] = mini_json::Value::make_str(ui.add_host);
-                        p.obj["port"] = mini_json::Value::make_num(ui.add_port > 0 ? ui.add_port : 19132);
-                        p.obj["username"] = mini_json::Value::make_str(ui.add_user);
-                        p.obj["version"] = mini_json::Value::make_str(ui.add_version);
-                        p.obj["offline"] = mini_json::Value::make_bool(ui.add_offline);
-                        p.obj["autoSell"] = mini_json::Value::make_bool(ui.add_autosell);
-                        p.obj["autoPay"] = mini_json::Value::make_bool(ui.add_autopay);
-                        p.obj["autoPayTarget"] = mini_json::Value::make_str(ui.add_autopay_target);
-                        if (!ui.add_offline && ui.add_token_buf[0]) {
-                            p.obj["accountToken"] = mini_json::Value::make_str(ui.add_token_buf);
-                        }
-                        if (ui.add_proxy_combo > 0 && ui.add_proxy_combo <= static_cast<int>(snap.proxies.size())) {
-                            p.obj["proxyId"] = mini_json::Value::make_str(snap.proxies[ui.add_proxy_combo - 1].id);
-                        }
-                        g_backend.post_async("/api/bot/connect", p, [&ui](const HttpResponse& r) {
-                            if (!r.ok) {
-                                ui.show_toast(r.error.empty() ? "Gagal menambah bot" : r.error.c_str());
+                if (ImGui::BeginTable("##ab_act", 2, ImGuiTableFlags_SizingStretchSame)) {
+                    ImGui::TableNextRow();
+                    ImGui::TableNextColumn();
+                    if (SubtleButton("Cancel##ab_c", ImVec2(-1, 32))) ImGui::CloseCurrentPopup();
+                    ImGui::TableNextColumn();
+                    if (AccentButton(FA_PLAY "  Connect Bot", ImVec2(-1, 32))) {
+                        if (ui.add_user[0] && ui.add_host[0]) {
+                            auto p = mini_json::Value::make_obj();
+                            p.obj["name"] = mini_json::Value::make_str(ui.add_label);
+                            p.obj["host"] = mini_json::Value::make_str(ui.add_host);
+                            p.obj["port"] = mini_json::Value::make_num(ui.add_port > 0 ? ui.add_port : 19132);
+                            p.obj["username"] = mini_json::Value::make_str(ui.add_user);
+                            p.obj["version"] = mini_json::Value::make_str(ui.add_version);
+                            p.obj["offline"] = mini_json::Value::make_bool(ui.add_offline);
+                            p.obj["autoSell"] = mini_json::Value::make_bool(ui.add_autosell);
+                            p.obj["autoPay"] = mini_json::Value::make_bool(ui.add_autopay);
+                            p.obj["autoPayTarget"] = mini_json::Value::make_str(ui.add_autopay_target);
+                            if (!ui.add_offline && ui.add_token_buf[0]) {
+                                p.obj["accountToken"] = mini_json::Value::make_str(ui.add_token_buf);
                             }
-                        });
-                        ui.add_token_buf[0] = '\0';
-                        ui.show_toast("Menghubungkan bot...");
-                        ImGui::CloseCurrentPopup();
-                    } else {
-                        ui.show_toast("Username & Host wajib diisi!");
+                            if (ui.add_proxy_combo > 0 && ui.add_proxy_combo <= static_cast<int>(snap.proxies.size())) {
+                                p.obj["proxyId"] = mini_json::Value::make_str(snap.proxies[ui.add_proxy_combo - 1].id);
+                            }
+                            g_backend.post_async("/api/bot/connect", p, [&ui](const HttpResponse& r) {
+                                if (!r.ok) {
+                                    ui.show_toast(r.error.empty() ? "Failed to add bot" : r.error.c_str());
+                                }
+                            });
+                            ui.add_token_buf[0] = '\0';
+                            ui.show_toast("Connecting bot...");
+                            ImGui::CloseCurrentPopup();
+                        } else {
+                            ui.show_toast("Username & Host are required");
+                        }
                     }
+                    ImGui::EndTable();
                 }
                 ImGui::EndTabItem();
             }
@@ -141,13 +166,13 @@ void render_add_bot_modal(UiState& ui, const BackendSnapshot& snap) {
             if (ImGui::BeginTabItem("Saved Profiles")) {
                 ImGui::Spacing();
                 if (snap.profiles.empty()) {
-                    ImGui::TextColored(g_theme.text_muted, "Belum ada profil tersimpan.");
+                    ImGui::TextColored(g_theme.text_muted, "No saved profiles.");
                 } else {
                     float h = std::max(140.0f, ImGui::GetContentRegionAvail().y - 44.0f);
                     if (ImGui::BeginTable("##prof_pick", 3, ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY, ImVec2(-1, h))) {
                         ImGui::TableSetupColumn("Account", ImGuiTableColumnFlags_WidthStretch);
-                        ImGui::TableSetupColumn("Server", ImGuiTableColumnFlags_WidthFixed, 150);
-                        ImGui::TableSetupColumn("Aksi", ImGuiTableColumnFlags_WidthFixed, 110);
+                        ImGui::TableSetupColumn("Server", ImGuiTableColumnFlags_WidthFixed, 160);
+                        ImGui::TableSetupColumn("Action", ImGuiTableColumnFlags_WidthFixed, 108);
                         ImGui::TableHeadersRow();
                         for (size_t i = 0; i < snap.profiles.size(); ++i) {
                             const auto& pr = snap.profiles[i];
@@ -156,7 +181,7 @@ void render_add_bot_modal(UiState& ui, const BackendSnapshot& snap) {
                             ImGui::TableNextColumn(); ImGui::TextColored(g_theme.text_muted, "%s:%d", pr.host.c_str(), pr.port);
                             ImGui::TableNextColumn();
                             ImGui::PushID(static_cast<int>(i));
-                            if (AccentButton("Connect", ImVec2(92, 26))) {
+                            if (AccentButton("Connect", ImVec2(96, 26))) {
                                 auto p = mini_json::Value::make_obj();
                                 p.obj["host"] = mini_json::Value::make_str(pr.host);
                                 p.obj["port"] = mini_json::Value::make_num(pr.port);
@@ -165,7 +190,7 @@ void render_add_bot_modal(UiState& ui, const BackendSnapshot& snap) {
                                 p.obj["offline"] = mini_json::Value::make_bool(pr.offline);
                                 if (!pr.proxyId.empty()) p.obj["proxyId"] = mini_json::Value::make_str(pr.proxyId);
                                 g_backend.post_async("/api/bot/connect", p);
-                                ui.show_toast("Menghubungkan profil...");
+                                ui.show_toast("Connecting profile...");
                                 ImGui::CloseCurrentPopup();
                             }
                             ImGui::PopID();
@@ -173,47 +198,53 @@ void render_add_bot_modal(UiState& ui, const BackendSnapshot& snap) {
                         ImGui::EndTable();
                     }
                 }
-                if (SubtleButton("Tutup##pr_c", ImVec2(100, 28))) ImGui::CloseCurrentPopup();
+                if (SubtleButton("Close##pr_c", ImVec2(-1, 30))) ImGui::CloseCurrentPopup();
                 ImGui::EndTabItem();
             }
 
             if (ImGui::BeginTabItem("Bulk Import")) {
-                ImGui::TextColored(g_theme.text_muted, "1 baris = username|host:port|socks5_host:port:user:pass (proxy opsional)");
-                ImGui::InputTextMultiline("##bulk_acc", ui.bulk_accounts_buf, sizeof(ui.bulk_accounts_buf), ImVec2(-1, 250));
-                if (SubtleButton("Batal##bk_c", ImVec2(100, 28))) ImGui::CloseCurrentPopup();
-                ImGui::SameLine(0, 8);
-                if (AccentButton("Connect Semua##bk_go", ImVec2(160, 28))) {
-                    std::stringstream ss(ui.bulk_accounts_buf);
-                    std::string ln;
-                    int queued = 0;
-                    while (std::getline(ss, ln)) {
-                        if (ln.empty()) continue;
-                        std::stringstream ls(ln);
-                        std::string user, hp, px;
-                        std::getline(ls, user, '|');
-                        std::getline(ls, hp, '|');
-                        std::getline(ls, px, '|');
-                        if (user.empty()) continue;
-                        std::string h = hp.empty() ? "Donutsmp.net" : hp;
-                        int pt = 19132;
-                        auto cpos = h.rfind(':');
-                        if (cpos != std::string::npos) {
-                            pt = std::atoi(h.substr(cpos + 1).c_str());
-                            h = h.substr(0, cpos);
+                ImGui::Spacing();
+                ImGui::InputTextMultiline("##bulk_acc", ui.bulk_accounts_buf, sizeof(ui.bulk_accounts_buf), ImVec2(-1, 310));
+                ImGui::Spacing();
+                if (ImGui::BeginTable("##bk_btns", 2, ImGuiTableFlags_SizingStretchSame)) {
+                    ImGui::TableNextRow();
+                    ImGui::TableNextColumn();
+                    if (SubtleButton("Cancel##bk_c", ImVec2(-1, 30))) ImGui::CloseCurrentPopup();
+                    ImGui::TableNextColumn();
+                    if (AccentButton("Connect All##bk_go", ImVec2(-1, 30))) {
+                        std::stringstream ss(ui.bulk_accounts_buf);
+                        std::string ln;
+                        int queued = 0;
+                        while (std::getline(ss, ln)) {
+                            if (ln.empty()) continue;
+                            std::stringstream ls(ln);
+                            std::string user, hp, px;
+                            std::getline(ls, user, '|');
+                            std::getline(ls, hp, '|');
+                            std::getline(ls, px, '|');
+                            if (user.empty()) continue;
+                            std::string h = hp.empty() ? "Donutsmp.net" : hp;
+                            int pt = 19132;
+                            auto cpos = h.rfind(':');
+                            if (cpos != std::string::npos) {
+                                pt = std::atoi(h.substr(cpos + 1).c_str());
+                                h = h.substr(0, cpos);
+                            }
+                            auto p = mini_json::Value::make_obj();
+                            p.obj["username"] = mini_json::Value::make_str(user);
+                            p.obj["host"] = mini_json::Value::make_str(h);
+                            p.obj["port"] = mini_json::Value::make_num(pt > 0 ? pt : 19132);
+                            p.obj["version"] = mini_json::Value::make_str(ui.add_version);
+                            if (!px.empty()) p.obj["proxySpec"] = mini_json::Value::make_str(px);
+                            g_backend.post_async("/api/bot/connect", p);
+                            queued++;
                         }
-                        auto p = mini_json::Value::make_obj();
-                        p.obj["username"] = mini_json::Value::make_str(user);
-                        p.obj["host"] = mini_json::Value::make_str(h);
-                        p.obj["port"] = mini_json::Value::make_num(pt > 0 ? pt : 19132);
-                        p.obj["version"] = mini_json::Value::make_str(ui.add_version);
-                        if (!px.empty()) p.obj["proxySpec"] = mini_json::Value::make_str(px);
-                        g_backend.post_async("/api/bot/connect", p);
-                        queued++;
+                        char msg[64]; std::snprintf(msg, sizeof(msg), "%d accounts queued", queued);
+                        ui.show_toast(msg);
+                        ui.bulk_accounts_buf[0] = '\0';
+                        ImGui::CloseCurrentPopup();
                     }
-                    char msg[64]; std::snprintf(msg, sizeof(msg), "%d akun diantrekan ke backend", queued);
-                    ui.show_toast(msg);
-                    ui.bulk_accounts_buf[0] = '\0';
-                    ImGui::CloseCurrentPopup();
+                    ImGui::EndTable();
                 }
                 ImGui::EndTabItem();
             }
@@ -249,31 +280,31 @@ void render_page_list(UiState& ui, const BackendSnapshot& snap) {
         StatusPill(("Session Sold: " + fmt_money_s(session_sold)).c_str(), g_theme.online, ImVec4(0.08f, 0.22f, 0.16f, 1.0f));
 
         ImGui::Spacing();
-        ImGui::SetNextItemWidth(210);
-        ImGui::InputTextWithHint("##fl_s", "Cari username / host", ui.fleet_search, sizeof(ui.fleet_search));
+        ImGui::SetNextItemWidth(220);
+        ImGui::InputTextWithHint("##fl_s", "Search username / host...", ui.fleet_search, sizeof(ui.fleet_search));
         ImGui::SameLine(0, 10);
         ImGui::AlignTextToFramePadding(); ImGui::Text("Online only");
         ImGui::SameLine(0, 6); ToggleSwitch("##fl_on", &ui.fleet_online_only);
         ImGui::SameLine(0, 12);
-        if (AccentButton(FA_PLUS "  Add bot")) ui.open_add_bot_modal = true;
+        if (AccentButton(FA_PLUS "  Add Bot", ImVec2(110, 28))) ui.open_add_bot_modal = true;
         ImGui::SameLine(0, 6);
-        if (SubtleButton("Start all")) {
+        if (SubtleButton("Start All", ImVec2(92, 28))) {
             auto p = mini_json::Value::make_obj(); p.obj["includeAll"] = mini_json::Value::make_bool(true);
             g_backend.post_async("/api/fleet/start-all", p);
         }
         ImGui::SameLine(0, 6);
-        if (SubtleButton("Stop all")) g_backend.post_async("/api/fleet/stop-all");
+        if (SubtleButton("Stop All", ImVec2(92, 28))) g_backend.post_async("/api/fleet/stop-all");
         ImGui::SameLine(0, 6);
-        if (SubtleButton("Auto-Assign Proxies")) {
+        if (SubtleButton("Auto-Assign Proxies", ImVec2(156, 28))) {
             auto p = mini_json::Value::make_obj();
             p.obj["maxPerIp"] = mini_json::Value::make_num(std::max(1, snap.appConfig.maxBotsPerProxy));
             g_backend.post_async("/api/proxies/auto-assign", p);
-            ui.show_toast("Proxy dibagi merata ke semua bot");
+            ui.show_toast("Proxies assigned across fleet");
         }
 
         ImGui::Spacing();
         if (count == 0) {
-            ImGui::TextColored(g_theme.text_muted, "Belum ada bot aktif. Klik '+ Add bot' atau 'Start all'.");
+            ImGui::TextColored(g_theme.text_muted, "No active bots.");
         } else if (ImGui::BeginTable("##fleet_tbl", 9,
                 ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_Resizable,
                 ImGui::GetContentRegionAvail())) {
@@ -365,12 +396,12 @@ void render_page_executor(UiState& ui, const BackendSnapshot& snap) {
 
         ImGui::Separator();
         ImGui::SetNextItemWidth(left_w - 104.0f);
-        ImGui::InputTextWithHint("##new_sc", "script_baru.js", ui.script_new_name, sizeof(ui.script_new_name));
+        ImGui::InputTextWithHint("##new_sc", "new_script.js", ui.script_new_name, sizeof(ui.script_new_name));
         ImGui::SameLine(0, 6);
-        if (SubtleButton("Create", ImVec2(74, 0)) && ui.script_new_name[0]) {
+        if (SubtleButton("Create", ImVec2(74, 28)) && ui.script_new_name[0]) {
             std::string nm = ui.script_new_name;
             if (nm.size() < 3 || nm.substr(nm.size() - 3) != ".js") nm += ".js";
-            const char* tmpl = "// ISANC Bot Script\nlog('Halo', bot.name);\nwhile (!isAborted()) {\n  await sleep(3000);\n}\n";
+            const char* tmpl = "// ISANC Bot Script\nlog('Hello', bot.name);\nwhile (!isAborted()) {\n  await sleep(3000);\n}\n";
             std::snprintf(ui.script_name, sizeof(ui.script_name), "%s", nm.c_str());
             std::snprintf(ui.script_code, sizeof(ui.script_code), "%s", tmpl);
             auto p = mini_json::Value::make_obj();
@@ -386,7 +417,7 @@ void render_page_executor(UiState& ui, const BackendSnapshot& snap) {
 
     if (BeginCard("##ex_editor", FA_TERMINAL "  JS Script Executor", ImVec2(avail.x - left_w - 10.0f, avail.y))) {
         if (!snap.scriptRunning) {
-            if (AccentButton(FA_PLAY "  Run", ImVec2(98, 0))) {
+            if (AccentButton(FA_PLAY "  Run", ImVec2(96, 28))) {
                 std::string bid;
                 if (!snap.bots.empty()) {
                     ui.script_target_bot = std::clamp(ui.script_target_bot, 0, static_cast<int>(snap.bots.size()) - 1);
@@ -399,22 +430,22 @@ void render_page_executor(UiState& ui, const BackendSnapshot& snap) {
                 g_backend.post_async("/api/scripts/run", p);
             }
         } else {
-            if (SubtleButton(FA_STOP "  Stop", ImVec2(98, 0))) {
+            if (SubtleButton(FA_STOP "  Stop", ImVec2(96, 28))) {
                 g_backend.post_async("/api/scripts/stop");
             }
         }
         ImGui::SameLine(0, 6);
-        if (SubtleButton("Save", ImVec2(76, 0))) {
+        if (SubtleButton("Save", ImVec2(84, 28))) {
             auto p = mini_json::Value::make_obj();
             p.obj["name"] = mini_json::Value::make_str(ui.script_name);
             p.obj["content"] = mini_json::Value::make_str(ui.script_code);
             g_backend.post_async("/api/scripts", p);
-            ui.show_toast("Script disimpan");
+            ui.show_toast("Script saved");
         }
         ImGui::SameLine(0, 6);
-        if (SubtleButton("Delete", ImVec2(84, 0))) {
+        if (SubtleButton("Delete", ImVec2(84, 28))) {
             g_backend.del_async(std::string("/api/scripts/") + ui.script_name);
-            ui.show_toast("Script dihapus");
+            ui.show_toast("Script deleted");
         }
         ImGui::SameLine(0, 12);
         std::string cur_b = snap.bots.empty() ? "None" : snap.bots[std::clamp(ui.script_target_bot, 0, static_cast<int>(snap.bots.size()) - 1)].username;
@@ -456,62 +487,67 @@ void render_page_executor(UiState& ui, const BackendSnapshot& snap) {
 // ========================================================================= //
 void render_page_proxy(UiState& ui, const BackendSnapshot& snap) {
     if (BeginCard("ProxyPoolCard", FA_GLOBE "  Proxy", ImGui::GetContentRegionAvail())) {
-        ImGui::SetNextItemWidth(270);
+        ImGui::SetNextItemWidth(240);
         bool enter_add = ImGui::InputTextWithHint("##px_entry", "host:port[:user[:password]]", ui.proxy_input, sizeof(ui.proxy_input), ImGuiInputTextFlags_EnterReturnsTrue);
         ImGui::SameLine(0, 6);
-        if (AccentButton("Add proxy") || enter_add) {
+        if (AccentButton("Add Proxy", ImVec2(100, 28)) || enter_add) {
             if (ui.proxy_input[0]) {
                 auto p = mini_json::Value::make_obj(); p.obj["spec"] = mini_json::Value::make_str(ui.proxy_input);
                 g_backend.post_async("/api/proxies", p);
                 ui.proxy_input[0] = '\0';
-                ui.show_toast("Proxy ditambahkan");
+                ui.show_toast("Proxy added");
             }
         }
         ImGui::SameLine(0, 6);
-        if (SubtleButton("Paste list")) {
+        if (SubtleButton("Paste List", ImVec2(96, 28))) {
             ui.open_proxy_paste_modal = true;
             ImGui::OpenPopup("Import SOCKS5 Proxies##px_paste");
         }
         ImGui::SameLine(0, 6);
-        if (SubtleButton("Test all")) {
+        if (SubtleButton("Test All", ImVec2(88, 28))) {
             g_backend.post_async("/api/proxies/test-all");
-            ui.show_toast("Menguji semua proxy (TCP Auth + UDP ASSOCIATE + RakNet Ping)...");
+            ui.show_toast("Testing all proxies...");
         }
         ImGui::SameLine(0, 6);
-        if (SubtleButton("Remove dead")) {
+        if (SubtleButton("Remove Dead", ImVec2(114, 28))) {
             g_backend.post_async("/api/proxies/remove-dead");
-            ui.show_toast("Proxy error dihapus");
+            ui.show_toast("Dead proxies removed");
         }
         ImGui::SameLine(0, 6);
-        if (SubtleButton("Auto-Assign Fleet")) {
+        if (SubtleButton("Auto-Assign", ImVec2(108, 28))) {
             auto p = mini_json::Value::make_obj(); p.obj["maxPerIp"] = mini_json::Value::make_num(std::max(1, snap.appConfig.maxBotsPerProxy));
             g_backend.post_async("/api/proxies/auto-assign", p);
-            ui.show_toast("Auto-assign proxy selesai");
+            ui.show_toast("Auto-assign complete");
         }
-        ImGui::SameLine(0, 12);
-        ImGui::SetNextItemWidth(140);
+        ImGui::SameLine(0, 10);
+        ImGui::SetNextItemWidth(130);
         ImGui::InputTextWithHint("##px_f", "Filter...", ui.proxy_filter, sizeof(ui.proxy_filter));
         ImGui::SameLine(0, 8);
-        ImGui::Checkbox("Show passwords", &ui.proxy_show_pass);
+        ImGui::Checkbox("Show Passwords", &ui.proxy_show_pass);
 
         if (ImGui::BeginPopupModal("Import SOCKS5 Proxies##px_paste", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
-            ImGui::TextColored(g_theme.text_muted, "Satu proxy per baris: host:port, host:port:user:pass, atau socks5://user:pass@host:port");
             ImGui::InputTextMultiline("##px_bulk", ui.proxy_paste_buf, sizeof(ui.proxy_paste_buf), ImVec2(480, 200));
-            if (SubtleButton("Batal", ImVec2(90, 0))) ImGui::CloseCurrentPopup();
-            ImGui::SameLine(0, 8);
-            if (AccentButton("Import", ImVec2(140, 0))) {
-                auto p = mini_json::Value::make_obj(); p.obj["list"] = mini_json::Value::make_str(ui.proxy_paste_buf);
-                g_backend.post_async("/api/proxies/bulk", p);
-                ui.proxy_paste_buf[0] = '\0';
-                ui.show_toast("Bulk proxy diimport");
-                ImGui::CloseCurrentPopup();
+            ImGui::Spacing();
+            if (ImGui::BeginTable("##pxm_btns", 2, ImGuiTableFlags_SizingStretchSame)) {
+                ImGui::TableNextRow();
+                ImGui::TableNextColumn();
+                if (SubtleButton("Cancel", ImVec2(-1, 30))) ImGui::CloseCurrentPopup();
+                ImGui::TableNextColumn();
+                if (AccentButton("Import", ImVec2(-1, 30))) {
+                    auto p = mini_json::Value::make_obj(); p.obj["list"] = mini_json::Value::make_str(ui.proxy_paste_buf);
+                    g_backend.post_async("/api/proxies/bulk", p);
+                    ui.proxy_paste_buf[0] = '\0';
+                    ui.show_toast("Proxies imported");
+                    ImGui::CloseCurrentPopup();
+                }
+                ImGui::EndTable();
             }
             ImGui::EndPopup();
         }
 
         ImGui::Spacing();
         if (snap.proxies.empty()) {
-            ImGui::TextColored(g_theme.text_muted, "Belum ada proxy.");
+            ImGui::TextColored(g_theme.text_muted, "No proxies added.");
         } else if (ImGui::BeginTable("##px_tbl", 8,
                 ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY,
                 ImGui::GetContentRegionAvail())) {
@@ -549,18 +585,18 @@ void render_page_proxy(UiState& ui, const BackendSnapshot& snap) {
                 ImGui::Text("%d / %d", p.assignedCount, snap.appConfig.maxBotsPerProxy);
                 ImGui::TableNextColumn();
                 ImGui::PushID(static_cast<int>(i));
-                if (SubtleButton("Test")) {
+                if (SubtleButton("Test", ImVec2(58, 24))) {
                     g_backend.post_async("/api/proxies/" + p.id + "/test");
-                    ui.show_toast("Menguji proxy...");
+                    ui.show_toast("Testing proxy...");
                 }
                 ImGui::SameLine(0, 4);
-                if (SubtleButton("Assign") && !ui.active_bot_id.empty()) {
+                if (SubtleButton("Assign", ImVec2(66, 24)) && !ui.active_bot_id.empty()) {
                     auto b = mini_json::Value::make_obj(); b.obj["proxyId"] = mini_json::Value::make_str(p.id);
                     g_backend.post_async("/api/bot/" + ui.active_bot_id + "/proxy", b);
-                    ui.show_toast("Proxy di-assign ke bot aktif (reconnect untuk memakai)");
+                    ui.show_toast("Proxy assigned (reconnect to apply)");
                 }
                 ImGui::SameLine(0, 4);
-                if (SubtleButton("Remove")) g_backend.del_async("/api/proxies/" + p.id);
+                if (SubtleButton("Remove", ImVec2(72, 24))) g_backend.del_async("/api/proxies/" + p.id);
                 ImGui::PopID();
             }
             ImGui::EndTable();
@@ -587,7 +623,7 @@ void render_page_economy(UiState& ui, const BackendSnapshot& snap) {
 
         // Sleek 12-hour Analytics Chart (Slim pill columns + smooth trend line + Y/X ticks & tooltip)
         if (!ec.hourlySell.empty()) {
-            ImGui::TextColored(g_theme.text_muted, "Pemasukan (12 Jam)");
+            ImGui::TextColored(g_theme.text_muted, "Income (12h)");
             ImVec2 cp0 = ImGui::GetCursorScreenPos();
             float cw = ImGui::GetContentRegionAvail().x;
             float ch = 172.0f;
@@ -653,8 +689,8 @@ void render_page_economy(UiState& ui, const BackendSnapshot& snap) {
                 // Hour label under axis
                 int hrs_ago = static_cast<int>(n - 1 - i);
                 char hbuf[16];
-                if (hrs_ago == 0) std::snprintf(hbuf, sizeof(hbuf), "Skrg");
-                else std::snprintf(hbuf, sizeof(hbuf), "-%dj", hrs_ago);
+                if (hrs_ago == 0) std::snprintf(hbuf, sizeof(hbuf), "Now");
+                else std::snprintf(hbuf, sizeof(hbuf), "-%dh", hrs_ago);
                 ImVec2 hs = f->CalcTextSizeA(11.0f, FLT_MAX, 0.0f, hbuf);
                 dl->AddText(f, 11.0f, ImVec2(cx - hs.x * 0.5f, plot_y1 + 6.0f), ImGui::GetColorU32(g_theme.text_muted), hbuf);
             }
@@ -688,7 +724,7 @@ void render_page_economy(UiState& ui, const BackendSnapshot& snap) {
                 if (near_pt) {
                     dl->AddLine(ImVec2(pts[i].x, plot_y0), ImVec2(pts[i].x, plot_y1), IM_COL32(255, 255, 255, 45), 1.0f);
                     int hrs_ago = static_cast<int>(n - 1 - i);
-                    ImGui::SetTooltip("%s: %s", hrs_ago == 0 ? "Jam Ini" : (std::to_string(hrs_ago) + " jam lalu").c_str(),
+                    ImGui::SetTooltip("%s: %s", hrs_ago == 0 ? "This Hour" : (std::to_string(hrs_ago) + "h ago").c_str(),
                                       fmt_money_s(ec.hourlySell[i]).c_str());
                 }
             }
@@ -717,14 +753,14 @@ void render_page_economy(UiState& ui, const BackendSnapshot& snap) {
         }
 
         ImGui::Spacing();
-        ImGui::TextColored(g_theme.text_muted, "Histori Event");
+        ImGui::TextColored(g_theme.text_muted, "Event History");
         if (ImGui::BeginTable("##eco_recent", 6, ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY, ImGui::GetContentRegionAvail())) {
-            ImGui::TableSetupColumn("Waktu", ImGuiTableColumnFlags_WidthFixed, 82);
-            ImGui::TableSetupColumn("Tipe", ImGuiTableColumnFlags_WidthFixed, 70);
+            ImGui::TableSetupColumn("Time", ImGuiTableColumnFlags_WidthFixed, 82);
+            ImGui::TableSetupColumn("Type", ImGuiTableColumnFlags_WidthFixed, 70);
             ImGui::TableSetupColumn("Bot", ImGuiTableColumnFlags_WidthFixed, 110);
-            ImGui::TableSetupColumn("Jumlah", ImGuiTableColumnFlags_WidthFixed, 110);
-            ImGui::TableSetupColumn("Target / Stack", ImGuiTableColumnFlags_WidthFixed, 130);
-            ImGui::TableSetupColumn("Catatan", ImGuiTableColumnFlags_WidthStretch);
+            ImGui::TableSetupColumn("Amount", ImGuiTableColumnFlags_WidthFixed, 110);
+            ImGui::TableSetupColumn("Target / Stacks", ImGuiTableColumnFlags_WidthFixed, 130);
+            ImGui::TableSetupColumn("Note", ImGuiTableColumnFlags_WidthStretch);
             ImGui::TableHeadersRow();
             for (const auto& ev : ec.recent) {
                 ImGui::TableNextRow();
@@ -754,7 +790,7 @@ void render_page_tools(UiState& ui, const BackendSnapshot& snap) {
         if (ImGui::BeginTabItem(FA_TERMINAL "  Global Console")) {
             ImGui::Spacing();
             ImGui::SetNextItemWidth(260);
-            ImGui::InputTextWithHint("##tc_f", "Filter log semua bot...", ui.console_search, sizeof(ui.console_search));
+            ImGui::InputTextWithHint("##tc_f", "Filter logs...", ui.console_search, sizeof(ui.console_search));
             ImGui::SameLine(0, 10);
             ImGui::AlignTextToFramePadding(); ImGui::Text("Pause");
             ImGui::SameLine(0, 6); ToggleSwitch("##tc_p", &ui.console_paused);
@@ -846,12 +882,12 @@ void render_page_settings(UiState& ui, const BackendSnapshot& snap) {
     ImGui::BeginGroup();
 
     if (BeginCard("set_perf", FA_BOLT "  Performance & Privacy", ImVec2(col_w, 0))) {
-        ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - 110.0f);
-        if (ImGui::SliderInt("FPS Limit", &ui.app_cfg_edit.frameLimit, 24, 144, "%d FPS")) changed = true;
-        ImGui::TextColored(g_theme.text_muted, "Frame rate aktual: %.0f FPS", ImGui::GetIO().Framerate);
+        ImGui::TextColored(g_theme.text_muted, "FPS Limit  (Current: %.0f FPS)", ImGui::GetIO().Framerate);
+        ImGui::SetNextItemWidth(-1);
+        if (ImGui::SliderInt("##fps_lim", &ui.app_cfg_edit.frameLimit, 24, 144, "%d FPS")) changed = true;
         ImGui::Spacing();
         ImGui::AlignTextToFramePadding();
-        ImGui::Text("Sembunyikan Koordinat Non-Schematic");
+        ImGui::Text("Hide Non-Schematic Coords");
         ImGui::SameLine(ImGui::GetWindowContentRegionMax().x - 42.0f);
         if (ToggleSwitch("##hide_coords", &ui.app_cfg_edit.hideNonSchematicCoords)) {
             ui.coords_hidden_runtime = ui.app_cfg_edit.hideNonSchematicCoords;
@@ -862,13 +898,14 @@ void render_page_settings(UiState& ui, const BackendSnapshot& snap) {
 
     ImGui::Spacing();
 
-    if (BeginCard("set_appear", FA_GEM "  Tema & Tampilan", ImVec2(col_w, 0))) {
+    if (BeginCard("set_appear", FA_GEM "  Appearance", ImVec2(col_w, 0))) {
         const ThemePresetInfo* presets = get_theme_presets();
         const char* names[kBuiltinThemeCount + 1];
         for (int i = 0; i <= kBuiltinThemeCount; ++i) names[i] = presets[i].name;
 
-        ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - 120.0f);
-        if (ImGui::Combo("Theme Preset", &ui.app_cfg_edit.themePreset, names, kBuiltinThemeCount + 1)) {
+        ImGui::TextColored(g_theme.text_muted, "Theme Preset");
+        ImGui::SetNextItemWidth(-1);
+        if (ImGui::Combo("##theme_pre", &ui.app_cfg_edit.themePreset, names, kBuiltinThemeCount + 1)) {
             changed = true;
             ui.theme_dirty = true;
         }
@@ -895,15 +932,17 @@ void render_page_settings(UiState& ui, const BackendSnapshot& snap) {
         }
 
         ImGui::Spacing();
-        ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - 140.0f);
-        if (ImGui::ColorEdit3("Custom Accent", ui.custom_accent_rgb)) {
+        ImGui::TextColored(g_theme.text_muted, "Custom Accent");
+        ImGui::SetNextItemWidth(-1);
+        if (ImGui::ColorEdit3("##cust_acc", ui.custom_accent_rgb)) {
             ui.app_cfg_edit.themePreset = kCustomThemeId;
             ui.app_cfg_edit.customAccent = format_rgb_hex(ui.custom_accent_rgb);
             changed = true;
             ui.theme_dirty = true;
         }
-        ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - 140.0f);
-        if (ImGui::SliderFloat("Corner Rounding", &ui.app_cfg_edit.rounding, 0.0f, 16.0f, "%.0f px")) {
+        ImGui::TextColored(g_theme.text_muted, "Corner Rounding");
+        ImGui::SetNextItemWidth(-1);
+        if (ImGui::SliderFloat("##rnd_sl", &ui.app_cfg_edit.rounding, 0.0f, 16.0f, "%.0f px")) {
             changed = true;
             ui.theme_dirty = true;
         }
@@ -914,36 +953,38 @@ void render_page_settings(UiState& ui, const BackendSnapshot& snap) {
     ImGui::SameLine(0, 12.0f);
     ImGui::BeginGroup();
 
-    if (BeginCard("set_discord", FA_SHIELD "  Discord Webhook Alerts", ImVec2(col_w, 0))) {
+    if (BeginCard("set_discord", FA_SHIELD "  Discord Webhook", ImVec2(col_w, 0))) {
         bool has_wh = ui.discord_url_buf[0] != '\0';
-        StatusPill(has_wh ? "Webhook Aktif" : "Belum Diatur",
+        StatusPill(has_wh ? "Active" : "Not Set",
                    has_wh ? g_theme.online : g_theme.text_muted,
                    has_wh ? ImVec4(0.06f, 0.20f, 0.15f, 1.0f) : g_theme.bg_nav);
         ImGui::Spacing();
-        ImGui::TextWrapped("Semua notifikasi (Stranger terdeteksi, Durability kritis, dll) dikirim penuh melalui Discord Webhook.");
-        ImGui::Spacing();
-        ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x);
+        ImGui::SetNextItemWidth(-1);
         ImGui::InputTextWithHint("##dc_url", "https://discord.com/api/webhooks/...", ui.discord_url_buf, sizeof(ui.discord_url_buf));
         ImGui::Spacing();
-        float bw = (ImGui::GetContentRegionAvail().x - 8.0f) * 0.5f;
-        if (AccentButton(FA_CHECK "  Simpan Webhook", ImVec2(bw, 30))) {
-            ui.app_cfg_edit.discordWebhookUrl = ui.discord_url_buf;
-            changed = true;
-            ui.show_toast("Discord Webhook disimpan!");
-        }
-        ImGui::SameLine(0, 8);
-        if (SubtleButton(FA_BOLT "  Test Discord", ImVec2(bw, 30))) {
-            ui.app_cfg_edit.discordWebhookUrl = ui.discord_url_buf;
-            push_app_config_save(ui);
-            auto p = mini_json::Value::make_obj();
-            p.obj["discordWebhookUrl"] = mini_json::Value::make_str(ui.discord_url_buf);
-            g_backend.post_async("/api/settings/discord/test", p, [&ui](const HttpResponse& r) {
-                if (r.ok) {
-                    ui.show_toast("Test Discord Webhook berhasil terkirim!");
-                } else {
-                    ui.show_toast(r.error.empty() ? "Gagal kirim test Discord" : r.error.c_str());
-                }
-            });
+        if (ImGui::BeginTable("##dc_btns", 2, ImGuiTableFlags_SizingStretchSame)) {
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+            if (AccentButton(FA_CHECK "  Save", ImVec2(-1, 30))) {
+                ui.app_cfg_edit.discordWebhookUrl = ui.discord_url_buf;
+                changed = true;
+                ui.show_toast("Discord webhook saved");
+            }
+            ImGui::TableNextColumn();
+            if (SubtleButton(FA_BOLT "  Test", ImVec2(-1, 30))) {
+                ui.app_cfg_edit.discordWebhookUrl = ui.discord_url_buf;
+                push_app_config_save(ui);
+                auto p = mini_json::Value::make_obj();
+                p.obj["discordWebhookUrl"] = mini_json::Value::make_str(ui.discord_url_buf);
+                g_backend.post_async("/api/settings/discord/test", p, [&ui](const HttpResponse& r) {
+                    if (r.ok) {
+                        ui.show_toast("Test webhook sent");
+                    } else {
+                        ui.show_toast(r.error.empty() ? "Webhook test failed" : r.error.c_str());
+                    }
+                });
+            }
+            ImGui::EndTable();
         }
     }
     EndCard();
@@ -951,27 +992,35 @@ void render_page_settings(UiState& ui, const BackendSnapshot& snap) {
     ImGui::Spacing();
 
     if (BeginCard("set_fleet", FA_GEAR "  Fleet Defaults", ImVec2(col_w, 0))) {
-        ImGui::AlignTextToFramePadding(); ImGui::Text("Auto-Start Fleet saat dibuka");
+        ImGui::AlignTextToFramePadding(); ImGui::Text("Auto-Start Fleet");
         ImGui::SameLine(ImGui::GetWindowContentRegionMax().x - 42.0f);
         if (ToggleSwitch("##auto_start_fl", &ui.app_cfg_edit.autoStartFleet)) changed = true;
 
         ImGui::Spacing();
-        ImGui::SetNextItemWidth(140);
-        if (ImGui::InputInt("Max Bots per Proxy IP", &ui.app_cfg_edit.maxBotsPerProxy, 1, 2)) {
-            ui.app_cfg_edit.maxBotsPerProxy = std::clamp(ui.app_cfg_edit.maxBotsPerProxy, 1, 20);
-            changed = true;
-        }
-        ImGui::SetNextItemWidth(140);
-        if (ImGui::InputInt("Target Render Distance (chunk)", &ui.app_cfg_edit.renderDistanceTarget, 4, 8)) {
-            ui.app_cfg_edit.renderDistanceTarget = std::clamp(ui.app_cfg_edit.renderDistanceTarget, 4, 96);
-            changed = true;
+        if (ImGui::BeginTable("##fl_def_tbl", 2, ImGuiTableFlags_SizingStretchSame)) {
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+            ImGui::TextColored(g_theme.text_muted, "Max Bots / Proxy");
+            ImGui::SetNextItemWidth(-1);
+            if (ImGui::InputInt("##max_bpx", &ui.app_cfg_edit.maxBotsPerProxy, 1, 2)) {
+                ui.app_cfg_edit.maxBotsPerProxy = std::clamp(ui.app_cfg_edit.maxBotsPerProxy, 1, 20);
+                changed = true;
+            }
+            ImGui::TableNextColumn();
+            ImGui::TextColored(g_theme.text_muted, "Render Distance");
+            ImGui::SetNextItemWidth(-1);
+            if (ImGui::InputInt("##rd_tgt", &ui.app_cfg_edit.renderDistanceTarget, 4, 8)) {
+                ui.app_cfg_edit.renderDistanceTarget = std::clamp(ui.app_cfg_edit.renderDistanceTarget, 4, 96);
+                changed = true;
+            }
+            ImGui::EndTable();
         }
     }
     EndCard();
 
     ImGui::Spacing();
 
-    if (BeginCard("set_about", FA_ROBOT "  About ISANC v3.0", ImVec2(col_w, 0))) {
+    if (BeginCard("set_about", FA_ROBOT "  About", ImVec2(col_w, 0))) {
         if (ui.art.hero_banner.gl_id != 0) {
             float bw = ImGui::GetContentRegionAvail().x;
             float bh = std::min(88.0f, bw * 0.25f);
@@ -987,9 +1036,8 @@ void render_page_settings(UiState& ui, const BackendSnapshot& snap) {
             ImGui::Dummy(ImVec2(bw, bh + 6.0f));
         }
         if (g_fonts.semibold) ImGui::PushFont(g_fonts.semibold);
-        ImGui::TextColored(g_theme.text_primary, "ISANC v3.0 — Native Bedrock Suite");
+        ImGui::TextColored(g_theme.text_primary, "ISANC v3.0");
         if (g_fonts.semibold) ImGui::PopFont();
-        ImGui::TextColored(g_theme.text_muted, "100%% Standalone Native (Rust Core + SDL2/OpenGL • Zero-Port • NetherNet + RakNet)");
     }
     EndCard();
 

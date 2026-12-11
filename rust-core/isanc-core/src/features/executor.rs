@@ -64,7 +64,7 @@ impl ScriptExecutor {
     pub fn stop(&self) {
         self.stop_flag.store(true, Ordering::SeqCst);
         *self.running.lock().unwrap() = None;
-        self.push_log("info", "Script dihentikan.");
+        self.push_log("info", "Script stopped.");
     }
 
     pub fn start_script<F>(
@@ -132,7 +132,7 @@ impl ScriptExecutor {
             scope.push("BOT_NAME", bot_name.clone());
 
             match engine.eval_with_scope::<rhai::Dynamic>(&mut scope, &code) {
-                Ok(_) => this.push_log("info", format!("Script '{}' selesai.", script_name)),
+                Ok(_) => this.push_log("info", format!("Script '{}' completed.", script_name)),
                 Err(e) => this.push_log("error", format!("Script error: {}", e)),
             }
             *this.running.lock().unwrap() = None;

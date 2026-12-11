@@ -319,7 +319,7 @@ impl AutoLavaEngine {
                 self.status_text = "Cek harga market /order buckets (+5%)...".into();
                 return AutoLavaStep::SendCommand("/order buckets".into());
             }
-            self.status_text = "Menunggu bucket dari /order (kosong di inventory)".into();
+            self.status_text = "Waiting for buckets from /order".into();
             return AutoLavaStep::Idle;
         }
 

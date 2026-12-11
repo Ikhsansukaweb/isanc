@@ -6,6 +6,7 @@
 #include "imgui_impl_sdl2.h"
 #include "isanc_keygen.h"
 #include "sfx_engine.h"
+#include "win32_clipboard.hpp"
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -179,6 +180,7 @@ int main(int argc, char** argv) {
     apply_polished_style();
 
     ImGui_ImplSDL2_InitForOpenGL(window, gl_ctx);
+    isanc_clip::install_native_clipboard_handlers();
     ImGui_ImplOpenGL3_Init(glsl_version);
 
     char key_path_buf[512] = {};
@@ -255,26 +257,25 @@ int main(int argc, char** argv) {
         ImVec4 red(0.955f, 0.300f, 0.335f, 1.0f);
         ImVec4 muted(0.565f, 0.628f, 0.730f, 1.0f);
 
-        // Header Card
+        // Header
         ImGui::TextColored(cyan, "ISANC v3.0  •  OWNER OFFLINE LICENSER");
         ImGui::SameLine(ImGui::GetContentRegionAvail().x - 88.0f);
         bool sfx_on = g_sfx.enabled();
-        if (ImGui::Button(sfx_on ? "SFX: ON" : "SFX: OFF", ImVec2(88.0f, 26.0f))) {
+        if (ImGui::Button(sfx_on ? "SFX: ON" : "SFX: OFF", ImVec2(88.0f, 28.0f))) {
             g_sfx.set_enabled(!sfx_on);
             if (!sfx_on) g_sfx.play(SfxKind::ToggleOn);
         }
-        ImGui::TextColored(muted, "Terbitkan & verifikasi License Key 30 hari offline (Ed25519 + HWID).");
         ImGui::Spacing();
 
         // Master Key Card
         if (ImGui::BeginChild("##MasterCard", ImVec2(-1, 96.0f), ImGuiChildFlags_Borders)) {
-            ImGui::TextColored(cyan, "MASTER PRIVATE KEY (RAHASIA — SIMPAN LOKAL)");
+            ImGui::TextColored(cyan, "MASTER PRIVATE KEY");
             ImGui::SetNextItemWidth(-122.0f);
             if (ImGui::InputText("##master_key", key_path_buf, sizeof(key_path_buf))) {
                 master_ok = isanc_keygen_check_master(key_path_buf, pubkey_buf, sizeof(pubkey_buf), master_msg, sizeof(master_msg)) == 1;
             }
             ImGui::SameLine();
-            if (ImGui::Button("Cek Key", ImVec2(110.0f, 0))) {
+            if (ImGui::Button("Check Key", ImVec2(110.0f, 0))) {
                 g_sfx.play(SfxKind::Click);
                 master_ok = isanc_keygen_check_master(key_path_buf, pubkey_buf, sizeof(pubkey_buf), master_msg, sizeof(master_msg)) == 1;
                 g_sfx.play(master_ok ? SfxKind::Success : SfxKind::Error);
@@ -300,7 +301,7 @@ int main(int argc, char** argv) {
             }
             ImGui::PopStyleColor(2);
         };
-        seg_btn("Generate License Key (30 Hari)", 0);
+        seg_btn("Generate License Key", 0);
         ImGui::SameLine(0, 10);
         seg_btn("Verify License Key", 1);
 
@@ -310,18 +311,16 @@ int main(int argc, char** argv) {
 
         if (active_tab == 0) {
             if (ImGui::BeginChild("##IssuePane", ImVec2(-1, -1), ImGuiChildFlags_Borders)) {
-                ImGui::TextColored(muted, "HWID Pelanggan (format: ISANC-XXXX-XXXX-XXXX-XXXX):");
+                ImGui::TextColored(muted, "Customer HWID");
                 ImGui::SetNextItemWidth(-122.0f);
                 ImGui::InputText("##hwid", hwid_buf, sizeof(hwid_buf));
                 ImGui::SameLine();
                 if (ImGui::Button("Paste HWID", ImVec2(110.0f, 0))) {
                     g_sfx.play(SfxKind::Click);
-                    if (const char* clip = ImGui::GetClipboardText()) {
-                        std::snprintf(hwid_buf, sizeof(hwid_buf), "%s", clip);
-                    }
+                    isanc_clip::paste_into_buffer(hwid_buf, sizeof(hwid_buf), true);
                 }
 
-                ImGui::TextColored(muted, "Durasi (Hari):");
+                ImGui::TextColored(muted, "Duration (Days)");
                 ImGui::SetNextItemWidth(130.0f);
                 ImGui::InputInt("##days", &days);
                 days = std::clamp(days, 1, 3650);
@@ -329,24 +328,24 @@ int main(int argc, char** argv) {
                     ImGui::SameLine();
                     bool on = (days == d);
                     ImGui::PushStyleColor(ImGuiCol_Button, on ? ImVec4(0.07f, 0.30f, 0.38f, 1.0f) : ImVec4(0.11f, 0.13f, 0.19f, 1.0f));
-                    if (ImGui::Button(l)) {
+                    if (ImGui::Button(l, ImVec2(76.0f, 0))) {
                         days = d;
                         g_sfx.play(SfxKind::Click);
                     }
                     ImGui::PopStyleColor();
                 };
-                preset_btn("7 Hari", 7);
-                preset_btn("30 Hari", 30);
-                preset_btn("90 Hari", 90);
-                preset_btn("365 Hari", 365);
+                preset_btn("7 Days", 7);
+                preset_btn("30 Days", 30);
+                preset_btn("90 Days", 90);
+                preset_btn("365 Days", 365);
 
                 ImGui::Columns(2, nullptr, false);
-                ImGui::TextColored(muted, "Max Bots (0 = Unlimited):");
+                ImGui::TextColored(muted, "Max Bots (0 = Unlimited)");
                 ImGui::SetNextItemWidth(-10.0f);
                 ImGui::InputInt("##maxbots", &max_bots);
                 if (max_bots < 0) max_bots = 0;
                 ImGui::NextColumn();
-                ImGui::TextColored(muted, "Key ID (opsional, auto jika kosong):");
+                ImGui::TextColored(muted, "Key ID (Optional)");
                 ImGui::SetNextItemWidth(-1.0f);
                 ImGui::InputText("##keyid", custom_id_buf, sizeof(custom_id_buf));
                 ImGui::Columns(1);
@@ -367,7 +366,7 @@ int main(int argc, char** argv) {
                         ImGui::SetClipboardText(out_token);
                         flash_ok = 1.0f;
                         g_sfx.play(SfxKind::Unlock);
-                        toast_msg = "Key berhasil dibuat & otomatis disalin ke clipboard!";
+                        toast_msg = "Key generated & copied to clipboard";
                         toast_timer = 3.2f;
                     } else {
                         g_sfx.play(SfxKind::Error);
@@ -383,7 +382,7 @@ int main(int argc, char** argv) {
                     if (ImGui::Button("Copy License Key", ImVec2(180.0f, 30.0f))) {
                         ImGui::SetClipboardText(out_token);
                         g_sfx.play(SfxKind::Success);
-                        toast_msg = "License Key disalin ke clipboard!";
+                        toast_msg = "License key copied";
                         toast_timer = 2.4f;
                     }
                 }
@@ -391,14 +390,14 @@ int main(int argc, char** argv) {
                 if (!history.empty()) {
                     ImGui::Spacing();
                     ImGui::Separator();
-                    ImGui::TextColored(cyan, "Riwayat Key Sesi Ini (%zu):", history.size());
+                    ImGui::TextColored(cyan, "Session History (%zu)", history.size());
                     if (ImGui::BeginChild("##hist", ImVec2(-1, -1), ImGuiChildFlags_Borders)) {
                         for (size_t i = 0; i < history.size(); ++i) {
                             ImGui::PushID(static_cast<int>(i));
-                            if (ImGui::Button("Copy", ImVec2(60, 0))) {
+                            if (ImGui::Button("Copy", ImVec2(64, 0))) {
                                 ImGui::SetClipboardText(history[i].token.c_str());
                                 g_sfx.play(SfxKind::Success);
-                                toast_msg = "Key dari riwayat disalin!";
+                                toast_msg = "Key copied";
                                 toast_timer = 2.0f;
                             }
                             ImGui::SameLine();
@@ -412,18 +411,17 @@ int main(int argc, char** argv) {
             ImGui::EndChild();
         } else {
             if (ImGui::BeginChild("##VerifyPane", ImVec2(-1, -1), ImGuiChildFlags_Borders)) {
-                ImGui::TextColored(muted, "Tempel License Key (ISANC.<payload>.<signature>) untuk diverifikasi:");
+                ImGui::TextColored(muted, "License Key");
                 ImGui::InputTextMultiline("##ver_tok", verify_token_buf, sizeof(verify_token_buf), ImVec2(-1, 110.0f));
-                if (ImGui::Button("Paste", ImVec2(110, 34))) {
+                float vbw = (ImGui::GetContentRegionAvail().x - 10.0f) * 0.5f;
+                if (ImGui::Button("Paste", ImVec2(vbw, 34))) {
                     g_sfx.play(SfxKind::Click);
-                    if (const char* clip = ImGui::GetClipboardText()) {
-                        std::snprintf(verify_token_buf, sizeof(verify_token_buf), "%s", clip);
-                    }
+                    isanc_clip::paste_into_buffer(verify_token_buf, sizeof(verify_token_buf), true);
                 }
-                ImGui::SameLine();
+                ImGui::SameLine(0, 10);
                 ImGui::PushStyleColor(ImGuiCol_Button, cyan);
                 ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.03f, 0.05f, 0.08f, 1.0f));
-                if (ImGui::Button("Verifikasi Key", ImVec2(190, 34))) {
+                if (ImGui::Button("Verify Key", ImVec2(vbw, 34))) {
                     verify_ok = isanc_keygen_verify(key_path_buf, verify_token_buf, verify_info, sizeof(verify_info)) == 1;
                     g_sfx.play(verify_ok ? SfxKind::Success : SfxKind::Error);
                 }

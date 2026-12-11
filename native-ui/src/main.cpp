@@ -11,6 +11,7 @@
 #include "net_client.h"
 #include "sfx_engine.h"
 #include "theme.h"
+#include "win32_clipboard.hpp"
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -269,9 +270,9 @@ static void render_boot_splash(UiState& ui, AppAnimState& anim, float time_sec, 
         3.0f
     );
 
-    const char* stage = (p < 0.35f) ? "Memuat Native Rust Core..."
-                      : (p < 0.68f) ? "Memuat Palette 1.26.60 & NetherNet..."
-                                    : "Memverifikasi Lisensi Offline...";
+    const char* stage = (p < 0.35f) ? "Loading Native Core..."
+                      : (p < 0.68f) ? "Loading 1.26.60 Palette..."
+                                    : "Verifying License...";
     ImVec2 stsz = ImGui::CalcTextSize(stage);
     dl->AddText(
         ImVec2(center.x - stsz.x * 0.5f, bmax.y + 10.0f),
@@ -309,7 +310,7 @@ static void render_license_gate(UiState& ui, LicenseUiState& lic, float time_sec
         const char* ck = FA_UNLOCK;
         ImVec2 csz = ImGui::CalcTextSize(ck);
         bg_dl->AddText(ImVec2(c.x - csz.x * 0.5f, c.y - csz.y * 0.5f), ImGui::GetColorU32(g_theme.online), ck);
-        const char* msg = "LISENSI AKTIF  •  30 HARI";
+        const char* msg = "LICENSE ACTIVE  •  30 DAYS";
         ImVec2 msz = ImGui::CalcTextSize(msg);
         bg_dl->AddText(ImVec2(c.x - msz.x * 0.5f, c.y + 72.0f), ImGui::GetColorU32(g_theme.text_primary), msg);
         if (g_fonts.title) ImGui::PopFont();
@@ -389,7 +390,7 @@ static void render_license_gate(UiState& ui, LicenseUiState& lic, float time_sec
         std::string title = ISANC_XORSTR("ISANC v3.0");
         ImGui::TextColored(g_theme.text_primary, "%s", title.c_str());
         if (g_fonts.title) ImGui::PopFont();
-        std::string sub = ISANC_XORSTR("Aktivasi Lisensi Offline • 30 Hari • Hardware-Locked");
+        std::string sub = ISANC_XORSTR("Offline License  •  30 Days");
         ImGui::TextColored(g_theme.text_muted, "%s", sub.c_str());
         ImGui::EndGroup();
 
@@ -408,7 +409,7 @@ static void render_license_gate(UiState& ui, LicenseUiState& lic, float time_sec
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14, 12));
         if (ImGui::BeginChild("##Step1Hwid", ImVec2(-1, 84.0f), ImGuiChildFlags_Borders)) {
             if (g_fonts.semibold) ImGui::PushFont(g_fonts.semibold);
-            ImGui::TextColored(g_theme.accent_hover, FA_SHIELD "  LANGKAH 1 — HARDWARE ID PERANGKAT");
+            ImGui::TextColored(g_theme.accent_hover, FA_SHIELD "  STEP 1 — HARDWARE ID");
             if (g_fonts.semibold) ImGui::PopFont();
             ImGui::Spacing();
 
@@ -421,13 +422,13 @@ static void render_license_gate(UiState& ui, LicenseUiState& lic, float time_sec
             if (lic.copied_timer > 0.0f) {
                 ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.08f, 0.30f, 0.22f, 1.0f));
                 ImGui::PushStyleColor(ImGuiCol_Text, g_theme.online);
-                ImGui::Button(FA_CHECK " Disalin!", ImVec2(120.0f, 29.0f));
+                ImGui::Button(FA_CHECK " Copied", ImVec2(120.0f, 29.0f));
                 ImGui::PopStyleColor(2);
             } else if (SubtleButton(FA_COPY "  Copy HWID", ImVec2(120.0f, 29.0f))) {
                 ImGui::SetClipboardText(lic.info.hwid);
                 lic.copied_timer = 1.8f;
                 g_sfx.play(SfxKind::Success);
-                ui.show_toast("HWID berhasil disalin! Kirim ke admin.");
+                ui.show_toast("HWID copied to clipboard");
             }
         }
         ImGui::EndChild();
@@ -443,14 +444,14 @@ static void render_license_gate(UiState& ui, LicenseUiState& lic, float time_sec
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14, 12));
         if (ImGui::BeginChild("##Step2Key", ImVec2(-1, 158.0f), ImGuiChildFlags_Borders)) {
             if (g_fonts.semibold) ImGui::PushFont(g_fonts.semibold);
-            ImGui::TextColored(g_theme.accent_hover, FA_KEY "  LANGKAH 2 — MASUKKAN LICENSE KEY");
+            ImGui::TextColored(g_theme.accent_hover, FA_KEY "  STEP 2 — LICENSE KEY");
             if (g_fonts.semibold) ImGui::PopFont();
 
             ImGui::SameLine(ImGui::GetContentRegionAvail().x - 102.0f);
             if (fmt_ok) {
-                ImGui::TextColored(g_theme.online, FA_CHECK " Format OK");
+                ImGui::TextColored(g_theme.online, FA_CHECK " Valid Format");
             } else if (lic.token_buf[0]) {
-                ImGui::TextColored(g_theme.warning, "Cek format...");
+                ImGui::TextColored(g_theme.warning, "Invalid Format");
             } else {
                 ImGui::TextColored(g_theme.text_muted, "ISANC.xxx.yyy");
             }
@@ -461,13 +462,12 @@ static void render_license_gate(UiState& ui, LicenseUiState& lic, float time_sec
             if (g_fonts.mono) ImGui::PopFont();
 
             ImGui::Spacing();
-            if (SubtleButton("Tempel dari Clipboard", ImVec2(175.0f, 26.0f))) {
-                if (const char* clip = ImGui::GetClipboardText()) {
-                    std::snprintf(lic.token_buf, sizeof(lic.token_buf), "%s", clip);
-                }
+            float kbw = (ImGui::GetContentRegionAvail().x - 8.0f) * 0.5f;
+            if (SubtleButton("Paste Key", ImVec2(kbw, 28.0f))) {
+                isanc_clip::paste_into_buffer(lic.token_buf, sizeof(lic.token_buf), true);
             }
             ImGui::SameLine(0, 8);
-            if (SubtleButton("Bersihkan", ImVec2(96.0f, 26.0f))) {
+            if (SubtleButton("Clear", ImVec2(kbw, 28.0f))) {
                 lic.token_buf[0] = '\0';
                 lic.feedback_msg[0] = '\0';
             }
@@ -485,18 +485,18 @@ static void render_license_gate(UiState& ui, LicenseUiState& lic, float time_sec
         }
 
         ImGui::Spacing();
-        std::string btn_lbl = ISANC_XORSTR(FA_UNLOCK "  AKTIVASI LISENSI (30 HARI)");
+        std::string btn_lbl = ISANC_XORSTR(FA_UNLOCK "  ACTIVATE LICENSE");
         if (AccentButton(btn_lbl.c_str(), ImVec2(-1, 42.0f))) {
             char err[256] = {};
             if (isanc_license_activate(lic.token_buf, err, sizeof(err)) == 1) {
                 lic.feedback_is_err = false;
-                std::snprintf(lic.feedback_msg, sizeof(lic.feedback_msg), "%s", err[0] ? err : "Lisensi aktif!");
+                std::snprintf(lic.feedback_msg, sizeof(lic.feedback_msg), "%s", err[0] ? err : "License active");
                 lic.unlock_anim_t = 0.0f; // Trigger celebration burst!
                 g_sfx.play(SfxKind::Unlock);
-                ui.show_toast("Lisensi ISANC v3.0 aktif (30 hari)!");
+                ui.show_toast("License activated");
             } else {
                 lic.feedback_is_err = true;
-                std::snprintf(lic.feedback_msg, sizeof(lic.feedback_msg), "%s", err[0] ? err : "License Key tidak valid");
+                std::snprintf(lic.feedback_msg, sizeof(lic.feedback_msg), "%s", err[0] ? err : "Invalid license key");
                 lic.shake_t = 0.45f; // Smooth error shake!
                 g_sfx.play(SfxKind::Error);
             }
@@ -621,8 +621,10 @@ static void render_top_navbar(UiState& ui, const BackendSnapshot& snap, LicenseU
         // Right-side Quick Theme Swatches + SFX Mute + License Pill + Settings
         float win_w = ImGui::GetWindowWidth();
         const ThemePresetInfo* presets = get_theme_presets();
-        float settings_w = 108.0f;
-        float sfx_w = 34.0f;
+        if (g_fonts.semibold) ImGui::PushFont(g_fonts.semibold);
+        float settings_w = std::max(114.0f, ImGui::CalcTextSize(FA_GEAR "  Settings").x + 28.0f);
+        if (g_fonts.semibold) ImGui::PopFont();
+        float sfx_w = 36.0f;
         char lic_badge[64];
         if (lic.info.valid) {
             std::snprintf(lic_badge, sizeof(lic_badge), "Native • %dd", lic.info.days_left);
@@ -678,23 +680,23 @@ static void render_top_navbar(UiState& ui, const BackendSnapshot& snap, LicenseU
                     dl->AddCircle(c, 9.2f, IM_COL32(255, 255, 255, sel ? 245 : 145), 24, sel ? 1.8f : 1.2f);
                 }
                 if (ImGui::IsItemHovered()) {
-                    ImGui::SetTooltip("Tema: %s", presets[k].name);
+                    ImGui::SetTooltip("Theme: %s", presets[k].name);
                 }
             }
         }
 
         if (ImGui::BeginPopup("ThemeQuickPopup")) {
             if (g_fonts.semibold) ImGui::PushFont(g_fonts.semibold);
-            ImGui::TextColored(g_theme.accent, "Pilih Warna Tema");
+            ImGui::TextColored(g_theme.accent, "Custom Theme");
             if (g_fonts.semibold) ImGui::PopFont();
             ImGui::Separator();
-            if (ImGui::ColorEdit3("Custom Color", ui.custom_accent_rgb, ImGuiColorEditFlags_NoInputs)) {
+            if (ImGui::ColorEdit3("Accent", ui.custom_accent_rgb, ImGuiColorEditFlags_NoInputs)) {
                 ui.app_cfg_edit.themePreset = kCustomThemeId;
                 ui.app_cfg_edit.customAccent = format_rgb_hex(ui.custom_accent_rgb);
                 apply_lucifer_theme(kCustomThemeId, ui.app_cfg_edit.rounding, ui.custom_accent_rgb);
                 push_app_config_save(ui);
             }
-            if (ImGui::SliderFloat("Bulat Sudut", &ui.app_cfg_edit.rounding, 0.0f, 16.0f, "%.0f px")) {
+            if (ImGui::SliderFloat("Rounding", &ui.app_cfg_edit.rounding, 0.0f, 16.0f, "%.0f px")) {
                 apply_lucifer_theme(ui.app_cfg_edit.themePreset, ui.app_cfg_edit.rounding, ui.custom_accent_rgb);
                 push_app_config_save(ui);
             }
@@ -713,26 +715,26 @@ static void render_top_navbar(UiState& ui, const BackendSnapshot& snap, LicenseU
             ImGui::OpenPopup("LicenseInfoPopup");
         }
         if (ImGui::IsItemHovered()) {
-            ImGui::SetTooltip("Klik untuk detail Lisensi Offline 30 Hari");
+            ImGui::SetTooltip("License details");
         }
 
         if (ImGui::BeginPopup("LicenseInfoPopup")) {
             if (g_fonts.semibold) ImGui::PushFont(g_fonts.semibold);
-            ImGui::TextColored(g_theme.accent, FA_SHIELD "  ISANC v3.0 Offline License");
+            ImGui::TextColored(g_theme.accent, FA_SHIELD "  ISANC v3.0 License");
             if (g_fonts.semibold) ImGui::PopFont();
             ImGui::Separator();
             ImGui::Text("Key ID : %s", lic.info.key_id[0] ? lic.info.key_id : "-");
             ImGui::Text("HWID   : %s", lic.info.hwid);
-            ImGui::TextColored(g_theme.online, "Sisa   : %d hari", lic.info.days_left);
+            ImGui::TextColored(g_theme.online, "Left   : %d days", lic.info.days_left);
             ImGui::TextColored(g_theme.text_muted, "%s", lic.info.status_msg);
             ImGui::Spacing();
-            if (SubtleButton(FA_COPY " Copy HWID", ImVec2(118, 28))) {
+            if (SubtleButton(FA_COPY " Copy HWID", ImVec2(124, 28))) {
                 ImGui::SetClipboardText(lic.info.hwid);
                 g_sfx.play(SfxKind::Success);
-                ui.show_toast("HWID disalin!");
+                ui.show_toast("HWID copied");
             }
             ImGui::SameLine(0, 8);
-            if (SubtleButton(FA_KEY " Ganti Key", ImVec2(114, 28))) {
+            if (SubtleButton(FA_KEY " Change Key", ImVec2(124, 28))) {
                 isanc_license_clear();
                 lic.enter_t = 0.0f;
                 lic.token_buf[0] = '\0';
@@ -757,7 +759,7 @@ static void render_top_navbar(UiState& ui, const BackendSnapshot& snap, LicenseU
         ImGui::PopStyleVar();
         ImGui::PopStyleColor(3);
         if (ImGui::IsItemHovered()) {
-            ImGui::SetTooltip(sfx_on ? "Suara SFX: Aktif (klik untuk bisukan)" : "Suara SFX: Bisukan (klik untuk aktifkan)");
+            ImGui::SetTooltip(sfx_on ? "SFX: On" : "SFX: Muted");
         }
 
         // Settings Button
@@ -791,17 +793,17 @@ static void render_msa_banner_if_needed(UiState& ui, const BackendSnapshot& snap
             ImGui::PushStyleColor(ImGuiCol_Border, g_theme.warning);
             if (ImGui::BeginChild("##msa_bar", ImVec2(-1, 44), ImGuiChildFlags_Borders)) {
                 ImGui::AlignTextToFramePadding();
-                ImGui::TextColored(g_theme.warning, "[Login Microsoft: %s] Kode: %s  (%s)",
+                ImGui::TextColored(g_theme.warning, "[Microsoft Auth: %s] Code: %s  (%s)",
                                    b.username.c_str(), b.msaCode.c_str(),
                                    b.msaUrl.empty() ? "https://microsoft.com/link" : b.msaUrl.c_str());
-                ImGui::SameLine(ImGui::GetContentRegionAvail().x - 196.0f);
-                if (AccentButton("Copy Kode", ImVec2(96, 26))) {
+                ImGui::SameLine(ImGui::GetContentRegionAvail().x - 208.0f);
+                if (AccentButton("Copy Code", ImVec2(100, 28))) {
                     ImGui::SetClipboardText(b.msaCode.c_str());
                     g_sfx.play(SfxKind::Success);
-                    ui.show_toast("Kode login disalin!");
+                    ui.show_toast("Auth code copied");
                 }
-                ImGui::SameLine(0, 6);
-                if (SubtleButton("Tutup", ImVec2(64, 26))) {
+                ImGui::SameLine(0, 8);
+                if (SubtleButton("Dismiss", ImVec2(80, 28))) {
                     ui.dismissed_msa_code = b.msaCode;
                 }
             }
@@ -949,6 +951,7 @@ int main(int argc, char** argv) {
     apply_lucifer_theme(ui.app_cfg_edit.themePreset, ui.app_cfg_edit.rounding, ui.custom_accent_rgb);
 
     ImGui_ImplSDL2_InitForOpenGL(window, gl_ctx);
+    isanc_clip::install_native_clipboard_handlers();
     ImGui_ImplOpenGL3_Init(glsl_version);
     ui.art.load(ui.asset_dir, ui.project_root);
 

@@ -20,6 +20,7 @@ pub mod id {
     pub const REMOVE_ENTITY: u32 = 14;
     pub const MOVE_PLAYER: u32 = 19;
     pub const UPDATE_BLOCK: u32 = 21;
+    pub const LEVEL_EVENT: u32 = 25;
     pub const UPDATE_ATTRIBUTES: u32 = 29;
     pub const INVENTORY_TRANSACTION: u32 = 30;
     pub const MOB_EQUIPMENT: u32 = 31;
@@ -188,7 +189,8 @@ pub fn encode_subchunk_request(dimension: i32, origin: [i32; 3], offsets: &[[i8;
     wrap_packet(id::SUBCHUNK_REQUEST, w.as_slice())
 }
 
-/// 20Hz `player_auth_input` packet (1.26.60 wire format) for GrimAC/GeyserMC-clean physics, movement, survival breaking & player-inventory item_stack_request.
+/// 20Hz `player_auth_input` packet (1.26.60 wire format) for GrimAC/GeyserMC-clean physics, movement,
+/// block placement (`transaction`), survival breaking (`block_action`), & player-inventory `item_stack_request`.
 pub fn encode_player_auth_input(
     pitch: f32,
     yaw: f32,
@@ -200,10 +202,11 @@ pub fn encode_player_auth_input(
     sneaking: bool,
     vertical_collision: bool,
     handled_teleport: bool,
+    transaction_body: Option<&[u8]>,
     item_stack_req_body: Option<&[u8]>,
     block_actions: &[(i32, [i32; 3], i32)],
 ) -> Vec<u8> {
-    let mut w = Writer::with_capacity(192);
+    let mut w = Writer::with_capacity(256);
     w.write_f32_le(pitch);
     w.write_f32_le(yaw);
     w.write_vec3f(position);
@@ -218,6 +221,7 @@ pub fn encode_player_auth_input(
     if move_vec[0] > 0.1 { flags.push(13); } // right
     if jumping { flags.push(6); flags.push(31); } // jumping + start_jumping
     if sneaking { flags.push(8); flags.push(27); } // sneaking + start_sneaking
+    if transaction_body.is_some() { flags.push(34); } // item_interact
     if !block_actions.is_empty() { flags.push(35); } // block_action
     if item_stack_req_body.is_some() { flags.push(36); } // item_stack_request
     if handled_teleport { flags.push(37); } // handled_teleport
@@ -231,7 +235,12 @@ pub fn encode_player_auth_input(
     w.write_vec2f([pitch, yaw]); // interact_rotation
     w.write_var_u64(tick);
     w.write_vec3f(delta);
-    w.write_bool(false); // transaction = None
+    if let Some(tx) = transaction_body {
+        w.write_bool(true);
+        w.write_bytes(tx);
+    } else {
+        w.write_bool(false); // transaction = None
+    }
     if let Some(isr) = item_stack_req_body {
         w.write_bool(true);
         w.write_bytes(isr);
@@ -262,10 +271,20 @@ pub fn encode_player_auth_input(
     wrap_packet(id::PLAYER_AUTH_INPUT, w.as_slice())
 }
 
+/// Wire item descriptor for `ItemV4` client->server packets (`mob_equipment`, `inventory_transaction`, `player_auth_input`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ItemV4Ref<'a> {
+    pub network_id: i32,
+    pub count: u16,
+    pub metadata: u32,
+    pub block_runtime_id: u32,
+    pub extra_raw: &'a [u8],
+}
+
 /// Write Bedrock 1.26.60 `ItemV4` wire representation for client->server packets.
 /// NOTE: Bedrock & GeyserMC require `has_stack_id: false` in `mob_equipment` and `inventory_transaction`!
-fn write_item_v4(w: &mut Writer, network_id: i32, count: u16, _stack_id: i32) {
-    let nid = network_id as i16;
+fn write_item_v4(w: &mut Writer, item: ItemV4Ref<'_>) {
+    let nid = item.network_id as i16;
     w.write_i16_le(nid);
     if nid == 0 {
         w.write_u16_le(0); // count
@@ -275,24 +294,26 @@ fn write_item_v4(w: &mut Writer, network_id: i32, count: u16, _stack_id: i32) {
         w.write_byte_array(&[0u8; 10]); // extra (has_nbt=0, can_place_on=0, can_destroy=0)
         return;
     }
-    w.write_u16_le(count.max(1));
-    w.write_var_u32(0); // metadata
+    w.write_u16_le(item.count.max(1));
+    w.write_var_u32(item.metadata);
     w.write_bool(false); // has_stack_id MUST be false in client->server transactions/mob_equipment
-    w.write_var_u32(0); // block_runtime_id
-    w.write_byte_array(&[0u8; 10]);
+    w.write_var_u32(item.block_runtime_id);
+    if item.extra_raw.is_empty() {
+        w.write_byte_array(&[0u8; 10]);
+    } else {
+        w.write_byte_array(item.extra_raw);
+    }
 }
 
 /// Encode `mob_equipment` (packet 31) so server updates held item when hotbar changes.
 pub fn encode_mob_equipment(
     runtime_entity_id: u64,
     slot: u8,
-    network_id: i32,
-    count: u16,
-    stack_id: i32,
+    item: ItemV4Ref<'_>,
 ) -> Vec<u8> {
     let mut w = Writer::with_capacity(48);
     w.write_var_u64(runtime_entity_id);
-    write_item_v4(&mut w, network_id, count, stack_id);
+    write_item_v4(&mut w, item);
     w.write_u8(slot);
     w.write_u8(slot);
     w.write_u8(0); // WindowID = inventory
@@ -333,6 +354,40 @@ pub fn encode_player_action(
     wrap_packet(id::PLAYER_ACTION, w.as_slice())
 }
 
+/// Encode the `transaction` payload embedded inside `player_auth_input` (when `InputData::item_interact` = 34).
+/// Exact 1.26.60 schema: `TransactionLegacy` + `TransactionActions` + `TransactionUseItem` (NO `transaction_type` field!).
+pub fn encode_pai_use_item_body(
+    action_type: i32,
+    block_pos: [i32; 3],
+    face: u8,
+    hotbar_slot: i32,
+    held_item: ItemV4Ref<'_>,
+    player_pos: [f32; 3],
+    click_pos: [f32; 3],
+    block_runtime_id: u32,
+    client_prediction: u8,
+) -> Vec<u8> {
+    let mut w = Writer::with_capacity(96);
+    w.write_zigzag32(0); // legacy_request_id
+    w.write_bool(false); // legacy_transactions = None
+    w.write_var_u32(0); // actions = empty
+    w.write_zigzag32(action_type); // 0=click_block, 1=click_air
+    w.write_u8(1); // trigger_type = player_input
+    w.write_zigzag32(block_pos[0]);
+    w.write_zigzag32(block_pos[1]);
+    w.write_zigzag32(block_pos[2]);
+    w.write_u8(face);
+    w.write_zigzag32(hotbar_slot);
+    w.write_u8(0); // hand = main_hand
+    write_item_v4(&mut w, held_item);
+    w.write_vec3f(player_pos);
+    w.write_vec3f(click_pos);
+    w.write_var_u32(block_runtime_id);
+    w.write_u8(client_prediction); // 1=success for place, 0=failure for interact
+    w.write_u8(0); // client_cooldown_state = off
+    w.into_bytes()
+}
+
 /// Encode `inventory_transaction` (packet 30) with `transaction_type = 2 (item_use)` for 1.26.60.
 /// `action_type`: 0=click_block, 1=click_air, 2=break_block, 3=attack
 pub fn encode_inventory_transaction_use_item(
@@ -340,9 +395,7 @@ pub fn encode_inventory_transaction_use_item(
     block_pos: [i32; 3],
     face: u8,
     hotbar_slot: i32,
-    held_network_id: i32,
-    held_count: u16,
-    held_stack_id: i32,
+    held_item: ItemV4Ref<'_>,
     player_pos: [f32; 3],
     click_pos: [f32; 3],
     block_runtime_id: u32,
@@ -364,11 +417,11 @@ pub fn encode_inventory_transaction_use_item(
     w.write_u8(face);
     w.write_zigzag32(hotbar_slot);
     w.write_u8(0); // hand = main_hand
-    write_item_v4(&mut w, held_network_id, held_count, held_stack_id);
+    write_item_v4(&mut w, held_item);
     w.write_vec3f(player_pos);
     w.write_vec3f(click_pos);
     w.write_var_u32(block_runtime_id);
-    w.write_u8(0); // client_prediction = failure (GeyserMC/Bedrock standard)
+    w.write_u8(0); // client_prediction = failure (proven live on GeyserMC/DonutSMP 1.26.60!)
     w.write_u8(0); // client_cooldown_state = off
     wrap_packet(id::INVENTORY_TRANSACTION, w.as_slice())
 }
@@ -378,8 +431,7 @@ pub fn encode_inventory_transaction_use_item(
 pub fn encode_inventory_transaction_item_release(
     action_type: i32,
     hotbar_slot: i32,
-    held_network_id: i32,
-    held_count: u16,
+    held_item: ItemV4Ref<'_>,
     head_pos: [f32; 3],
 ) -> Vec<u8> {
     let mut w = Writer::with_capacity(64);
@@ -389,7 +441,7 @@ pub fn encode_inventory_transaction_item_release(
     w.write_var_u32(0); // actions = empty
     w.write_zigzag32(action_type); // 0=release, 1=consume
     w.write_zigzag32(hotbar_slot);
-    write_item_v4(&mut w, held_network_id, held_count, 0);
+    write_item_v4(&mut w, held_item);
     w.write_vec3f(head_pos);
     w.write_u8(0); // hand = main_hand
     wrap_packet(id::INVENTORY_TRANSACTION, w.as_slice())
@@ -401,9 +453,7 @@ pub fn encode_inventory_transaction_use_item_on_entity(
     entity_runtime_id: u64,
     action_type: i32,
     hotbar_slot: i32,
-    held_network_id: i32,
-    held_count: u16,
-    held_stack_id: i32,
+    held_item: ItemV4Ref<'_>,
     player_pos: [f32; 3],
     click_pos: [f32; 3],
 ) -> Vec<u8> {
@@ -416,7 +466,7 @@ pub fn encode_inventory_transaction_use_item_on_entity(
     w.write_zigzag32(action_type);
     w.write_zigzag32(hotbar_slot);
     w.write_u8(0); // hand = main_hand
-    write_item_v4(&mut w, held_network_id, held_count, held_stack_id);
+    write_item_v4(&mut w, held_item);
     w.write_vec3f(player_pos);
     w.write_vec3f(click_pos);
     wrap_packet(id::INVENTORY_TRANSACTION, w.as_slice())
@@ -578,6 +628,165 @@ pub struct DecodedStartGame {
     pub pitch: f32,
     pub yaw: f32,
     pub dimension: i32,
+    pub block_properties: Vec<(String, usize)>,
+    pub block_network_ids_are_hashes: bool,
+}
+
+/// Parse one custom block's Network-NBT root compound and count its state permutations
+/// (`properties[*].enum` list lengths multiplied together, matching Bedrock 1.18.30+ / GeyserMC).
+fn parse_custom_block_state_count_nbt(r: &mut Reader<'_>) -> Result<usize> {
+    let root_tag = r.read_u8()?;
+    if root_tag == 0 {
+        return Ok(1);
+    }
+    if root_tag != 10 {
+        skip_network_nbt_payload(r, root_tag, 0)?;
+        return Ok(1);
+    }
+    let root_name_len = r.read_var_u32()? as usize;
+    r.skip(root_name_len)?;
+    let mut total: usize = 1;
+    loop {
+        let tag = r.read_u8()?;
+        if tag == 0 {
+            break;
+        }
+        let klen = r.read_var_u32()? as usize;
+        let kbytes = r.read_bytes(klen)?;
+        if tag == 9 && kbytes == b"properties" {
+            let elem_tag = r.read_u8()?;
+            let n = r.read_zigzag32()?.max(0) as usize;
+            for _ in 0..n {
+                if elem_tag == 10 {
+                    // Each property compound may contain `"enum": List<...>`
+                    loop {
+                        let ptag = r.read_u8()?;
+                        if ptag == 0 {
+                            break;
+                        }
+                        let pklen = r.read_var_u32()? as usize;
+                        let pkbytes = r.read_bytes(pklen)?;
+                        if ptag == 9 && pkbytes == b"enum" {
+                            let enum_elem = r.read_u8()?;
+                            let enum_len = r.read_zigzag32()?.max(0) as usize;
+                            if enum_len > 0 {
+                                total = total.saturating_mul(enum_len);
+                            }
+                            for _ in 0..enum_len {
+                                skip_network_nbt_payload(r, enum_elem, 2)?;
+                            }
+                        } else {
+                            skip_network_nbt_payload(r, ptag, 2)?;
+                        }
+                    }
+                } else {
+                    skip_network_nbt_payload(r, elem_tag, 1)?;
+                }
+            }
+        } else {
+            skip_network_nbt_payload(r, tag, 1)?;
+        }
+    }
+    Ok(total.max(1))
+}
+
+fn decode_start_game_tail(r: &mut Reader<'_>) -> Result<(Vec<(String, usize)>, bool)> {
+    let _generator = r.read_zigzag32()?;
+    let _world_gamemode = r.read_zigzag32()?;
+    let _hardcore = r.read_bool()?;
+    let _difficulty = r.read_zigzag32()?;
+    let _spawn_pos = r.read_block_coords()?;
+    let _ach_disabled = r.read_bool()?;
+    let _editor_world_type = r.read_zigzag32()?;
+    let _created_in_editor = r.read_bool()?;
+    let _exported_from_editor = r.read_bool()?;
+    let _editor_mig = r.read_u8()?;
+    let _day_cycle_stop = r.read_zigzag32()?;
+    let _edu_offer = r.read_var_u32()?;
+    let _edu_enabled = r.read_bool()?;
+    let _edu_uuid = r.read_string()?;
+    let _rain = r.read_f32_le()?;
+    let _lightning = r.read_f32_le()?;
+    let _plat_locked = r.read_bool()?;
+    let _is_mp = r.read_bool()?;
+    let _lan = r.read_bool()?;
+    let _xbl_mode = r.read_var_u32()?;
+    let _plat_mode = r.read_var_u32()?;
+    let _cmds = r.read_bool()?;
+    let _tp_req = r.read_bool()?;
+    // gamerules (GameRuleI32[])
+    let gr_cnt = r.read_var_u32()?.min(256);
+    for _ in 0..gr_cnt {
+        let _name = r.read_string()?;
+        let _editable = r.read_bool()?;
+        let gtype = r.read_var_u32()?;
+        match gtype {
+            1 => { let _ = r.read_bool()?; }
+            2 => { let _ = r.read_i32_le()?; }
+            3 => { let _ = r.read_f32_le()?; }
+            _ => {}
+        }
+    }
+    // experiments (i32_le count)
+    let exp_cnt = r.read_i32_le()?.clamp(0, 256);
+    for _ in 0..exp_cnt {
+        let _ename = r.read_string()?;
+        let _een = r.read_bool()?;
+    }
+    let _exp_prev = r.read_bool()?;
+    let _bonus_chest = r.read_bool()?;
+    let _map_en = r.read_bool()?;
+    let _perm = r.read_u8()?;
+    let _chunk_tick = r.read_i32_le()?;
+    let _locked_bp = r.read_bool()?;
+    let _locked_rp = r.read_bool()?;
+    let _from_locked_wt = r.read_bool()?;
+    let _msa_only = r.read_bool()?;
+    let _from_wt = r.read_bool()?;
+    let _wt_opt_locked = r.read_bool()?;
+    let _v1_vill = r.read_bool()?;
+    let _persona_dis = r.read_bool()?;
+    let _cskin_dis = r.read_bool()?;
+    let _emote_muted = r.read_bool()?;
+    let _game_ver = r.read_string()?;
+    let _lim_w = r.read_i32_le()?;
+    let _lim_l = r.read_i32_le()?;
+    let _new_nether = r.read_bool()?;
+    let _edu_btn = r.read_string()?;
+    let _edu_uri = r.read_string()?;
+    let _exp_override = r.read_bool()?;
+    let _chat_restr = r.read_u8()?;
+    let _dis_interact = r.read_bool()?;
+    let _editor_policy = r.read_zigzag32()?;
+    let _anon_drops = r.read_bool()?;
+    let _level_id = r.read_string()?;
+    let _world_name = r.read_string()?;
+    let _prem_wt_id = r.read_string()?;
+    let _is_trial = r.read_bool()?;
+    let _rewind = r.read_zigzag32()?;
+    let _sa_break = r.read_bool()?;
+    let _cur_tick = r.read_i64_le()?;
+    let _ench_seed = r.read_zigzag32()?;
+
+    // field 67: block_properties (BlockProperties)
+    let bp_cnt = r.read_var_u32()?.min(8192);
+    let mut block_properties = Vec::with_capacity(bp_cnt as usize);
+    for _ in 0..bp_cnt {
+        let name = r.read_string()?;
+        let cnt = parse_custom_block_state_count_nbt(r)?;
+        block_properties.push((name, cnt));
+    }
+
+    let _mp_corr_id = r.read_string()?;
+    let _sa_inv = r.read_bool()?;
+    let _engine = r.read_string()?;
+    skip_network_nbt_root(r)?; // property_data
+    let _pal_checksum = r.read_u64_le()?;
+    let _wt_uuid = r.read_uuid()?;
+    let _cs_gen = r.read_bool()?;
+    let block_network_ids_are_hashes = r.read_bool()?;
+
+    Ok((block_properties, block_network_ids_are_hashes))
 }
 
 pub fn decode_start_game(body: &[u8]) -> Result<DecodedStartGame> {
@@ -591,6 +800,8 @@ pub fn decode_start_game(body: &[u8]) -> Result<DecodedStartGame> {
     let _biome_type = r.read_i16_le()?;
     let _biome_name = r.read_string()?;
     let dimension = r.read_zigzag32()?;
+    let (block_properties, block_network_ids_are_hashes) =
+        decode_start_game_tail(&mut r).unwrap_or_default();
     Ok(DecodedStartGame {
         entity_id,
         runtime_entity_id,
@@ -598,6 +809,8 @@ pub fn decode_start_game(body: &[u8]) -> Result<DecodedStartGame> {
         pitch: rot[0],
         yaw: rot[1],
         dimension,
+        block_properties,
+        block_network_ids_are_hashes,
     })
 }
 
@@ -994,6 +1207,8 @@ pub struct DecodedItem {
     pub count: i32,
     pub metadata: u32,
     pub stack_id: i32,
+    pub block_runtime_id: u32,
+    pub extra_raw: Vec<u8>,
     pub display_name: String,
     pub lore: Vec<String>,
     pub damage: i32,
@@ -1103,7 +1318,7 @@ pub fn decode_item_v4(r: &mut Reader<'_>) -> Result<DecodedItem> {
     let metadata = r.read_var_u32()?;
     let has_stack_id = r.read_bool()?;
     let stack_id = if has_stack_id { r.read_zigzag32()? } else { 0 };
-    let _block_rid = r.read_var_u32()?;
+    let block_runtime_id = r.read_var_u32()?;
     let extra = r.read_byte_array()?;
     let meta = if network_id != 0 && !extra.is_empty() {
         parse_item_extra_lnbt(extra)
@@ -1115,10 +1330,27 @@ pub fn decode_item_v4(r: &mut Reader<'_>) -> Result<DecodedItem> {
         count,
         metadata,
         stack_id,
+        block_runtime_id,
+        extra_raw: extra.to_vec(),
         display_name: meta.display_name,
         lore: meta.lore,
         damage: meta.damage,
     })
+}
+
+#[derive(Debug, Clone)]
+pub struct DecodedLevelEvent {
+    pub event: i32,
+    pub pos: [f32; 3],
+    pub data: i32,
+}
+
+pub fn decode_level_event(body: &[u8]) -> Result<DecodedLevelEvent> {
+    let mut r = Reader::new(body);
+    let event = r.read_zigzag32()?;
+    let pos = r.read_vec3f()?;
+    let data = r.read_zigzag32()?;
+    Ok(DecodedLevelEvent { event, pos, data })
 }
 
 pub fn decode_inventory_content(body: &[u8]) -> Result<(i32, Vec<DecodedItem>)> {

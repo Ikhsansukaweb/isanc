@@ -344,7 +344,7 @@ impl QuarryEngine {
         if self.state == "paused" {
             self.state = "running".into();
             self.pause_reason.clear();
-            self.status_text = "Melanjutkan...".into();
+            self.status_text = "Resuming...".into();
         }
     }
 
@@ -427,7 +427,7 @@ impl QuarryEngine {
                     let by = stand_y + dy;
                     let bz = wall_z + pz * side;
                     if world.is_lava_any(bx, by, bz) || world.is_lava_any(bx + fx, by, bz + fz) {
-                        self.pause("Lava terdeteksi di dinding 3x3x1");
+                        self.pause("Lava detected ahead");
                         return Ok(QuarryAction::Pause(self.pause_reason.clone()));
                     }
                 }
@@ -461,7 +461,7 @@ impl QuarryEngine {
             if self.config.auto_bridge {
                 return Ok(QuarryAction::PlaceBridge(wall_x, stand_y - 1, wall_z));
             } else {
-                self.pause("Jurang di depan lane");
+                self.pause("Gap ahead in lane");
                 return Ok(QuarryAction::Pause(self.pause_reason.clone()));
             }
         }

@@ -1,5 +1,5 @@
 use crate::bedrock::codec::Reader;
-use crate::world::palette::{is_occluding_mat, BlockStateInfo, PALETTE};
+use crate::world::palette::{is_occluding_mat, BlockStateInfo, SessionPalette};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 
@@ -152,6 +152,7 @@ pub struct WorldTracker {
     touch_seq: u64,
     pub dimension: i32,
     pub render_distance: i32,
+    pub palette: SessionPalette,
 }
 
 impl Default for WorldTracker {
@@ -168,7 +169,16 @@ impl WorldTracker {
             touch_seq: 0,
             dimension: 0,
             render_distance: 8,
+            palette: SessionPalette::default(),
         }
+    }
+
+    pub fn configure_palette(&mut self, use_hashes: bool, custom_blocks: &[(String, usize)]) {
+        self.palette.configure(use_hashes, custom_blocks);
+    }
+
+    pub fn air_runtime_id(&self) -> u32 {
+        self.palette.air_id
     }
 
     pub fn clear(&mut self) {
@@ -217,13 +227,13 @@ impl WorldTracker {
 
     #[inline]
     pub fn get_block_info(&self, x: i32, y: i32, z: i32) -> Option<BlockStateInfo> {
-        self.get_runtime_id(x, y, z).map(|rid| PALETTE.get(rid))
+        self.get_runtime_id(x, y, z).map(|rid| self.palette.get(rid))
     }
 
     #[inline]
     pub fn get_block_name(&self, x: i32, y: i32, z: i32) -> &str {
         match self.get_runtime_id(x, y, z) {
-            Some(rid) => PALETTE.name(rid),
+            Some(rid) => self.palette.name(rid),
             None => "air",
         }
     }
@@ -301,7 +311,7 @@ impl WorldTracker {
             if r.remaining() < 2 {
                 break;
             }
-            if let Some((sy_opt, sc)) = decode_subchunk(&mut r) {
+            if let Some((sy_opt, sc)) = decode_subchunk(&mut r, self.palette.air_id) {
                 let sy = sy_opt.unwrap_or(base_sy + i);
                 col.subchunks.insert(sy, sc);
                 parsed_any = true;
@@ -320,7 +330,7 @@ impl WorldTracker {
             return;
         }
         let mut r = Reader::new(payload);
-        if let Some((sy_opt, sc)) = decode_subchunk(&mut r) {
+        if let Some((sy_opt, sc)) = decode_subchunk(&mut r, self.palette.air_id) {
             self.touch_seq += 1;
             let touch = self.touch_seq;
             let col = self.chunks.entry((cx, cz)).or_insert_with(|| ChunkColumn {
@@ -477,7 +487,7 @@ impl WorldTracker {
                                     continue;
                                 }
                                 let rid = sc.get(lx as usize, ly as usize, lz as usize);
-                                let info = PALETTE.get(rid);
+                                let info = self.palette.get(rid);
                                 if info.is_air() || info.mat_id == 0 {
                                     continue;
                                 }
@@ -497,7 +507,7 @@ impl WorldTracker {
             if dx < -radius || dx > radius || dz < -radius || dz > radius || wy < min_y || wy > max_y {
                 continue;
             }
-            let info = PALETTE.get(rid);
+            let info = self.palette.get(rid);
             let ix = (dx + radius) as usize;
             let iy = (wy - min_y) as usize;
             let iz = (dz + radius) as usize;
@@ -542,18 +552,20 @@ impl WorldTracker {
                 is_occluding_mat(nm)
             };
 
+            // Face bit order MUST match world_renderer_3d.cpp:
+            // bit 0 = +Y (top), bit 1 = -Y (bottom), bit 2 = +X, bit 3 = -X, bit 4 = +Z, bit 5 = -Z
             let mut mask: u8 = 0;
-            if !occludes(ix as isize + 1, iy as isize, iz as isize) {
-                mask |= 1 << 0; // +X
-            }
-            if !occludes(ix as isize - 1, iy as isize, iz as isize) {
-                mask |= 1 << 1; // -X
-            }
             if !occludes(ix as isize, iy as isize + 1, iz as isize) {
-                mask |= 1 << 2; // +Y
+                mask |= 1 << 0; // +Y (top)
             }
             if !occludes(ix as isize, iy as isize - 1, iz as isize) {
-                mask |= 1 << 3; // -Y
+                mask |= 1 << 1; // -Y (bottom)
+            }
+            if !occludes(ix as isize + 1, iy as isize, iz as isize) {
+                mask |= 1 << 2; // +X
+            }
+            if !occludes(ix as isize - 1, iy as isize, iz as isize) {
+                mask |= 1 << 3; // -X
             }
             if !occludes(ix as isize, iy as isize, iz as isize + 1) {
                 mask |= 1 << 4; // +Z
@@ -723,7 +735,7 @@ impl WorldTracker {
 }
 
 /// Decodes a Bedrock SubChunk (version 8 or 9). Returns `(optional_subchunk_y, SubChunk)`.
-fn decode_subchunk(r: &mut Reader<'_>) -> Option<(Option<i32>, SubChunk)> {
+fn decode_subchunk(r: &mut Reader<'_>, air_rid: u32) -> Option<(Option<i32>, SubChunk)> {
     let version = r.read_u8().ok()?;
     let (storage_count, sub_y) = match version {
         1 => (1usize, None),
@@ -737,10 +749,10 @@ fn decode_subchunk(r: &mut Reader<'_>) -> Option<(Option<i32>, SubChunk)> {
     };
 
     if storage_count == 0 {
-        return Some((sub_y, SubChunk::filled(PALETTE.air_runtime_id)));
+        return Some((sub_y, SubChunk::filled(air_rid)));
     }
 
-    let mut primary = SubChunk::filled(PALETTE.air_runtime_id);
+    let mut primary = SubChunk::filled(air_rid);
     for layer in 0..storage_count.min(4) {
         let header = r.read_u8().ok()?;
         let is_runtime = (header & 1) != 0;
@@ -753,7 +765,7 @@ fn decode_subchunk(r: &mut Reader<'_>) -> Option<(Option<i32>, SubChunk)> {
             let rid = if is_runtime {
                 r.read_zigzag32().ok()? as u32
             } else {
-                PALETTE.air_runtime_id
+                air_rid
             };
             if layer == 0 {
                 primary = SubChunk::filled(rid);
@@ -800,7 +812,7 @@ fn decode_subchunk(r: &mut Reader<'_>) -> Option<(Option<i32>, SubChunk)> {
                         break;
                     }
                     let pal_idx = ((w >> (j * bits_per_block)) & mask) as usize;
-                    let rid = pal.get(pal_idx).copied().unwrap_or(PALETTE.air_runtime_id);
+                    let rid = pal.get(pal_idx).copied().unwrap_or(air_rid);
                     primary.blocks[block_idx] = rid;
                     block_idx += 1;
                 }
@@ -814,6 +826,7 @@ fn decode_subchunk(r: &mut Reader<'_>) -> Option<(Option<i32>, SubChunk)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::world::palette::PALETTE;
 
     #[test]
     fn world3d_supports_128_height_and_non_occluding_blocks() {
@@ -841,12 +854,12 @@ mod tests {
         );
         assert_eq!(res.meta.min_y, 0);
         assert_eq!(res.meta.max_y, 128);
-        // Stone at y=64 under glass at y=65 MUST have its +Y face exposed (bit 2)
+        // Stone at y=64 under glass at y=65 MUST have its +Y face exposed (bit 0)
         let stone_v = res
             .voxels
             .iter()
             .find(|v| v.dx == 0 && v.dy == 0 && v.dz == 0)
             .expect("stone voxel present");
-        assert_ne!(stone_v.face_mask & (1 << 2), 0);
+        assert_ne!(stone_v.face_mask & (1 << 0), 0);
     }
 }

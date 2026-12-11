@@ -20,11 +20,11 @@ pub struct LicensePayload {
 }
 
 pub fn load_signing_key(path: &str) -> Result<SigningKey> {
-    let raw = fs::read_to_string(path).with_context(|| format!("Gagal baca master.key: {path}"))?;
-    let bytes = hex::decode(raw.trim()).context("Format hex master.key tidak valid")?;
+    let raw = fs::read_to_string(path).with_context(|| format!("Failed to read master.key: {path}"))?;
+    let bytes = hex::decode(raw.trim()).context("Invalid hex format in master.key")?;
     let arr: [u8; 32] = bytes
         .try_into()
-        .map_err(|_| anyhow::anyhow!("Private key harus 32 byte (64 hex char)"))?;
+        .map_err(|_| anyhow::anyhow!("Private key must be 32 bytes (64 hex chars)"))?;
     Ok(SigningKey::from_bytes(&arr))
 }
 
@@ -37,10 +37,10 @@ pub fn issue_token(
 ) -> Result<(String, String)> {
     let hwid = hwid_raw.trim().to_ascii_uppercase();
     if hwid.len() < 8 {
-        bail!("HWID tidak valid (contoh: ISANC-XXXX-XXXX-XXXX-XXXX)");
+        bail!("Invalid HWID (expected ISANC-XXXX-XXXX-XXXX-XXXX)");
     }
     if !(1..=3650).contains(&days) {
-        bail!("Durasi hari harus antara 1..3650 (default 30 hari)");
+        bail!("Duration must be between 1 and 3650 days");
     }
     let sk = load_signing_key(key_path)?;
     let now = Utc::now().timestamp();
@@ -67,7 +67,7 @@ pub fn issue_token(
     );
     let exp_dt = Utc.timestamp_opt(payload.exp, 0).single().unwrap();
     let info = format!(
-        "Key ID: {} | HWID: {} | {} hari (Exp: {} UTC) | Max Bots: {}",
+        "Key ID: {} | HWID: {} | {} days (Exp: {} UTC) | Max Bots: {}",
         id,
         hwid,
         days,
@@ -86,25 +86,25 @@ pub fn verify_token(key_path: &str, token: &str) -> Result<String> {
     let vk: VerifyingKey = sk.verifying_key();
     let parts: Vec<&str> = token.trim().split('.').collect();
     if parts.len() != 3 || parts[0] != "ISANC" {
-        bail!("Format token salah (harus ISANC.<payload>.<sig>)");
+        bail!("Invalid token format (expected ISANC.<payload>.<sig>)");
     }
     let payload_bytes = URL_SAFE_NO_PAD
         .decode(parts[1])
-        .context("Payload Base64 tidak valid")?;
+        .context("Invalid Base64 payload")?;
     let sig_bytes = URL_SAFE_NO_PAD
         .decode(parts[2])
-        .context("Signature Base64 tidak valid")?;
+        .context("Invalid Base64 signature")?;
     let sig_arr: [u8; 64] = sig_bytes
         .try_into()
-        .map_err(|_| anyhow::anyhow!("Signature harus 64 byte"))?;
+        .map_err(|_| anyhow::anyhow!("Signature must be 64 bytes"))?;
     vk.verify(&payload_bytes, &Signature::from_bytes(&sig_arr))
-        .context("Signature Ed25519 TIDAK VALID")?;
+        .context("Invalid Ed25519 signature")?;
     let p: LicensePayload = serde_json::from_slice(&payload_bytes)?;
     let now = Utc::now().timestamp();
     let days_left = ((p.exp - now) as f64 / 86_400.0).ceil() as i64;
     let exp_dt = Utc.timestamp_opt(p.exp, 0).single().unwrap();
     Ok(format!(
-        "VALID! ID={} | HWID={} | Sisa {} hari (Exp: {} UTC) | Max Bots={}",
+        "VALID | ID={} | HWID={} | {} days left (Exp: {} UTC) | Max Bots={}",
         p.id,
         p.hwid,
         days_left,

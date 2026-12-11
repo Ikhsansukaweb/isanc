@@ -308,6 +308,85 @@ fn is_non_solid_name(nm: &str) -> bool {
         || nm.contains("sign")
 }
 
+fn fnv1a32(data: &[u8]) -> u32 {
+    let mut hash: u32 = 0x811c9dc5;
+    for &b in data {
+        hash ^= b as u32;
+        hash = hash.wrapping_mul(0x01000193);
+    }
+    hash
+}
+
+fn write_lnbt_str(out: &mut Vec<u8>, s: &str) {
+    let b = s.as_bytes();
+    out.extend_from_slice(&(b.len() as u16).to_le_bytes());
+    out.extend_from_slice(b);
+}
+
+/// Exact Bedrock canonical little-endian NBT + FNV-1a 32-bit block state hash.
+fn compute_block_state_hash(clean_name: &str, states: &HashMap<String, serde_json::Value>) -> u32 {
+    if clean_name == "unknown" {
+        return (-2i32) as u32;
+    }
+    let full_name = if clean_name.contains(':') {
+        clean_name.to_string()
+    } else {
+        format!("minecraft:{clean_name}")
+    };
+    let mut keys: Vec<&String> = states.keys().collect();
+    keys.sort();
+
+    let mut buf = Vec::with_capacity(96);
+    // Root compound ("")
+    buf.push(10); // TAG_Compound
+    write_lnbt_str(&mut buf, "");
+    // name: TAG_String
+    buf.push(8);
+    write_lnbt_str(&mut buf, "name");
+    write_lnbt_str(&mut buf, &full_name);
+    // states: TAG_Compound
+    buf.push(10);
+    write_lnbt_str(&mut buf, "states");
+    for k in keys {
+        let raw = &states[k];
+        if let (Some(tp), Some(val)) = (raw.get("type").and_then(|x| x.as_str()), raw.get("value")) {
+            match tp {
+                "byte" => {
+                    buf.push(1);
+                    write_lnbt_str(&mut buf, k);
+                    let b = val.as_i64().unwrap_or(if val.as_bool().unwrap_or(false) { 1 } else { 0 }) as u8;
+                    buf.push(b);
+                }
+                "int" => {
+                    buf.push(3);
+                    write_lnbt_str(&mut buf, k);
+                    buf.extend_from_slice(&(val.as_i64().unwrap_or(0) as i32).to_le_bytes());
+                }
+                _ => {
+                    buf.push(8);
+                    write_lnbt_str(&mut buf, k);
+                    write_lnbt_str(&mut buf, val.as_str().unwrap_or(""));
+                }
+            }
+        } else if let Some(b) = raw.as_bool() {
+            buf.push(1);
+            write_lnbt_str(&mut buf, k);
+            buf.push(if b { 1 } else { 0 });
+        } else if let Some(i) = raw.as_i64() {
+            buf.push(3);
+            write_lnbt_str(&mut buf, k);
+            buf.extend_from_slice(&(i as i32).to_le_bytes());
+        } else {
+            buf.push(8);
+            write_lnbt_str(&mut buf, k);
+            write_lnbt_str(&mut buf, raw.as_str().unwrap_or(""));
+        }
+    }
+    buf.push(0); // TAG_End states
+    buf.push(0); // TAG_End root
+    fnv1a32(&buf)
+}
+
 fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let repo_root = manifest_dir.parent().unwrap().parent().unwrap();
@@ -317,11 +396,11 @@ fn main() {
         .join("node_modules/minecraft-data/minecraft-data/data/bedrock/1.26.60/blockStates.json");
     println!("cargo:rerun-if-changed={}", bs_path.display());
 
-    // Compact binary format:
+    // Compact binary format (v2 with FNV-1a 32-bit hash):
     // u32 name_count
     // [u16 len, utf8 bytes] * name_count
     // u32 state_count
-    // [u16 name_idx, u8 mat_id, u8 flags] * state_count
+    // [u16 name_idx, u8 mat_id, u8 flags, u32 fnv1a_hash] * state_count
     //   flags: bit0=is_air, bit1=is_solid, bit2=is_lava_source, bit3=is_water, bit4=is_lava
     let out_path = out_dir.join("palette_1_26_60.bin");
     let mut w = BufWriter::new(File::create(&out_path).expect("create palette bin"));
@@ -331,7 +410,7 @@ fn main() {
             serde_json::from_str(&raw).expect("parse blockStates.json");
         let mut name_to_idx: HashMap<String, u16> = HashMap::new();
         let mut names: Vec<String> = Vec::new();
-        let mut packed_states: Vec<(u16, u8, u8)> = Vec::with_capacity(entries.len());
+        let mut packed_states: Vec<(u16, u8, u8, u32)> = Vec::with_capacity(entries.len());
 
         for e in entries {
             let clean = e
@@ -360,7 +439,8 @@ fn main() {
                 .get("liquid_depth")
                 .and_then(|v| v.get("value").and_then(|x| x.as_i64()).or_else(|| v.as_i64()))
                 .unwrap_or(0);
-            let is_lava_source = is_lava && liquid_depth == 0;
+            let is_lava_source = clean == "lava" && liquid_depth == 0;
+            let state_hash = compute_block_state_hash(&clean, &e.states);
 
             let mut flags: u8 = 0;
             if is_air {
@@ -378,7 +458,7 @@ fn main() {
             if is_lava {
                 flags |= 1 << 4;
             }
-            packed_states.push((name_idx, mat_id, flags));
+            packed_states.push((name_idx, mat_id, flags, state_hash));
         }
 
         w.write_all(&(names.len() as u32).to_le_bytes()).unwrap();
@@ -389,9 +469,10 @@ fn main() {
         }
         w.write_all(&(packed_states.len() as u32).to_le_bytes())
             .unwrap();
-        for (nidx, mat, fl) in packed_states {
+        for (nidx, mat, fl, shash) in packed_states {
             w.write_all(&nidx.to_le_bytes()).unwrap();
             w.write_all(&[mat, fl]).unwrap();
+            w.write_all(&shash.to_le_bytes()).unwrap();
         }
     } else {
         // Fallback minimal palette if node_modules removed in future standalone build
@@ -401,6 +482,7 @@ fn main() {
         w.write_all(&1u32.to_le_bytes()).unwrap();
         w.write_all(&0u16.to_le_bytes()).unwrap();
         w.write_all(&[0u8, 1u8]).unwrap();
+        w.write_all(&0u32.to_le_bytes()).unwrap();
     }
     w.flush().unwrap();
 }

@@ -578,6 +578,8 @@ struct UiState {
     bool world3d_follow_bot = true;
     bool world3d_show_badges = true;
     bool world3d_show_grid = false;
+    bool world3d_drawer_open = false;
+    float world3d_drawer_anim = 0.0f;
     bool world3d_selecting = false;
     bool world3d_has_sel = false;
     int world3d_sel_a[3] = { 0, 0, 0 };

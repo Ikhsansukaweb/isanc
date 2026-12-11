@@ -474,28 +474,32 @@ static void render_subtab_main(UiState& ui, const BotSnapshot& b, const BackendS
     ImGui::BeginGroup();
 
     if (BeginCard("##bot_info_card", FA_ROBOT "  Info", ImVec2(col_w, 0))) {
-        float bw3 = (ImGui::GetContentRegionAvail().x - 12.0f) / 3.0f;
-        if (b.status == "offline" || b.status == "disconnected" || b.status == "kicked" || b.status == "error") {
-            if (AccentButton(FA_PLAY "  Connect", ImVec2(bw3, 30))) {
-                post_bot(b.id, "/connect");
-                ui.show_toast("Menghubungkan ulang...");
+        if (ImGui::BeginTable("##main_act_btns", 3, ImGuiTableFlags_SizingStretchSame)) {
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+            if (b.status == "offline" || b.status == "disconnected" || b.status == "kicked" || b.status == "error") {
+                if (AccentButton(FA_PLAY "  Connect", ImVec2(-1, 30))) {
+                    post_bot(b.id, "/connect");
+                    ui.show_toast("Reconnecting...");
+                }
+            } else {
+                if (SubtleButton(FA_STOP "  Disconnect", ImVec2(-1, 30))) {
+                    g_backend.post_async("/api/bot/" + b.id + "/disconnect");
+                    ui.show_toast("Bot disconnected");
+                }
             }
-        } else {
-            if (SubtleButton(FA_STOP "  Disconnect", ImVec2(bw3, 30))) {
-                g_backend.post_async("/api/bot/" + b.id + "/disconnect");
-                ui.show_toast("Bot di-disconnect (status: offline)");
+            ImGui::TableNextColumn();
+            if (SubtleButton(b.paused ? (FA_PLAY "  Resume") : (FA_PAUSE "  Pause"), ImVec2(-1, 30))) {
+                auto p = mini_json::Value::make_obj();
+                p.obj["paused"] = mini_json::Value::make_bool(!b.paused);
+                post_bot(b.id, "/pause", p);
             }
-        }
-        ImGui::SameLine(0, 6);
-        if (SubtleButton(b.paused ? FA_PLAY " Resume" : FA_PAUSE " Pause", ImVec2(bw3, 30))) {
-            auto p = mini_json::Value::make_obj();
-            p.obj["paused"] = mini_json::Value::make_bool(!b.paused);
-            post_bot(b.id, "/pause", p);
-        }
-        ImGui::SameLine(0, 6);
-        if (SubtleButton(FA_ROTATE " Respawn", ImVec2(bw3, 30))) {
-            post_bot(b.id, "/respawn");
-            ui.show_toast("Respawn terkirim");
+            ImGui::TableNextColumn();
+            if (SubtleButton(FA_ROTATE "  Respawn", ImVec2(-1, 30))) {
+                post_bot(b.id, "/respawn");
+                ui.show_toast("Respawn sent");
+            }
+            ImGui::EndTable();
         }
 
         ImGui::Spacing();
@@ -540,26 +544,26 @@ static void render_subtab_main(UiState& ui, const BotSnapshot& b, const BackendS
         ImGui::TextColored(g_theme.text_muted, "SOCKS5 Proxy");
         ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x);
         if (ImGui::BeginCombo("##bot_proxy_sel", b.proxyLabel.c_str())) {
-            if (ImGui::Selectable("Direct (No Proxy)", b.proxyId.empty())) {
+            if (ImGui::Selectable("Direct", b.proxyId.empty())) {
                 auto p = mini_json::Value::make_obj();
                 p.obj["proxyId"] = mini_json::Value::make_null();
                 post_bot(b.id, "/proxy", p);
-                ui.show_toast("Proxy diset ke Direct (reconnect untuk menerapkan)");
+                ui.show_toast("Proxy set to Direct");
             }
             for (const auto& px : snap.proxies) {
-                std::string lbl = px.host + ":" + std::to_string(px.port) + " [" + px.status + "] (" + std::to_string(px.assignedCount) + " bot)";
+                std::string lbl = px.host + ":" + std::to_string(px.port) + " [" + px.status + "] (" + std::to_string(px.assignedCount) + " bots)";
                 if (ImGui::Selectable(lbl.c_str(), b.proxyId == px.id)) {
                     auto p = mini_json::Value::make_obj();
                     p.obj["proxyId"] = mini_json::Value::make_str(px.id);
                     post_bot(b.id, "/proxy", p);
-                    ui.show_toast("Proxy diperbarui (reconnect untuk menerapkan)");
+                    ui.show_toast("Proxy updated");
                 }
             }
             ImGui::EndCombo();
         }
         if (!b.offline) {
             ImGui::Spacing();
-            if (SubtleButton(FA_COPY "  Copy Account Token JSON", ImVec2(-1, 28))) {
+            if (SubtleButton(FA_COPY "  Copy Account Token JSON", ImVec2(-1, 30))) {
                 HttpResponse r = g_backend.request_sync("GET", "/api/auth/export-token/" + b.username, "", 0);
                 mini_json::Value j;
                 if (r.ok && mini_json::parse(r.body, j)) {
@@ -567,10 +571,10 @@ static void render_subtab_main(UiState& ui, const BotSnapshot& b, const BackendS
                     if (!tok.empty()) {
                         ImGui::SetClipboardText(tok.c_str());
                         g_sfx.play(SfxKind::Success);
-                        ui.show_toast("Account Token JSON disalin! Bisa langsung paste di device lain.");
+                        ui.show_toast("Account token JSON copied");
                     }
                 } else {
-                    ui.show_toast(r.error.empty() ? "Belum ada cache token akun ini" : r.error.c_str());
+                    ui.show_toast(r.error.empty() ? "No cached token found" : r.error.c_str());
                 }
             }
         }
@@ -601,11 +605,11 @@ static void render_subtab_main(UiState& ui, const BotSnapshot& b, const BackendS
             auto p = mini_json::Value::make_obj(); p.obj["enabled"] = mini_json::Value::make_bool(v);
             post_bot(b.id, "/afk", p);
         });
-        trow("Auto Sell (Stay Container)", "##m_sell", b.autoSell, [&](bool v) {
+        trow("Auto Sell", "##m_sell", b.autoSell, [&](bool v) {
             auto p = mini_json::Value::make_obj(); p.obj["enabled"] = mini_json::Value::make_bool(v);
             post_bot(b.id, "/autosell", p);
         });
-        trow("Auto Pay (10m Cycle)", "##m_pay", b.autoPay, [&](bool v) {
+        trow("Auto Pay", "##m_pay", b.autoPay, [&](bool v) {
             auto p = mini_json::Value::make_obj();
             p.obj["enabled"] = mini_json::Value::make_bool(v);
             p.obj["target"] = mini_json::Value::make_str(ui.autopay_target_buf);
@@ -613,16 +617,16 @@ static void render_subtab_main(UiState& ui, const BotSnapshot& b, const BackendS
         });
 
         ImGui::Spacing();
-        ImGui::SetNextItemWidth(std::max(120.0f, ImGui::GetContentRegionAvail().x - 94.0f));
-        ImGui::InputTextWithHint("##m_pay_tgt", "Target Auto-Pay (mis. Sannbets)", ui.autopay_target_buf, sizeof(ui.autopay_target_buf));
+        ImGui::SetNextItemWidth(std::max(120.0f, ImGui::GetContentRegionAvail().x - 102.0f));
+        ImGui::InputTextWithHint("##m_pay_tgt", "Auto-Pay target...", ui.autopay_target_buf, sizeof(ui.autopay_target_buf));
         ImGui::SameLine(0, 6);
-        if (SubtleButton("Set & Pay", ImVec2(88, 0))) {
+        if (SubtleButton("Set & Pay", ImVec2(96, 30))) {
             auto p = mini_json::Value::make_obj();
             p.obj["target"] = mini_json::Value::make_str(ui.autopay_target_buf);
             p.obj["enabled"] = mini_json::Value::make_bool(true);
             post_bot(b.id, "/autopay", p);
             post_bot(b.id, "/pay");
-            ui.show_toast("Auto-Pay sekarang dijalankan");
+            ui.show_toast("Auto-Pay triggered");
         }
     }
     EndCard();
@@ -660,63 +664,63 @@ static void render_subtab_main(UiState& ui, const BotSnapshot& b, const BackendS
             float dpad_x = ImGui::GetCursorPosX() + std::max(0.0f, (half_pad - (key_sz.x * 3.0f + 12.0f)) * 0.5f);
 
             ImGui::SetCursorPosX(dpad_x + key_sz.x + 6.0f);
-            hold_vec("##mv_f", VecGlyph::MoveUp, "Maju (Tahan)", "forward", key_sz);
+            hold_vec("##mv_f", VecGlyph::MoveUp, "Forward (Hold)", "forward", key_sz);
 
             ImGui::SetCursorPosX(dpad_x);
-            hold_vec("##mv_l", VecGlyph::MoveLeft, "Geser Kiri (Tahan)", "left", key_sz);
+            hold_vec("##mv_l", VecGlyph::MoveLeft, "Strafe Left (Hold)", "left", key_sz);
             ImGui::SameLine(0, 6);
-            if (draw_vec_icon_tile("##mv_j", VecGlyph::Jump, "Jump / Lompat", key_sz, true)) post_bot(b.id, "/jump");
+            if (draw_vec_icon_tile("##mv_j", VecGlyph::Jump, "Jump", key_sz, true)) post_bot(b.id, "/jump");
             ImGui::SameLine(0, 6);
-            hold_vec("##mv_r", VecGlyph::MoveRight, "Geser Kanan (Tahan)", "right", key_sz);
+            hold_vec("##mv_r", VecGlyph::MoveRight, "Strafe Right (Hold)", "right", key_sz);
 
             ImGui::SetCursorPosX(dpad_x);
             ImGui::Dummy(key_sz);
             ImGui::SameLine(0, 6);
-            hold_vec("##mv_b", VecGlyph::MoveDown, "Mundur (Tahan)", "back", key_sz);
+            hold_vec("##mv_b", VecGlyph::MoveDown, "Back (Hold)", "back", key_sz);
             ImGui::SameLine(0, 6);
-            hold_vec("##mv_snk", VecGlyph::Sneak, "Sneak / Jongkok (Tahan)", "sneak", key_sz);
+            hold_vec("##mv_snk", VecGlyph::Sneak, "Sneak (Hold)", "sneak", key_sz);
 
             // RIGHT: Look Vector SVG Pad + Action Vector Pills
             ImGui::TableNextColumn();
             float lpad_x = ImGui::GetCursorPosX() + std::max(0.0f, (half_pad - (key_sz.x * 3.0f + 12.0f)) * 0.5f);
 
             ImGui::SetCursorPosX(lpad_x + key_sz.x + 6.0f);
-            if (draw_vec_icon_tile("##lk_u", VecGlyph::LookUp, "Look Up (Pitch -15)", key_sz)) {
+            if (draw_vec_icon_tile("##lk_u", VecGlyph::LookUp, "Look Up", key_sz)) {
                 auto p = mini_json::Value::make_obj(); p.obj["yaw"] = mini_json::Value::make_num(0); p.obj["pitch"] = mini_json::Value::make_num(-15);
                 post_bot(b.id, "/look", p);
             }
 
             ImGui::SetCursorPosX(lpad_x);
-            if (draw_vec_icon_tile("##lk_l", VecGlyph::LookLeft, "Look Left (Yaw -30)", key_sz)) {
+            if (draw_vec_icon_tile("##lk_l", VecGlyph::LookLeft, "Look Left", key_sz)) {
                 auto p = mini_json::Value::make_obj(); p.obj["yaw"] = mini_json::Value::make_num(-30); p.obj["pitch"] = mini_json::Value::make_num(0);
                 post_bot(b.id, "/look", p);
             }
             ImGui::SameLine(0, 6);
-            if (draw_vec_icon_tile("##lk_d", VecGlyph::LookDown, "Look Down (Pitch +15)", key_sz)) {
+            if (draw_vec_icon_tile("##lk_d", VecGlyph::LookDown, "Look Down", key_sz)) {
                 auto p = mini_json::Value::make_obj(); p.obj["yaw"] = mini_json::Value::make_num(0); p.obj["pitch"] = mini_json::Value::make_num(15);
                 post_bot(b.id, "/look", p);
             }
             ImGui::SameLine(0, 6);
-            if (draw_vec_icon_tile("##lk_r", VecGlyph::LookRight, "Look Right (Yaw +30)", key_sz)) {
+            if (draw_vec_icon_tile("##lk_r", VecGlyph::LookRight, "Look Right", key_sz)) {
                 auto p = mini_json::Value::make_obj(); p.obj["yaw"] = mini_json::Value::make_num(30); p.obj["pitch"] = mini_json::Value::make_num(0);
                 post_bot(b.id, "/look", p);
             }
 
             ImGui::SetCursorPosX(lpad_x);
-            if (draw_vec_icon_tile("##act_atk", VecGlyph::Attack, "Pukul / Attack / Break", key_sz, true)) post_bot(b.id, "/attack");
+            if (draw_vec_icon_tile("##act_atk", VecGlyph::Attack, "Attack / Break", key_sz, true)) post_bot(b.id, "/attack");
             ImGui::SameLine(0, 6);
-            if (draw_vec_icon_tile("##act_plc", VecGlyph::Place, "Taruh Blok (Place)", key_sz)) post_bot(b.id, "/place");
+            if (draw_vec_icon_tile("##act_plc", VecGlyph::Place, "Place Block", key_sz)) post_bot(b.id, "/place");
             ImGui::SameLine(0, 6);
-            if (draw_vec_icon_tile("##act_use", VecGlyph::UseItem, "Klik Kanan / Gunakan", key_sz)) post_bot(b.id, "/interact");
+            if (draw_vec_icon_tile("##act_use", VecGlyph::UseItem, "Use / Interact", key_sz)) post_bot(b.id, "/interact");
 
             ImGui::EndTable();
         }
 
         ImGui::Spacing();
-        ImGui::SetNextItemWidth(std::max(120.0f, ImGui::GetContentRegionAvail().x - 84.0f));
-        bool enter_say = ImGui::InputTextWithHint("##quick_chat", "Kirim chat atau /command...", ui.say_input, sizeof(ui.say_input), ImGuiInputTextFlags_EnterReturnsTrue);
+        ImGui::SetNextItemWidth(std::max(120.0f, ImGui::GetContentRegionAvail().x - 86.0f));
+        bool enter_say = ImGui::InputTextWithHint("##quick_chat", "Chat or /command...", ui.say_input, sizeof(ui.say_input), ImGuiInputTextFlags_EnterReturnsTrue);
         ImGui::SameLine(0, 6);
-        if (SubtleButton("Send", ImVec2(78, 0)) || enter_say) {
+        if (SubtleButton("Send", ImVec2(80, 30)) || enter_say) {
             if (ui.say_input[0]) {
                 auto p = mini_json::Value::make_obj(); p.obj["message"] = mini_json::Value::make_str(ui.say_input);
                 post_bot(b.id, "/chat", p);
@@ -752,7 +756,7 @@ static void render_subtab_main(UiState& ui, const BotSnapshot& b, const BackendS
         }
 
         ImGui::Spacing();
-        if (AccentButton(FA_CHECK "  Simpan Pacing Anti-Ban", ImVec2(-1, 30))) {
+        if (AccentButton(FA_CHECK "  Save Pacing", ImVec2(-1, 30))) {
             auto p = mini_json::Value::make_obj();
             p.obj["sellMoveMinMs"] = mini_json::Value::make_num(std::clamp(ui.pacing_edit.sellMoveMinMs, 45, 2000));
             p.obj["sellMoveMaxMs"] = mini_json::Value::make_num(std::clamp(ui.pacing_edit.sellMoveMaxMs, ui.pacing_edit.sellMoveMinMs, 3000));
@@ -762,7 +766,7 @@ static void render_subtab_main(UiState& ui, const BotSnapshot& b, const BackendS
             p.obj["sellPostConfirmMaxMs"] = mini_json::Value::make_num(std::clamp(ui.pacing_edit.sellPostConfirmMaxMs, ui.pacing_edit.sellPostConfirmMinMs, 6000));
             p.obj["reconnectDelayMs"] = mini_json::Value::make_num(std::clamp(ui.pacing_edit.reconnectDelayMs, 3000, 120000));
             post_bot(b.id, "/pacing", p);
-            ui.show_toast("Action Pacing disimpan & langsung aktif");
+            ui.show_toast("Action pacing saved");
         }
     }
     EndCard();
@@ -772,567 +776,572 @@ static void render_subtab_main(UiState& ui, const BotSnapshot& b, const BackendS
 }
 
 static void render_subtab_world(UiState& ui, const BotSnapshot& b, const BackendSnapshot& snap) {
-    // Mode switcher: 3D Isometrik (Factorio), Free 3D (Perspektif), & 2D Top-Down (Tekstur Minecraft dari atas!)
-    {
-        auto mode_btn = [&](const char* lbl, int modeId) {
-            bool act = (ui.world_view_mode == modeId);
-            ImGui::PushStyleColor(ImGuiCol_Button, act ? g_theme.accent : g_theme.bg_card);
-            ImGui::PushStyleColor(ImGuiCol_Text, act ? ImVec4(0.05f, 0.07f, 0.10f, 1.0f) : g_theme.text_muted);
-            if (ImGui::Button(lbl, ImVec2(0, 26))) {
-                ui.world_view_mode = modeId;
-                if (modeId == 0) {
-                    ui.world3d_pitch = std::clamp(ui.world3d_pitch, 12.0f, 78.0f);
-                } else if (modeId == 1) {
-                    // Masuk Free 3D: mulai di posisi nyaman dekat bot tanpa zoom aneh
-                    ui.world3d_pitch = std::clamp(ui.world3d_pitch, -45.0f, 45.0f);
-                    if (ui.world3d_pitch > 40.0f) ui.world3d_pitch = 22.0f;
-                }
+    const World3DSnapshot& w3 = snap.world3d;
+    const bool isTop2D = (ui.world_view_mode == 2);
+    const bool isFree3D = (ui.world_view_mode == 1);
+    ImGuiIO& io = ImGui::GetIO();
+    float dt_ui = std::clamp(io.DeltaTime, 0.001f, 0.05f);
+    ui.world3d_drawer_anim = anim_damp(ui.world3d_drawer_anim, ui.world3d_drawer_open ? 1.0f : 0.0f, 14.0f, dt_ui);
+
+    ImVec2 p0 = ImGui::GetCursorScreenPos();
+    ImVec2 sz = ImGui::GetContentRegionAvail();
+    if (sz.x < 160) sz.x = 160;
+    if (sz.y < 180) sz.y = 180;
+    ImVec2 p1(p0.x + sz.x, p0.y + sz.y);
+
+    const float drawer_full_w = 244.0f;
+    const float drawer_vis_w = drawer_full_w * ui.world3d_drawer_anim;
+    const ImVec2 fab_center(p1.x - 28.0f - (drawer_vis_w > 1.0f ? (drawer_vis_w + 10.0f) : 0.0f), p0.y + 28.0f);
+    const float fab_r = 20.0f;
+
+    ImVec2 mpos = io.MousePos;
+    bool over_fab = std::hypot(mpos.x - fab_center.x, mpos.y - fab_center.y) <= (fab_r + 3.0f);
+    bool over_drawer = (drawer_vis_w > 4.0f) && (mpos.x >= p1.x - drawer_vis_w - 8.0f && mpos.x <= p1.x && mpos.y >= p0.y && mpos.y <= p1.y);
+    bool over_selbar = (ui.world3d_has_sel && mpos.y >= p1.y - 50.0f && mpos.x <= p0.x + 660.0f);
+
+    ImGui::InvisibleButton("##world3dcanvas", sz,
+        ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight | ImGuiButtonFlags_MouseButtonMiddle);
+    bool hovered = ImGui::IsItemHovered() && !over_fab && !over_drawer && !over_selbar;
+
+    World3DCamera cam;
+    cam.yawDeg = ui.world3d_yaw;
+    cam.pitchDeg = ui.world3d_pitch;
+    cam.zoom = ui.world3d_zoom;
+    cam.panX = ui.world3d_pan_x;
+    cam.panY = ui.world3d_pan_y;
+    cam.panZ = ui.world3d_pan_z;
+    cam.perspective = isFree3D;
+    cam.topDown2D = isTop2D;
+    cam.followBot = ui.world3d_follow_bot;
+    cam.showBadges = ui.world3d_show_badges;
+    cam.showGrid = ui.world3d_show_grid;
+
+    auto detach_freecam_from_bot = [&]() {
+        if (isFree3D && ui.world3d_follow_bot) {
+            float yr = ui.world3d_yaw * 3.14159265f / 180.0f;
+            float pr = std::clamp(ui.world3d_pitch, -85.0f, 85.0f) * 3.14159265f / 180.0f;
+            float cp = std::cos(pr), sp = std::sin(pr);
+            ui.world3d_pan_x = (w3.valid ? w3.botX : 0.0f) + ui.world3d_pan_x + std::sin(yr) * cp * 7.5f;
+            ui.world3d_pan_y = (w3.valid ? w3.botY : 0.0f) + ui.world3d_pan_y + sp * 7.5f;
+            ui.world3d_pan_z = (w3.valid ? w3.botZ : 0.0f) + ui.world3d_pan_z + std::cos(yr) * cp * 7.5f;
+            ui.world3d_follow_bot = false;
+        }
+    };
+    auto move_camera_dir = [&](float fwdAmt, float rightAmt, float upAmt) {
+        detach_freecam_from_bot();
+        float effYaw = isTop2D ? 0.0f : ui.world3d_yaw;
+        float yr = effYaw * 3.14159265f / 180.0f;
+        float fx = -std::sin(yr), fz = -std::cos(yr);
+        float rx = std::cos(yr), rz = -std::sin(yr);
+        ui.world3d_pan_x += fx * fwdAmt + rx * rightAmt;
+        ui.world3d_pan_z += fz * fwdAmt + rz * rightAmt;
+        ui.world3d_pan_y = std::clamp(ui.world3d_pan_y + upAmt, -96.0f, 112.0f);
+        ui.world3d_follow_bot = false;
+    };
+
+    if (hovered) {
+        if (!isFree3D && io.MouseWheel != 0.0f) {
+            ui.world3d_zoom = std::clamp(ui.world3d_zoom * (io.MouseWheel > 0 ? 0.85f : 1.17f), 3.0f, 180.0f);
+        }
+        if (!isTop2D && (ImGui::IsMouseDragging(ImGuiMouseButton_Right) || ImGui::IsMouseDragging(ImGuiMouseButton_Middle))) {
+            ImVec2 d = io.MouseDelta;
+            float sens = isFree3D ? 0.30f : 0.45f;
+            ui.world3d_yaw = std::fmod(ui.world3d_yaw - d.x * sens + 360.0f, 360.0f);
+            float minP = isFree3D ? -85.0f : 12.0f;
+            float maxP = isFree3D ? 85.0f : 89.0f;
+            ui.world3d_pitch = std::clamp(ui.world3d_pitch + d.y * (isFree3D ? 0.28f : 0.38f), minP, maxP);
+        }
+        if (!io.WantTextInput) {
+            float dt = std::clamp(io.DeltaTime, 0.004f, 0.05f);
+            float baseSpd = isFree3D ? 15.0f : std::max(12.0f, ui.world3d_zoom * 0.95f);
+            float spd = baseSpd * (io.KeyCtrl ? 2.2f : 1.0f) * dt;
+            float mf = 0.0f, mr = 0.0f, mu = 0.0f;
+            if (ImGui::IsKeyDown(ImGuiKey_W) || ImGui::IsKeyDown(ImGuiKey_UpArrow)) mf += spd;
+            if (ImGui::IsKeyDown(ImGuiKey_S) || ImGui::IsKeyDown(ImGuiKey_DownArrow)) mf -= spd;
+            if (ImGui::IsKeyDown(ImGuiKey_D) || ImGui::IsKeyDown(ImGuiKey_RightArrow)) mr += spd;
+            if (ImGui::IsKeyDown(ImGuiKey_A) || ImGui::IsKeyDown(ImGuiKey_LeftArrow)) mr -= spd;
+            if (ImGui::IsKeyDown(ImGuiKey_Space) || ImGui::IsKeyDown(ImGuiKey_PageUp)) mu += spd * (isFree3D ? 0.85f : 0.65f);
+            bool shiftDown = (ImGui::IsKeyDown(ImGuiKey_LeftShift) || ImGui::IsKeyDown(ImGuiKey_RightShift))
+                             && !ImGui::IsMouseDown(ImGuiMouseButton_Left) && !ui.world3d_selecting;
+            if (shiftDown || ImGui::IsKeyDown(ImGuiKey_C) || ImGui::IsKeyDown(ImGuiKey_PageDown)) mu -= spd * (isFree3D ? 0.85f : 0.65f);
+            if (mf != 0.0f || mr != 0.0f || mu != 0.0f) move_camera_dir(mf, mr, mu);
+
+            if (!isFree3D) {
+                if (ImGui::IsKeyDown(ImGuiKey_Z)) ui.world3d_zoom = std::clamp(ui.world3d_zoom * (1.0f - 1.4f * dt), 3.0f, 180.0f);
+                if (ImGui::IsKeyDown(ImGuiKey_X)) ui.world3d_zoom = std::clamp(ui.world3d_zoom * (1.0f + 1.4f * dt), 3.0f, 180.0f);
             }
-            ImGui::PopStyleColor(2);
-        };
-        mode_btn("3D Isometrik##wm0", 0);
-        ImGui::SameLine(0, 4);
-        mode_btn("Free 3D##wm1", 1);
-        ImGui::SameLine(0, 4);
-        mode_btn("2D Top-Down##wm2", 2);
-        ImGui::SameLine(0, 10);
-
-        {
-            const World3DSnapshot& w3 = snap.world3d;
-            const bool isTop2D = (ui.world_view_mode == 2);
-            const bool isFree3D = (ui.world_view_mode == 1);
-
-            if (!isTop2D) {
-                if (SubtleButton("Low 3D##w3low")) { ui.world3d_pitch = 24.0f; }
-                ImGui::SameLine(0, 4);
-                if (SubtleButton("< 90°##w3rl")) { ui.world3d_yaw = std::fmod(ui.world3d_yaw - 90.0f + 360.0f, 360.0f); }
-                ImGui::SameLine(0, 4);
-                if (SubtleButton("90° >##w3rr")) { ui.world3d_yaw = std::fmod(ui.world3d_yaw + 90.0f, 360.0f); }
-                ImGui::SameLine(0, 8);
-            }
-
-            const char* r3_opts[] = { "R=32 (65x65)", "R=64 (129x129)", "R=96 (193x193)", "R=128 (257x257)", "R=160 (321x321)" };
-            ImGui::SetNextItemWidth(134);
-            ImGui::Combo("##w3rad", &ui.world3d_radius_idx, r3_opts, 5);
-            ImGui::SameLine(0, 8);
-
-            if (ImGui::Checkbox("Follow##w3fol", &ui.world3d_follow_bot) && ui.world3d_follow_bot) {
+            if (!isTop2D && ImGui::IsKeyPressed(ImGuiKey_Q)) ui.world3d_yaw = std::fmod(ui.world3d_yaw - 90.0f + 360.0f, 360.0f);
+            if (!isTop2D && ImGui::IsKeyPressed(ImGuiKey_E)) ui.world3d_yaw = std::fmod(ui.world3d_yaw + 90.0f, 360.0f);
+            if (ImGui::IsKeyPressed(ImGuiKey_F)) {
+                ui.world3d_follow_bot = true;
                 ui.world3d_pan_x = 0.0f; ui.world3d_pan_y = 0.0f; ui.world3d_pan_z = 0.0f;
             }
-            ImGui::SameLine(0, 8);
-            ImGui::Checkbox("Badges##w3bdg", &ui.world3d_show_badges);
-            ImGui::SameLine(0, 8);
-            ImGui::Checkbox("Grid##w3grd", &ui.world3d_show_grid);
-            ImGui::SameLine(0, 8);
-            if (ImGui::Checkbox("Cut Y##w3cut", &ui.world3d_cut_enabled) && ui.world3d_cut_enabled && w3.valid) {
-                ui.world3d_cut_y = w3.originY + 12;
+            if (ImGui::IsKeyPressed(ImGuiKey_T)) {
+                ui.world_view_mode = (ui.world_view_mode == 2) ? 0 : 2;
             }
-            if (ui.world3d_cut_enabled) {
-                ImGui::SameLine(0, 4);
-                if (SubtleButton("-##w3cm")) ui.world3d_cut_y -= 2;
-                ImGui::SameLine(0, 2);
-                ImGui::SetNextItemWidth(52);
-                ImGui::InputInt("##w3cy", &ui.world3d_cut_y, 0, 0);
-                ImGui::SameLine(0, 2);
-                if (SubtleButton("+##w3cp")) ui.world3d_cut_y += 2;
-            }
-            ImGui::SameLine(0, 8);
-            if (SubtleButton("Reset##w3rst")) {
+            if (ImGui::IsKeyPressed(ImGuiKey_R)) {
                 ui.world3d_yaw = 45.0f; ui.world3d_pitch = isFree3D ? 38.0f : 48.0f; ui.world3d_zoom = 38.0f;
                 ui.world3d_pan_x = 0.0f; ui.world3d_pan_y = 0.0f; ui.world3d_pan_z = 0.0f;
                 ui.world3d_follow_bot = true;
+            }
+            if (ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+                ui.world3d_selecting = false;
                 ui.world3d_has_sel = false;
             }
+        }
+    }
 
-            // Hint bar ringkas
-            if (isFree3D) {
-                ImGui::TextColored(g_theme.text_muted,
-                    "Freecam 3D: W/A/S/D = Terbang | Space/Shift = Naik/Turun | Ctrl = Cepat | Drag Kiri/Kanan = Lihat Sekitar | F = Kembali ke Bot | Shift+Drag = Box");
+    cam.yawDeg = ui.world3d_yaw;
+    cam.pitchDeg = ui.world3d_pitch;
+    cam.zoom = ui.world3d_zoom;
+    cam.panX = ui.world3d_pan_x;
+    cam.panY = ui.world3d_pan_y;
+    cam.panZ = ui.world3d_pan_z;
+    cam.followBot = ui.world3d_follow_bot;
+    cam.perspective = (ui.world_view_mode == 1);
+    cam.topDown2D = (ui.world_view_mode == 2);
+
+    bool snapOk = (w3.valid && w3.botId == b.id);
+    World3DVoxelHit hoverHit;
+    if (hovered && snapOk) {
+        hoverHit = g_world3d_renderer.raycast(cam, w3, io.MousePos, p0, sz);
+
+        if (io.KeyShift && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+            int sx = 0, sy = 0, sz_c = 0;
+            if (hoverHit.hit) {
+                sx = w3.originX + hoverHit.dx;
+                sy = w3.originY + hoverHit.dy;
+                sz_c = w3.originZ + hoverHit.dz;
             } else {
-                ImGui::TextColored(g_theme.text_muted,
-                    "Kamera: W/A/S/D atau Panah = Maju/Mundur/Geser | Space/Shift = Naik/Turun | Ctrl = Cepat | Scroll = Zoom | Drag Kiri = Pan | Drag Kanan = Orbit | Shift+Drag = Box");
+                float gx = 0, gz = 0;
+                if (g_world3d_renderer.raycastGroundPlane(cam, w3, io.MousePos, p0, sz, 0.0f, gx, gz)) {
+                    sx = w3.originX + static_cast<int>(std::floor(gx));
+                    sy = w3.originY;
+                    sz_c = w3.originZ + static_cast<int>(std::floor(gz));
+                }
             }
-
-            ImVec2 p0 = ImGui::GetCursorScreenPos();
-            ImVec2 sz = ImGui::GetContentRegionAvail();
-            if (sz.x < 160) sz.x = 160;
-            if (sz.y < 180) sz.y = 180;
-            ImVec2 p1(p0.x + sz.x, p0.y + sz.y);
-
-            ImGui::InvisibleButton("##world3dcanvas", sz,
-                ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight | ImGuiButtonFlags_MouseButtonMiddle);
-            bool hovered = ImGui::IsItemHovered();
-
-            World3DCamera cam;
-            cam.yawDeg = ui.world3d_yaw;
-            cam.pitchDeg = ui.world3d_pitch;
-            cam.zoom = ui.world3d_zoom;
-            cam.panX = ui.world3d_pan_x;
-            cam.panY = ui.world3d_pan_y;
-            cam.panZ = ui.world3d_pan_z;
-            cam.perspective = isFree3D;
-            cam.topDown2D = isTop2D;
-            cam.followBot = ui.world3d_follow_bot;
-            cam.showBadges = ui.world3d_show_badges;
-            cam.showGrid = ui.world3d_show_grid;
-
-            ImGuiIO& io = ImGui::GetIO();
-            auto detach_freecam_from_bot = [&]() {
-                if (isFree3D && ui.world3d_follow_bot) {
-                    // Bake current 7.5-block chase eye into panX/panY/panZ so transition to free-fly has ZERO jump!
-                    float yr = ui.world3d_yaw * 3.14159265f / 180.0f;
-                    float pr = std::clamp(ui.world3d_pitch, -85.0f, 85.0f) * 3.14159265f / 180.0f;
-                    float cp = std::cos(pr), sp = std::sin(pr);
-                    ui.world3d_pan_x = (w3.valid ? w3.botX : 0.0f) + ui.world3d_pan_x + std::sin(yr) * cp * 7.5f;
-                    ui.world3d_pan_y = (w3.valid ? w3.botY : 0.0f) + ui.world3d_pan_y + sp * 7.5f;
-                    ui.world3d_pan_z = (w3.valid ? w3.botZ : 0.0f) + ui.world3d_pan_z + std::cos(yr) * cp * 7.5f;
-                    ui.world3d_follow_bot = false;
+            ui.world3d_selecting = true;
+            ui.world3d_has_sel = true;
+            ui.world3d_sel_a[0] = ui.world3d_sel_b[0] = sx;
+            ui.world3d_sel_a[1] = ui.world3d_sel_b[1] = sy;
+            ui.world3d_sel_a[2] = ui.world3d_sel_b[2] = sz_c;
+        } else if (ui.world3d_selecting && ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+            if (hoverHit.hit) {
+                ui.world3d_sel_b[0] = w3.originX + hoverHit.dx;
+                ui.world3d_sel_b[1] = w3.originY + hoverHit.dy;
+                ui.world3d_sel_b[2] = w3.originZ + hoverHit.dz;
+            } else {
+                float gx = 0, gz = 0;
+                if (g_world3d_renderer.raycastGroundPlane(cam, w3, io.MousePos, p0, sz, static_cast<float>(ui.world3d_sel_a[1] - w3.originY), gx, gz)) {
+                    ui.world3d_sel_b[0] = w3.originX + static_cast<int>(std::floor(gx));
+                    ui.world3d_sel_b[2] = w3.originZ + static_cast<int>(std::floor(gz));
                 }
-            };
-            auto move_camera_dir = [&](float fwdAmt, float rightAmt, float upAmt) {
-                detach_freecam_from_bot();
+            }
+        } else if (ui.world3d_selecting && !ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+            ui.world3d_selecting = false;
+        } else if (!io.KeyShift && ImGui::IsMouseDragging(ImGuiMouseButton_Left, 4.0f)) {
+            ImVec2 d = io.MouseDelta;
+            if (isFree3D) {
+                ui.world3d_yaw = std::fmod(ui.world3d_yaw - d.x * 0.30f + 360.0f, 360.0f);
+                ui.world3d_pitch = std::clamp(ui.world3d_pitch + d.y * 0.28f, -85.0f, 85.0f);
+            } else {
                 float effYaw = isTop2D ? 0.0f : ui.world3d_yaw;
-                float yr = effYaw * 3.14159265f / 180.0f;
-                // Camera horizontal forward = (-sin(yaw), -cos(yaw)), right = (cos(yaw), -sin(yaw))
-                float fx = -std::sin(yr), fz = -std::cos(yr);
-                float rx = std::cos(yr), rz = -std::sin(yr);
-                ui.world3d_pan_x += fx * fwdAmt + rx * rightAmt;
-                ui.world3d_pan_z += fz * fwdAmt + rz * rightAmt;
-                ui.world3d_pan_y = std::clamp(ui.world3d_pan_y + upAmt, -96.0f, 112.0f);
+                float yawRad = effYaw * 3.14159265f / 180.0f;
+                float scale = (ui.world3d_zoom * 2.0f) / std::max(1.0f, sz.y);
+                float rightX = std::cos(yawRad);
+                float rightZ = -std::sin(yawRad);
+                float fwdX = -std::sin(yawRad);
+                float fwdZ = -std::cos(yawRad);
+                float effPitch = isTop2D ? 89.5f : ui.world3d_pitch;
+                float pitchScale = 1.0f / std::max(0.28f, std::sin(effPitch * 3.14159265f / 180.0f));
+                ui.world3d_pan_x += (-d.x * rightX + d.y * fwdX * pitchScale) * scale;
+                ui.world3d_pan_z += (-d.x * rightZ + d.y * fwdZ * pitchScale) * scale;
                 ui.world3d_follow_bot = false;
+            }
+        } else if (!io.KeyShift && ImGui::IsMouseReleased(ImGuiMouseButton_Left)) {
+            ImVec2 drag_d = ImGui::GetMouseDragDelta(ImGuiMouseButton_Left);
+            if (std::hypot(drag_d.x, drag_d.y) < 4.0f && hoverHit.hit) {
+                int tx = w3.originX + hoverHit.dx;
+                int ty = w3.originY + hoverHit.dy + 1;
+                int tz = w3.originZ + hoverHit.dz;
+                auto p = mini_json::Value::make_obj();
+                p.obj["x"] = mini_json::Value::make_num(tx);
+                p.obj["y"] = mini_json::Value::make_num(ty);
+                p.obj["z"] = mini_json::Value::make_num(tz);
+                post_bot(b.id, "/goto", p);
+                char msg[96];
+                std::snprintf(msg, sizeof(msg), "Walk-To (%d, %d, %d)", tx, ty, tz);
+                ui.show_toast(ui.coords_hidden_runtime ? "Walk-To sent" : msg);
+            }
+        }
+    } else if (ui.world3d_selecting && !ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+        ui.world3d_selecting = false;
+    }
+
+    cam.panX = ui.world3d_pan_x;
+    cam.panY = ui.world3d_pan_y;
+    cam.panZ = ui.world3d_pan_z;
+    cam.followBot = ui.world3d_follow_bot;
+
+    int sMinX = 0, sMinY = 0, sMinZ = 0, sMaxX = 0, sMaxY = 0, sMaxZ = 0;
+    if (ui.world3d_has_sel && snapOk) {
+        sMinX = std::min(ui.world3d_sel_a[0], ui.world3d_sel_b[0]) - w3.originX;
+        sMinY = std::min(ui.world3d_sel_a[1], ui.world3d_sel_b[1]) - w3.originY;
+        sMinZ = std::min(ui.world3d_sel_a[2], ui.world3d_sel_b[2]) - w3.originZ;
+        sMaxX = std::max(ui.world3d_sel_a[0], ui.world3d_sel_b[0]) - w3.originX;
+        sMaxY = std::max(ui.world3d_sel_a[1], ui.world3d_sel_b[1]) - w3.originY;
+        sMaxZ = std::max(ui.world3d_sel_a[2], ui.world3d_sel_b[2]) - w3.originZ;
+    }
+
+    uint32_t texId = g_world3d_renderer.render(
+        w3, cam,
+        static_cast<int>(sz.x), static_cast<int>(sz.y),
+        (hovered && hoverHit.hit) ? &hoverHit : nullptr,
+        ui.world3d_has_sel && snapOk,
+        sMinX, sMinY, sMinZ, sMaxX, sMaxY, sMaxZ,
+        g_theme.accent.x, g_theme.accent.y, g_theme.accent.z,
+        b.username
+    );
+
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    dl->PushClipRect(p0, p1, true);
+    if (texId != 0) {
+        dl->AddImage(ImTextureRef(static_cast<ImTextureID>(texId)), p0, p1, ImVec2(0, 1), ImVec2(1, 0));
+    } else {
+        dl->AddRectFilled(p0, p1, IM_COL32(11, 15, 22, 255));
+    }
+    dl->AddRect(p0, p1, IM_COL32(75, 92, 122, 160), 6.0f, 0, 1.2f);
+
+    if (!snapOk || w3.voxels.empty()) {
+        dl->AddText(ImVec2(p0.x + 18, p0.y + 18), IM_COL32(210, 220, 238, 230),
+            "Waiting for world chunks...");
+    } else {
+        auto draw_pill = [&](ImVec2 pos, const char* txt, ImU32 bg, ImU32 border, ImU32 txtCol) {
+            ImVec2 ts = ImGui::CalcTextSize(txt);
+            ImVec2 a(pos.x - ts.x * 0.5f - 7.0f, pos.y - ts.y * 0.5f - 3.5f);
+            ImVec2 c(pos.x + ts.x * 0.5f + 7.0f, pos.y + ts.y * 0.5f + 3.5f);
+            dl->AddRectFilled(a, c, bg, 5.0f);
+            dl->AddRect(a, c, border, 5.0f, 0, 1.2f);
+            dl->AddText(ImVec2(a.x + 7.0f, a.y + 3.5f), txtCol, txt);
+        };
+
+        if (ui.world3d_show_badges) {
+            for (const auto& bd : w3.badges) {
+                ImVec2 sp;
+                if (g_world3d_renderer.projectToScreen(cam, w3, bd.dx + 0.5f, bd.dy, bd.dz + 0.5f, p0, sz, sp)) {
+                    ImU32 bdr = IM_COL32(245, 158, 11, 220);
+                    if (bd.kind == "machine") bdr = IM_COL32(244, 63, 94, 220);
+                    else if (bd.kind == "crop") bdr = IM_COL32(34, 197, 94, 220);
+                    draw_pill(sp, bd.label.c_str(), IM_COL32(14, 18, 26, 210), bdr, IM_COL32(245, 248, 252, 255));
+                }
+            }
+        }
+
+        auto draw_skin_head = [&](ImVec2 topLeft, float iconSz, uint32_t skinTex, int sw, int sh) {
+            if (!skinTex || sw <= 0 || sh <= 0) return;
+            ImVec2 br(topLeft.x + iconSz, topLeft.y + iconSz);
+            float invW = 1.0f / static_cast<float>(sw);
+            float invH = 1.0f / static_cast<float>(sh);
+            dl->AddImage(ImTextureRef(static_cast<ImTextureID>(skinTex)), topLeft, br,
+                         ImVec2(8.0f * invW, 8.0f * invH), ImVec2(16.0f * invW, 16.0f * invH));
+            dl->AddImage(ImTextureRef(static_cast<ImTextureID>(skinTex)),
+                         ImVec2(topLeft.x - 1.0f, topLeft.y - 1.0f), ImVec2(br.x + 1.0f, br.y + 1.0f),
+                         ImVec2(40.0f * invW, 8.0f * invH), ImVec2(48.0f * invW, 16.0f * invH));
+        };
+
+        auto draw_player_pill = [&](ImVec2 pos, const std::string& uname, ImU32 bg, ImU32 border, ImU32 txtCol) {
+            uint32_t sTex = 0; int sw = 0, sh = 0;
+            bool hasSkin = g_world3d_renderer.getSkinTexture(uname, sTex, sw, sh);
+            ImVec2 ts = ImGui::CalcTextSize(uname.c_str());
+            float iconSz = hasSkin ? 16.0f : 0.0f;
+            float gap = hasSkin ? 5.0f : 0.0f;
+            float totalW = iconSz + gap + ts.x;
+            float totalH = std::max(ts.y, iconSz);
+            ImVec2 a(pos.x - totalW * 0.5f - 6.0f, pos.y - totalH * 0.5f - 3.5f);
+            ImVec2 c(pos.x + totalW * 0.5f + 6.0f, pos.y + totalH * 0.5f + 3.5f);
+            dl->AddRectFilled(a, c, bg, 5.0f);
+            dl->AddRect(a, c, border, 5.0f, 0, 1.2f);
+            float xCur = a.x + 6.0f;
+            if (hasSkin) {
+                draw_skin_head(ImVec2(xCur, a.y + (c.y - a.y - iconSz) * 0.5f), iconSz, sTex, sw, sh);
+                xCur += iconSz + gap;
+            }
+            dl->AddText(ImVec2(xCur, a.y + (c.y - a.y - ts.y) * 0.5f), txtCol, uname.c_str());
+        };
+
+        {
+            ImVec2 bsp;
+            if (g_world3d_renderer.projectToScreen(cam, w3, w3.botX, w3.botY + 2.35f, w3.botZ, p0, sz, bsp)) {
+                draw_player_pill(bsp, b.username, IM_COL32(12, 17, 26, 225), ImGui::GetColorU32(g_theme.accent), IM_COL32(255, 255, 255, 255));
+            }
+        }
+        for (const auto& pl : w3.players) {
+            ImVec2 psp;
+            if (g_world3d_renderer.projectToScreen(cam, w3, pl.dx, pl.dy + 2.3f, pl.dz, p0, sz, psp)) {
+                ImU32 bdr = pl.trusted ? IM_COL32(16, 185, 129, 230) : IM_COL32(239, 68, 68, 230);
+                draw_player_pill(psp, pl.name, IM_COL32(12, 16, 24, 220), bdr, IM_COL32(248, 250, 252, 255));
+            }
+        }
+
+        // Top-left Live Stats HUD + Bot Portrait
+        {
+            uint32_t selfTex = 0; int selfW = 0, selfH = 0;
+            bool hasSelfSkin = g_world3d_renderer.getSkinTexture(b.username, selfTex, selfW, selfH);
+            char hud[224];
+            const char* dimName = (w3.dimension == 1) ? "Nether" : (w3.dimension == 2 ? "End" : "Overworld");
+            std::snprintf(hud, sizeof(hud), "%s  |  %zu blocks  |  Chests: %d  |  Farms: %d  |  Lava: %d",
+                dimName, w3.voxels.size(), w3.statChests, w3.statMachines + w3.statCrops, w3.statLava);
+            ImVec2 ts = ImGui::CalcTextSize(hud);
+            float headSz = hasSelfSkin ? 24.0f : 0.0f;
+            float padLeft = hasSelfSkin ? (headSz + 16.0f) : 8.0f;
+            float boxH = std::max(ts.y + 10.0f, headSz + 10.0f);
+            ImVec2 ha(p0.x + 10, p0.y + 10);
+            ImVec2 hb(ha.x + padLeft + ts.x + 10.0f, ha.y + boxH);
+            dl->AddRectFilled(ha, hb, IM_COL32(12, 16, 24, 215), 6.0f);
+            dl->AddRect(ha, hb, IM_COL32(82, 100, 130, 165), 6.0f, 0, 1.0f);
+            if (hasSelfSkin) {
+                ImVec2 hPos(ha.x + 6.0f, ha.y + (boxH - headSz) * 0.5f);
+                draw_skin_head(hPos, headSz, selfTex, selfW, selfH);
+                dl->AddRect(ImVec2(hPos.x - 1, hPos.y - 1), ImVec2(hPos.x + headSz + 1, hPos.y + headSz + 1),
+                            ImGui::GetColorU32(g_theme.accent), 2.0f, 0, 1.2f);
+            }
+            dl->AddText(ImVec2(ha.x + padLeft, ha.y + (boxH - ts.y) * 0.5f), IM_COL32(236, 242, 250, 255), hud);
+        }
+
+        // Mini Rotating Compass (just left of the floating circular sidebar toggle)
+        {
+            ImVec2 cc(fab_center.x - 48.0f, fab_center.y);
+            dl->AddCircleFilled(cc, 20.0f, IM_COL32(12, 16, 24, 205), 24);
+            dl->AddCircle(cc, 20.0f, IM_COL32(90, 108, 138, 175), 24, 1.2f);
+            float yr = (isTop2D ? 0.0f : ui.world3d_yaw) * 3.14159265f / 180.0f;
+            float nx = -std::sin(yr) * 12.5f;
+            float ny = -std::cos(yr) * 12.5f;
+            dl->AddLine(cc, ImVec2(cc.x + nx, cc.y + ny), IM_COL32(239, 68, 68, 255), 2.2f);
+            dl->AddLine(cc, ImVec2(cc.x - nx * 0.6f, cc.y - ny * 0.6f), IM_COL32(160, 175, 198, 200), 1.6f);
+            dl->AddText(ImVec2(cc.x + nx * 1.15f - 4.0f, cc.y + ny * 1.15f - 6.0f), IM_COL32(252, 120, 120, 255), "N");
+        }
+
+        if (hovered && hoverHit.hit && !ui.world3d_selecting) {
+            int hx = w3.originX + hoverHit.dx;
+            int hy = w3.originY + hoverHit.dy;
+            int hz = w3.originZ + hoverHit.dz;
+            if (ui.coords_hidden_runtime) {
+                ImGui::SetTooltip("%s", WorldRenderer3D::materialName(hoverHit.matId));
+            } else {
+                ImGui::SetTooltip("%s  (%d, %d, %d)",
+                    WorldRenderer3D::materialName(hoverHit.matId), hx, hy, hz);
+            }
+        }
+    }
+    dl->PopClipRect();
+
+    // Circular Floating Toggle Button for Map Sidebar Drawer
+    {
+        ImGui::SetCursorScreenPos(ImVec2(fab_center.x - fab_r, fab_center.y - fab_r));
+        bool fab_clicked = ImGui::InvisibleButton("##w3_drawer_fab", ImVec2(fab_r * 2.0f, fab_r * 2.0f));
+        bool fab_hov = ImGui::IsItemHovered();
+        if (fab_clicked) {
+            ui.world3d_drawer_open = !ui.world3d_drawer_open;
+            g_sfx.play(SfxKind::Click);
+        }
+        ImVec4 bg_c = ui.world3d_drawer_open ? g_theme.accent
+                    : (fab_hov ? ImVec4(0.16f, 0.20f, 0.29f, 0.96f) : ImVec4(0.06f, 0.08f, 0.13f, 0.92f));
+        ImU32 bdr_c = ImGui::GetColorU32((ui.world3d_drawer_open || fab_hov) ? g_theme.accent_hover : g_theme.border);
+        dl->AddCircleFilled(fab_center, fab_r, ImGui::GetColorU32(bg_c), 32);
+        dl->AddCircle(fab_center, fab_r, bdr_c, 32, (ui.world3d_drawer_open || fab_hov) ? 2.0f : 1.3f);
+        const char* icon = ui.world3d_drawer_open ? FA_XMARK : FA_GEAR;
+        ImVec2 isz = ImGui::CalcTextSize(icon);
+        ImU32 ic_col = ui.world3d_drawer_open ? IM_COL32(10, 14, 22, 255) : ImGui::GetColorU32(g_theme.text_primary);
+        dl->AddText(ImVec2(fab_center.x - isz.x * 0.5f, fab_center.y - isz.y * 0.5f), ic_col, icon);
+        if (fab_hov) ImGui::SetTooltip(ui.world3d_drawer_open ? "Close Map Controls" : "Map Controls");
+    }
+
+    // Animated Slide-Out Map Controls Sidebar Drawer
+    if (drawer_vis_w > 6.0f) {
+        float dr_h = std::max(140.0f, sz.y - 16.0f);
+        ImVec2 dr_pos(p1.x - drawer_vis_w - 8.0f, p0.y + 8.0f);
+        ImGui::SetCursorScreenPos(dr_pos);
+        ImGui::PushStyleVar(ImGuiStyleVar_Alpha, std::clamp(ui.world3d_drawer_anim, 0.0f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.055f, 0.068f, 0.102f, 0.95f));
+        ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(g_theme.accent.x, g_theme.accent.y, g_theme.accent.z, 0.55f));
+        ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 11.0f);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(12, 12));
+        if (ImGui::BeginChild("##w3_sidebar_drawer", ImVec2(drawer_vis_w, dr_h), ImGuiChildFlags_Borders)) {
+            if (g_fonts.semibold) ImGui::PushFont(g_fonts.semibold);
+            ImGui::TextColored(g_theme.accent_hover, FA_GLOBE "  Map Controls");
+            if (g_fonts.semibold) ImGui::PopFont();
+            ImGui::Separator();
+            ImGui::Spacing();
+
+            // View Mode
+            ImGui::TextColored(g_theme.text_muted, "View Mode");
+            auto drawer_mode_btn = [&](const char* lbl, int modeId) {
+                bool act = (ui.world_view_mode == modeId);
+                ImGui::PushStyleColor(ImGuiCol_Button, act ? g_theme.accent : g_theme.bg_card);
+                ImGui::PushStyleColor(ImGuiCol_Text, act ? ImVec4(0.04f, 0.06f, 0.09f, 1.0f) : g_theme.text_primary);
+                if (ImGui::Button(lbl, ImVec2(-1, 28))) {
+                    ui.world_view_mode = modeId;
+                    g_sfx.play(SfxKind::Click);
+                    if (modeId == 0) {
+                        ui.world3d_pitch = std::clamp(ui.world3d_pitch, 12.0f, 78.0f);
+                    } else if (modeId == 1) {
+                        ui.world3d_pitch = std::clamp(ui.world3d_pitch, -45.0f, 45.0f);
+                        if (ui.world3d_pitch > 40.0f) ui.world3d_pitch = 22.0f;
+                    }
+                }
+                ImGui::PopStyleColor(2);
             };
+            drawer_mode_btn("3D Isometric##wm0", 0);
+            drawer_mode_btn("Free 3D##wm1", 1);
+            drawer_mode_btn("Top-Down 2D##wm2", 2);
 
-            if (hovered) {
-                // Smooth scroll zoom (hanya untuk 3D Isometrik & 2D Top-Down; Freecam 3D tanpa zoom!)
-                if (!isFree3D && io.MouseWheel != 0.0f) {
-                    ui.world3d_zoom = std::clamp(ui.world3d_zoom * (io.MouseWheel > 0 ? 0.85f : 1.17f), 3.0f, 180.0f);
-                }
-                // Right-drag or Middle-drag: smooth look/orbit (Yaw + Pitch!)
-                if (!isTop2D && (ImGui::IsMouseDragging(ImGuiMouseButton_Right) || ImGui::IsMouseDragging(ImGuiMouseButton_Middle))) {
-                    ImVec2 d = io.MouseDelta;
-                    float sens = isFree3D ? 0.30f : 0.45f;
-                    ui.world3d_yaw = std::fmod(ui.world3d_yaw - d.x * sens + 360.0f, 360.0f);
-                    float minP = isFree3D ? -85.0f : 12.0f;
-                    float maxP = isFree3D ? 85.0f : 89.0f;
-                    ui.world3d_pitch = std::clamp(ui.world3d_pitch + d.y * (isFree3D ? 0.28f : 0.38f), minP, maxP);
-                }
-                // Keyboard camera fly/move (W/A/S/D, panah, Space=Naik, Shift/C=Turun, Ctrl=Cepat, Q/E, F, T, R)
-                if (!io.WantTextInput) {
-                    float dt = std::clamp(io.DeltaTime, 0.004f, 0.05f);
-                    float baseSpd = isFree3D ? 15.0f : std::max(12.0f, ui.world3d_zoom * 0.95f);
-                    float spd = baseSpd * (io.KeyCtrl ? 2.2f : 1.0f) * dt;
-                    float mf = 0.0f, mr = 0.0f, mu = 0.0f;
-                    if (ImGui::IsKeyDown(ImGuiKey_W) || ImGui::IsKeyDown(ImGuiKey_UpArrow)) mf += spd;
-                    if (ImGui::IsKeyDown(ImGuiKey_S) || ImGui::IsKeyDown(ImGuiKey_DownArrow)) mf -= spd;
-                    if (ImGui::IsKeyDown(ImGuiKey_D) || ImGui::IsKeyDown(ImGuiKey_RightArrow)) mr += spd;
-                    if (ImGui::IsKeyDown(ImGuiKey_A) || ImGui::IsKeyDown(ImGuiKey_LeftArrow)) mr -= spd;
-                    if (ImGui::IsKeyDown(ImGuiKey_Space) || ImGui::IsKeyDown(ImGuiKey_PageUp)) mu += spd * (isFree3D ? 0.85f : 0.65f);
-                    bool shiftDown = (ImGui::IsKeyDown(ImGuiKey_LeftShift) || ImGui::IsKeyDown(ImGuiKey_RightShift))
-                                     && !ImGui::IsMouseDown(ImGuiMouseButton_Left) && !ui.world3d_selecting;
-                    if (shiftDown || ImGui::IsKeyDown(ImGuiKey_C) || ImGui::IsKeyDown(ImGuiKey_PageDown)) mu -= spd * (isFree3D ? 0.85f : 0.65f);
-                    if (mf != 0.0f || mr != 0.0f || mu != 0.0f) move_camera_dir(mf, mr, mu);
+            ImGui::Spacing();
+            ImGui::Separator();
+            ImGui::Spacing();
 
-                    if (!isFree3D) {
-                        if (ImGui::IsKeyDown(ImGuiKey_Z)) ui.world3d_zoom = std::clamp(ui.world3d_zoom * (1.0f - 1.4f * dt), 3.0f, 180.0f);
-                        if (ImGui::IsKeyDown(ImGuiKey_X)) ui.world3d_zoom = std::clamp(ui.world3d_zoom * (1.0f + 1.4f * dt), 3.0f, 180.0f);
-                    }
-
-                    if (!isTop2D && ImGui::IsKeyPressed(ImGuiKey_Q)) ui.world3d_yaw = std::fmod(ui.world3d_yaw - 90.0f + 360.0f, 360.0f);
-                    if (!isTop2D && ImGui::IsKeyPressed(ImGuiKey_E)) ui.world3d_yaw = std::fmod(ui.world3d_yaw + 90.0f, 360.0f);
-                    if (ImGui::IsKeyPressed(ImGuiKey_F)) {
-                        ui.world3d_follow_bot = true;
-                        ui.world3d_pan_x = 0.0f; ui.world3d_pan_y = 0.0f; ui.world3d_pan_z = 0.0f;
-                    }
-                    if (ImGui::IsKeyPressed(ImGuiKey_T)) {
-                        ui.world_view_mode = (ui.world_view_mode == 2) ? 0 : 2;
-                    }
-                    if (ImGui::IsKeyPressed(ImGuiKey_R)) {
+            // Camera Quick Controls (Symmetrical 2x2 Grid)
+            ImGui::TextColored(g_theme.text_muted, "Camera");
+            if (ImGui::BeginTable("##w3d_cam_grid", 2, ImGuiTableFlags_SizingStretchSame)) {
+                if (!isTop2D) {
+                    ImGui::TableNextRow();
+                    ImGui::TableNextColumn();
+                    if (SubtleButton("Low 3D##w3low", ImVec2(-1, 28))) { ui.world3d_pitch = 24.0f; }
+                    ImGui::TableNextColumn();
+                    if (SubtleButton("Reset##w3rst", ImVec2(-1, 28))) {
                         ui.world3d_yaw = 45.0f; ui.world3d_pitch = isFree3D ? 38.0f : 48.0f; ui.world3d_zoom = 38.0f;
                         ui.world3d_pan_x = 0.0f; ui.world3d_pan_y = 0.0f; ui.world3d_pan_z = 0.0f;
                         ui.world3d_follow_bot = true;
-                    }
-                    if (ImGui::IsKeyPressed(ImGuiKey_Escape)) {
-                        ui.world3d_selecting = false;
                         ui.world3d_has_sel = false;
                     }
-                }
-            }
-
-            // Re-sync camera after orbit/zoom/WASD
-            cam.yawDeg = ui.world3d_yaw;
-            cam.pitchDeg = ui.world3d_pitch;
-            cam.zoom = ui.world3d_zoom;
-            cam.panX = ui.world3d_pan_x;
-            cam.panY = ui.world3d_pan_y;
-            cam.panZ = ui.world3d_pan_z;
-            cam.followBot = ui.world3d_follow_bot;
-            cam.perspective = (ui.world_view_mode == 1);
-            cam.topDown2D = (ui.world_view_mode == 2);
-
-            bool snapOk = (w3.valid && w3.botId == b.id);
-            World3DVoxelHit hoverHit;
-            if (hovered && snapOk) {
-                hoverHit = g_world3d_renderer.raycast(cam, w3, io.MousePos, p0, sz);
-
-                // Shift + Left-drag: Yellow Factorio Selection Box!
-                if (io.KeyShift && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
-                    int sx = 0, sy = 0, sz_c = 0;
-                    if (hoverHit.hit) {
-                        sx = w3.originX + hoverHit.dx;
-                        sy = w3.originY + hoverHit.dy;
-                        sz_c = w3.originZ + hoverHit.dz;
-                    } else {
-                        float gx = 0, gz = 0;
-                        if (g_world3d_renderer.raycastGroundPlane(cam, w3, io.MousePos, p0, sz, 0.0f, gx, gz)) {
-                            sx = w3.originX + static_cast<int>(std::floor(gx));
-                            sy = w3.originY;
-                            sz_c = w3.originZ + static_cast<int>(std::floor(gz));
-                        }
-                    }
-                    ui.world3d_selecting = true;
-                    ui.world3d_has_sel = true;
-                    ui.world3d_sel_a[0] = ui.world3d_sel_b[0] = sx;
-                    ui.world3d_sel_a[1] = ui.world3d_sel_b[1] = sy;
-                    ui.world3d_sel_a[2] = ui.world3d_sel_b[2] = sz_c;
-                } else if (ui.world3d_selecting && ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
-                    if (hoverHit.hit) {
-                        ui.world3d_sel_b[0] = w3.originX + hoverHit.dx;
-                        ui.world3d_sel_b[1] = w3.originY + hoverHit.dy;
-                        ui.world3d_sel_b[2] = w3.originZ + hoverHit.dz;
-                    } else {
-                        float gx = 0, gz = 0;
-                        if (g_world3d_renderer.raycastGroundPlane(cam, w3, io.MousePos, p0, sz, static_cast<float>(ui.world3d_sel_a[1] - w3.originY), gx, gz)) {
-                            ui.world3d_sel_b[0] = w3.originX + static_cast<int>(std::floor(gx));
-                            ui.world3d_sel_b[2] = w3.originZ + static_cast<int>(std::floor(gz));
-                        }
-                    }
-                } else if (ui.world3d_selecting && !ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
-                    ui.world3d_selecting = false;
-                } else if (!io.KeyShift && ImGui::IsMouseDragging(ImGuiMouseButton_Left, 4.0f)) {
-                    ImVec2 d = io.MouseDelta;
-                    if (isFree3D) {
-                        // Di Freecam 3D: drag kiri = lihat sekeliling dengan mulus (tanpa geser tanah aneh!)
-                        ui.world3d_yaw = std::fmod(ui.world3d_yaw - d.x * 0.30f + 360.0f, 360.0f);
-                        ui.world3d_pitch = std::clamp(ui.world3d_pitch + d.y * 0.28f, -85.0f, 85.0f);
-                    } else {
-                        // Left-drag: smooth ground-plane pan!
-                        float effYaw = isTop2D ? 0.0f : ui.world3d_yaw;
-                        float yawRad = effYaw * 3.14159265f / 180.0f;
-                        float scale = (ui.world3d_zoom * 2.0f) / std::max(1.0f, sz.y);
-                        float rightX = std::cos(yawRad);
-                        float rightZ = -std::sin(yawRad);
-                        float fwdX = -std::sin(yawRad);
-                        float fwdZ = -std::cos(yawRad);
-                        float effPitch = isTop2D ? 89.5f : ui.world3d_pitch;
-                        float pitchScale = 1.0f / std::max(0.28f, std::sin(effPitch * 3.14159265f / 180.0f));
-                        ui.world3d_pan_x += (-d.x * rightX + d.y * fwdX * pitchScale) * scale;
-                        ui.world3d_pan_z += (-d.x * rightZ + d.y * fwdZ * pitchScale) * scale;
-                        ui.world3d_follow_bot = false;
-                    }
-                } else if (!io.KeyShift && ImGui::IsMouseReleased(ImGuiMouseButton_Left)) {
-                    ImVec2 drag_d = ImGui::GetMouseDragDelta(ImGuiMouseButton_Left);
-                    if (std::hypot(drag_d.x, drag_d.y) < 4.0f && hoverHit.hit) {
-                        int tx = w3.originX + hoverHit.dx;
-                        int ty = w3.originY + hoverHit.dy + 1;
-                        int tz = w3.originZ + hoverHit.dz;
-                        auto p = mini_json::Value::make_obj();
-                        p.obj["x"] = mini_json::Value::make_num(tx);
-                        p.obj["y"] = mini_json::Value::make_num(ty);
-                        p.obj["z"] = mini_json::Value::make_num(tz);
-                        post_bot(b.id, "/goto", p);
-                        char msg[96];
-                        std::snprintf(msg, sizeof(msg), "Walk-To (%d, %d, %d) dikirim!", tx, ty, tz);
-                        ui.show_toast(ui.coords_hidden_runtime ? "Walk-To 3D dikirim!" : msg);
-                    }
-                }
-            } else if (ui.world3d_selecting && !ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
-                ui.world3d_selecting = false;
-            }
-
-            cam.panX = ui.world3d_pan_x;
-            cam.panY = ui.world3d_pan_y;
-            cam.panZ = ui.world3d_pan_z;
-            cam.followBot = ui.world3d_follow_bot;
-
-            int sMinX = 0, sMinY = 0, sMinZ = 0, sMaxX = 0, sMaxY = 0, sMaxZ = 0;
-            if (ui.world3d_has_sel && snapOk) {
-                sMinX = std::min(ui.world3d_sel_a[0], ui.world3d_sel_b[0]) - w3.originX;
-                sMinY = std::min(ui.world3d_sel_a[1], ui.world3d_sel_b[1]) - w3.originY;
-                sMinZ = std::min(ui.world3d_sel_a[2], ui.world3d_sel_b[2]) - w3.originZ;
-                sMaxX = std::max(ui.world3d_sel_a[0], ui.world3d_sel_b[0]) - w3.originX;
-                sMaxY = std::max(ui.world3d_sel_a[1], ui.world3d_sel_b[1]) - w3.originY;
-                sMaxZ = std::max(ui.world3d_sel_a[2], ui.world3d_sel_b[2]) - w3.originZ;
-            }
-
-            uint32_t texId = g_world3d_renderer.render(
-                w3, cam,
-                static_cast<int>(sz.x), static_cast<int>(sz.y),
-                (hovered && hoverHit.hit) ? &hoverHit : nullptr,
-                ui.world3d_has_sel && snapOk,
-                sMinX, sMinY, sMinZ, sMaxX, sMaxY, sMaxZ,
-                g_theme.accent.x, g_theme.accent.y, g_theme.accent.z,
-                b.username
-            );
-
-            ImDrawList* dl = ImGui::GetWindowDrawList();
-            dl->PushClipRect(p0, p1, true);
-            if (texId != 0) {
-                // Flip V (0,1 -> 1,0) because OpenGL FBO origin is bottom-left
-                dl->AddImage(ImTextureRef(static_cast<ImTextureID>(texId)), p0, p1, ImVec2(0, 1), ImVec2(1, 0));
-            } else {
-                dl->AddRectFilled(p0, p1, IM_COL32(11, 15, 22, 255));
-            }
-            dl->AddRect(p0, p1, IM_COL32(75, 92, 122, 160), 4.0f, 0, 1.2f);
-
-            if (!snapOk || w3.voxels.empty()) {
-                dl->AddText(ImVec2(p0.x + 18, p0.y + 18), IM_COL32(210, 220, 238, 230),
-                    "Menunggu data 3D chunk dari server...");
-            } else {
-                // Factorio-style 3D-projected floating badges (Chests / Farms / Crops)
-                auto draw_pill = [&](ImVec2 pos, const char* txt, ImU32 bg, ImU32 border, ImU32 txtCol) {
-                    ImVec2 ts = ImGui::CalcTextSize(txt);
-                    ImVec2 a(pos.x - ts.x * 0.5f - 7.0f, pos.y - ts.y * 0.5f - 3.5f);
-                    ImVec2 c(pos.x + ts.x * 0.5f + 7.0f, pos.y + ts.y * 0.5f + 3.5f);
-                    dl->AddRectFilled(a, c, bg, 5.0f);
-                    dl->AddRect(a, c, border, 5.0f, 0, 1.2f);
-                    dl->AddText(ImVec2(a.x + 7.0f, a.y + 3.5f), txtCol, txt);
-                };
-
-                if (ui.world3d_show_badges) {
-                    for (const auto& bd : w3.badges) {
-                        ImVec2 sp;
-                        if (g_world3d_renderer.projectToScreen(cam, w3, bd.dx + 0.5f, bd.dy, bd.dz + 0.5f, p0, sz, sp)) {
-                            ImU32 bdr = IM_COL32(245, 158, 11, 220);
-                            if (bd.kind == "machine") bdr = IM_COL32(244, 63, 94, 220);
-                            else if (bd.kind == "crop") bdr = IM_COL32(34, 197, 94, 220);
-                            draw_pill(sp, bd.label.c_str(), IM_COL32(14, 18, 26, 210), bdr, IM_COL32(245, 248, 252, 255));
-                        }
-                    }
-                }
-
-                auto draw_skin_head = [&](ImVec2 topLeft, float iconSz, uint32_t skinTex, int sw, int sh) {
-                    if (!skinTex || sw <= 0 || sh <= 0) return;
-                    ImVec2 br(topLeft.x + iconSz, topLeft.y + iconSz);
-                    float invW = 1.0f / static_cast<float>(sw);
-                    float invH = 1.0f / static_cast<float>(sh);
-                    // Base head face (8,8)-(16,16)
-                    dl->AddImage(ImTextureRef(static_cast<ImTextureID>(skinTex)), topLeft, br,
-                                 ImVec2(8.0f * invW, 8.0f * invH), ImVec2(16.0f * invW, 16.0f * invH));
-                    // Hat/hair 2nd layer overlay (40,8)-(48,16) slightly larger
-                    dl->AddImage(ImTextureRef(static_cast<ImTextureID>(skinTex)),
-                                 ImVec2(topLeft.x - 1.0f, topLeft.y - 1.0f), ImVec2(br.x + 1.0f, br.y + 1.0f),
-                                 ImVec2(40.0f * invW, 8.0f * invH), ImVec2(48.0f * invW, 16.0f * invH));
-                };
-
-                auto draw_player_pill = [&](ImVec2 pos, const std::string& uname, ImU32 bg, ImU32 border, ImU32 txtCol) {
-                    uint32_t sTex = 0; int sw = 0, sh = 0;
-                    bool hasSkin = g_world3d_renderer.getSkinTexture(uname, sTex, sw, sh);
-                    ImVec2 ts = ImGui::CalcTextSize(uname.c_str());
-                    float iconSz = hasSkin ? 16.0f : 0.0f;
-                    float gap = hasSkin ? 5.0f : 0.0f;
-                    float totalW = iconSz + gap + ts.x;
-                    float totalH = std::max(ts.y, iconSz);
-                    ImVec2 a(pos.x - totalW * 0.5f - 6.0f, pos.y - totalH * 0.5f - 3.5f);
-                    ImVec2 c(pos.x + totalW * 0.5f + 6.0f, pos.y + totalH * 0.5f + 3.5f);
-                    dl->AddRectFilled(a, c, bg, 5.0f);
-                    dl->AddRect(a, c, border, 5.0f, 0, 1.2f);
-                    float xCur = a.x + 6.0f;
-                    if (hasSkin) {
-                        draw_skin_head(ImVec2(xCur, a.y + (c.y - a.y - iconSz) * 0.5f), iconSz, sTex, sw, sh);
-                        xCur += iconSz + gap;
-                    }
-                    dl->AddText(ImVec2(xCur, a.y + (c.y - a.y - ts.y) * 0.5f), txtCol, uname.c_str());
-                };
-
-                // Bot nameplate above 3D avatar (with live Minecraft head icon!)
-                {
-                    ImVec2 bsp;
-                    if (g_world3d_renderer.projectToScreen(cam, w3, w3.botX, w3.botY + 2.35f, w3.botZ, p0, sz, bsp)) {
-                        draw_player_pill(bsp, b.username, IM_COL32(12, 17, 26, 225), ImGui::GetColorU32(g_theme.accent), IM_COL32(255, 255, 255, 255));
-                    }
-                }
-
-                // Nearby player nameplates (with live Minecraft head icons!)
-                for (const auto& pl : w3.players) {
-                    ImVec2 psp;
-                    if (g_world3d_renderer.projectToScreen(cam, w3, pl.dx, pl.dy + 2.3f, pl.dz, p0, sz, psp)) {
-                        ImU32 bdr = pl.trusted ? IM_COL32(16, 185, 129, 230) : IM_COL32(239, 68, 68, 230);
-                        draw_player_pill(psp, pl.name, IM_COL32(12, 16, 24, 220), bdr, IM_COL32(248, 250, 252, 255));
-                    }
-                }
-
-                // Top-left Factorio Live Stats HUD + Real-Time Bot Skin Portrait
-                {
-                    uint32_t selfTex = 0; int selfW = 0, selfH = 0;
-                    bool hasSelfSkin = g_world3d_renderer.getSkinTexture(b.username, selfTex, selfW, selfH);
-                    char hud[224];
-                    const char* dimName = (w3.dimension == 1) ? "Nether" : (w3.dimension == 2 ? "End" : "Overworld");
-                    std::snprintf(hud, sizeof(hud), "%s  |  %zu blok 3D  |  Skin: %zu  |  Chest: %d  |  Farm: %d  |  Lava: %d",
-                        dimName, w3.voxels.size(), w3.skins.size(), w3.statChests, w3.statMachines + w3.statCrops, w3.statLava);
-                    ImVec2 ts = ImGui::CalcTextSize(hud);
-                    float headSz = hasSelfSkin ? 24.0f : 0.0f;
-                    float padLeft = hasSelfSkin ? (headSz + 16.0f) : 8.0f;
-                    float boxH = std::max(ts.y + 10.0f, headSz + 10.0f);
-                    ImVec2 ha(p0.x + 10, p0.y + 10);
-                    ImVec2 hb(ha.x + padLeft + ts.x + 10.0f, ha.y + boxH);
-                    dl->AddRectFilled(ha, hb, IM_COL32(12, 16, 24, 215), 6.0f);
-                    dl->AddRect(ha, hb, IM_COL32(82, 100, 130, 165), 6.0f, 0, 1.0f);
-                    if (hasSelfSkin) {
-                        ImVec2 hPos(ha.x + 6.0f, ha.y + (boxH - headSz) * 0.5f);
-                        draw_skin_head(hPos, headSz, selfTex, selfW, selfH);
-                        dl->AddRect(ImVec2(hPos.x - 1, hPos.y - 1), ImVec2(hPos.x + headSz + 1, hPos.y + headSz + 1),
-                                    ImGui::GetColorU32(g_theme.accent), 2.0f, 0, 1.2f);
-                    }
-                    dl->AddText(ImVec2(ha.x + padLeft, ha.y + (boxH - ts.y) * 0.5f), IM_COL32(236, 242, 250, 255), hud);
-                }
-
-                // Top-right Mini Rotating Compass (N/E/S/W)
-                {
-                    ImVec2 cc(p1.x - 32, p0.y + 32);
-                    dl->AddCircleFilled(cc, 22.0f, IM_COL32(12, 16, 24, 205), 24);
-                    dl->AddCircle(cc, 22.0f, IM_COL32(90, 108, 138, 175), 24, 1.2f);
-                    float yr = (isTop2D ? 0.0f : ui.world3d_yaw) * 3.14159265f / 180.0f;
-                    // North (-Z) vector projected in screen plane
-                    float nx = -std::sin(yr) * 14.0f;
-                    float ny = -std::cos(yr) * 14.0f;
-                    dl->AddLine(cc, ImVec2(cc.x + nx, cc.y + ny), IM_COL32(239, 68, 68, 255), 2.2f);
-                    dl->AddLine(cc, ImVec2(cc.x - nx * 0.6f, cc.y - ny * 0.6f), IM_COL32(160, 175, 198, 200), 1.6f);
-                    dl->AddText(ImVec2(cc.x + nx * 1.15f - 4.0f, cc.y + ny * 1.15f - 6.0f), IM_COL32(252, 120, 120, 255), "N");
-                }
-
-                // Hover tooltip
-                if (hovered && hoverHit.hit && !ui.world3d_selecting) {
-                    int hx = w3.originX + hoverHit.dx;
-                    int hy = w3.originY + hoverHit.dy;
-                    int hz = w3.originZ + hoverHit.dz;
-                    if (ui.coords_hidden_runtime) {
-                        ImGui::SetTooltip("%s\nKlik kiri: Walk-To | Shift+Drag: Pilih Area", WorldRenderer3D::materialName(hoverHit.matId));
-                    } else {
-                        ImGui::SetTooltip("%s\nX=%d  Y=%d  Z=%d\nKlik kiri: Walk-To | Shift+Drag: Pilih Area",
-                            WorldRenderer3D::materialName(hoverHit.matId), hx, hy, hz);
-                    }
-                }
-            }
-            dl->PopClipRect();
-
-            // Factorio-style Bottom Selection Action Bar (muncul saat ada area kuning yang diseleksi!)
-            if (ui.world3d_has_sel && snapOk) {
-                int ax = std::min(ui.world3d_sel_a[0], ui.world3d_sel_b[0]);
-                int ay = std::min(ui.world3d_sel_a[1], ui.world3d_sel_b[1]);
-                int az = std::min(ui.world3d_sel_a[2], ui.world3d_sel_b[2]);
-                int bx2 = std::max(ui.world3d_sel_a[0], ui.world3d_sel_b[0]);
-                int by2 = std::max(ui.world3d_sel_a[1], ui.world3d_sel_b[1]);
-                int bz2 = std::max(ui.world3d_sel_a[2], ui.world3d_sel_b[2]);
-                int wx_d = bx2 - ax + 1, wy_d = by2 - ay + 1, wz_d = bz2 - az + 1;
-                int totalBlk = wx_d * wy_d * wz_d;
-
-                ImVec2 barPos(p0.x + 12.0f, p1.y - 44.0f);
-                ImGui::SetCursorScreenPos(barPos);
-                ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.06f, 0.08f, 0.12f, 0.94f));
-                ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.98f, 0.82f, 0.18f, 0.90f));
-                ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 7.0f);
-                if (ImGui::BeginChild("##w3selbar", ImVec2(std::min(sz.x - 24.0f, 640.0f), 34.0f), ImGuiChildFlags_Borders)) {
-                    ImGui::SetCursorPos(ImVec2(10, 8));
-                    ImGui::TextColored(ImVec4(1.0f, 0.88f, 0.28f, 1.0f), "%d blok (%dx%dx%d)", totalBlk, wx_d, wy_d, wz_d);
-                    ImGui::SameLine(0, 12);
-                    ImGui::SetCursorPosY(4);
-                    if (SubtleButton("Walk-To##w3sw")) {
-                        auto p = mini_json::Value::make_obj();
-                        p.obj["x"] = mini_json::Value::make_num((ax + bx2) / 2);
-                        p.obj["y"] = mini_json::Value::make_num(by2 + 1);
-                        p.obj["z"] = mini_json::Value::make_num((az + bz2) / 2);
-                        post_bot(b.id, "/goto", p);
-                        ui.show_toast("Walk-To ke pusat area!");
-                    }
-                    ImGui::SameLine(0, 6);
-                    if (SubtleButton("Set Quarry##w3sq")) {
-                        ui.quarry_mode = 1;
-                        ui.quarry_x1 = ax; ui.quarry_y1 = ay; ui.quarry_z1 = az;
-                        ui.quarry_x2 = bx2; ui.quarry_y2 = by2; ui.quarry_z2 = bz2;
-                        ui.show_toast("Koordinat Quarry diisi dari seleksi 3D!");
-                    }
-                    ImGui::SameLine(0, 6);
-                    if (SubtleButton("Set Origin##w3so")) {
-                        ui.schem_orig_x = ax; ui.schem_orig_y = ay; ui.schem_orig_z = az;
-                        ui.show_toast("Origin Schematic diisi dari seleksi 3D!");
-                    }
-                    if (totalBlk == 1) {
-                        ImGui::SameLine(0, 6);
-                        if (SubtleButton("Break##w3sb")) {
-                            auto p = mini_json::Value::make_obj();
-                            p.obj["x"] = mini_json::Value::make_num(ax);
-                            p.obj["y"] = mini_json::Value::make_num(ay);
-                            p.obj["z"] = mini_json::Value::make_num(az);
-                            post_bot(b.id, "/break", p);
-                            ui.show_toast("Memecah blok terpilih...");
-                        }
-                    }
-                    ImGui::SameLine(0, 6);
-                    if (SubtleButton("Esc: Batal##w3sx")) {
+                    ImGui::TableNextRow();
+                    ImGui::TableNextColumn();
+                    if (SubtleButton("< 90°##w3rl", ImVec2(-1, 28))) { ui.world3d_yaw = std::fmod(ui.world3d_yaw - 90.0f + 360.0f, 360.0f); }
+                    ImGui::TableNextColumn();
+                    if (SubtleButton("90° >##w3rr", ImVec2(-1, 28))) { ui.world3d_yaw = std::fmod(ui.world3d_yaw + 90.0f, 360.0f); }
+                } else {
+                    ImGui::TableNextRow();
+                    ImGui::TableNextColumn();
+                    if (SubtleButton("Reset##w3rst2", ImVec2(-1, 28))) {
+                        ui.world3d_zoom = 38.0f;
+                        ui.world3d_pan_x = 0.0f; ui.world3d_pan_y = 0.0f; ui.world3d_pan_z = 0.0f;
+                        ui.world3d_follow_bot = true;
                         ui.world3d_has_sel = false;
-                        ui.world3d_selecting = false;
                     }
-                }
-                ImGui::EndChild();
-                ImGui::PopStyleVar();
-                ImGui::PopStyleColor(2);
-            }
-
-            // On-Screen Floating Camera Control Pad (pojok kanan-bawah: bisa klik/tahan untuk maju/mundur/geser/zoom/tilt!)
-            if (sz.x > 340.0f && sz.y > 220.0f) {
-                float padW = 204.0f, padH = isTop2D ? 96.0f : 122.0f;
-                ImVec2 padPos(p1.x - padW - 10.0f, p1.y - padH - 10.0f);
-                ImGui::SetCursorScreenPos(padPos);
-                ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.05f, 0.07f, 0.11f, 0.88f));
-                ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.32f, 0.40f, 0.54f, 0.72f));
-                ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 8.0f);
-                if (ImGui::BeginChild("##w3campad", ImVec2(padW, padH), ImGuiChildFlags_Borders, ImGuiWindowFlags_NoScrollbar)) {
-                    float dt = std::clamp(io.DeltaTime, 0.004f, 0.05f);
-                    float step = (isFree3D ? 15.0f : std::max(14.0f, ui.world3d_zoom * 0.95f)) * dt;
-                    auto hold_btn = [&](const char* lbl, float w) -> bool {
-                        ImGui::Button(lbl, ImVec2(w, 22));
-                        return ImGui::IsItemActive();
-                    };
-
-                    ImGui::SetCursorPos(ImVec2(8, 7));
-                    if (hold_btn("Maju (W)##cw", 90)) move_camera_dir(step, 0, 0);
-                    ImGui::SameLine(0, 6);
-                    if (hold_btn("Naik##cu", isFree3D ? 88.0f : 42.0f)) move_camera_dir(0, 0, step * (isFree3D ? 0.85f : 0.6f));
-                    if (!isFree3D) {
-                        ImGui::SameLine(0, 4);
-                        if (hold_btn("Z+##czi", 42)) ui.world3d_zoom = std::clamp(ui.world3d_zoom * (1.0f - 1.4f * dt), 3.0f, 180.0f);
-                    }
-
-                    ImGui::SetCursorPos(ImVec2(8, 33));
-                    if (hold_btn("Kiri##cl", 43)) move_camera_dir(0, -step, 0);
-                    ImGui::SameLine(0, 4);
-                    if (hold_btn("Kanan##cr", 43)) move_camera_dir(0, step, 0);
-                    ImGui::SameLine(0, 6);
-                    if (hold_btn("Turun##cd", isFree3D ? 88.0f : 42.0f)) move_camera_dir(0, 0, -step * (isFree3D ? 0.85f : 0.6f));
-                    if (!isFree3D) {
-                        ImGui::SameLine(0, 4);
-                        if (hold_btn("Z-##czo", 42)) ui.world3d_zoom = std::clamp(ui.world3d_zoom * (1.0f + 1.4f * dt), 3.0f, 180.0f);
-                    }
-
-                    ImGui::SetCursorPos(ImVec2(8, 59));
-                    if (hold_btn("Mundur (S)##cs", 90)) move_camera_dir(-step, 0, 0);
-                    ImGui::SameLine(0, 6);
-                    if (ImGui::Button("Bot (F)##cf", ImVec2(88, 22))) {
+                    ImGui::TableNextColumn();
+                    if (SubtleButton("Center##w3ctr", ImVec2(-1, 28))) {
                         ui.world3d_follow_bot = true;
                         ui.world3d_pan_x = 0.0f; ui.world3d_pan_y = 0.0f; ui.world3d_pan_z = 0.0f;
                     }
-
-                    if (!isTop2D) {
-                        ImGui::SetCursorPos(ImVec2(8, 88));
-                        ImGui::SetNextItemWidth(188);
-                        ImGui::SliderFloat("##w3tilt", &ui.world3d_pitch, isFree3D ? -85.0f : 12.0f, isFree3D ? 85.0f : 89.0f, "Tilt %.0f°");
-                    }
                 }
-                ImGui::EndChild();
-                ImGui::PopStyleVar();
-                ImGui::PopStyleColor(2);
+                ImGui::EndTable();
+            }
+
+            ImGui::Spacing();
+            ImGui::TextColored(g_theme.text_muted, "Render Radius");
+            const char* r3_opts[] = { "R=32", "R=64", "R=96", "R=128", "R=160" };
+            ImGui::SetNextItemWidth(-1);
+            ImGui::Combo("##w3rad", &ui.world3d_radius_idx, r3_opts, 5);
+
+            ImGui::Spacing();
+            ImGui::Separator();
+            ImGui::Spacing();
+
+            // Display Toggles
+            float rx = ImGui::GetWindowContentRegionMax().x - 42.0f;
+            auto dr_toggle = [&](const char* lbl, const char* id, bool* v) -> bool {
+                ImGui::AlignTextToFramePadding();
+                ImGui::Text("%s", lbl);
+                ImGui::SameLine(rx);
+                return ToggleSwitch(id, v);
+            };
+            if (dr_toggle("Follow Bot", "##w3fol", &ui.world3d_follow_bot) && ui.world3d_follow_bot) {
+                ui.world3d_pan_x = 0.0f; ui.world3d_pan_y = 0.0f; ui.world3d_pan_z = 0.0f;
+            }
+            dr_toggle("Badges", "##w3bdg", &ui.world3d_show_badges);
+            dr_toggle("Grid", "##w3grd", &ui.world3d_show_grid);
+            if (dr_toggle("Cut Y", "##w3cut", &ui.world3d_cut_enabled) && ui.world3d_cut_enabled && w3.valid) {
+                ui.world3d_cut_y = w3.originY + 12;
+            }
+            if (ui.world3d_cut_enabled) {
+                ImGui::Spacing();
+                if (ImGui::BeginTable("##w3cut_row", 3, ImGuiTableFlags_SizingStretchProp)) {
+                    ImGui::TableSetupColumn("##cm", ImGuiTableColumnFlags_WidthFixed, 34.0f);
+                    ImGui::TableSetupColumn("##cv", ImGuiTableColumnFlags_WidthStretch, 1.0f);
+                    ImGui::TableSetupColumn("##cp", ImGuiTableColumnFlags_WidthFixed, 34.0f);
+                    ImGui::TableNextRow();
+                    ImGui::TableNextColumn(); if (SubtleButton("-##w3cm", ImVec2(-1, 28))) ui.world3d_cut_y -= 2;
+                    ImGui::TableNextColumn(); ImGui::SetNextItemWidth(-1); ImGui::InputInt("##w3cy", &ui.world3d_cut_y, 0, 0);
+                    ImGui::TableNextColumn(); if (SubtleButton("+##w3cp", ImVec2(-1, 28))) ui.world3d_cut_y += 2;
+                    ImGui::EndTable();
+                }
             }
         }
+        ImGui::EndChild();
+        ImGui::PopStyleVar(3);
+        ImGui::PopStyleColor(2);
+    }
+
+    // Bottom Selection Action Bar (shown only when a box is selected via Shift+Drag)
+    if (ui.world3d_has_sel && snapOk) {
+        int ax = std::min(ui.world3d_sel_a[0], ui.world3d_sel_b[0]);
+        int ay = std::min(ui.world3d_sel_a[1], ui.world3d_sel_b[1]);
+        int az = std::min(ui.world3d_sel_a[2], ui.world3d_sel_b[2]);
+        int bx2 = std::max(ui.world3d_sel_a[0], ui.world3d_sel_b[0]);
+        int by2 = std::max(ui.world3d_sel_a[1], ui.world3d_sel_b[1]);
+        int bz2 = std::max(ui.world3d_sel_a[2], ui.world3d_sel_b[2]);
+        int wx_d = bx2 - ax + 1, wy_d = by2 - ay + 1, wz_d = bz2 - az + 1;
+        int totalBlk = wx_d * wy_d * wz_d;
+
+        ImVec2 barPos(p0.x + 12.0f, p1.y - 46.0f);
+        ImGui::SetCursorScreenPos(barPos);
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.06f, 0.08f, 0.12f, 0.94f));
+        ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.98f, 0.82f, 0.18f, 0.90f));
+        ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 7.0f);
+        if (ImGui::BeginChild("##w3selbar", ImVec2(std::min(sz.x - 24.0f, 640.0f), 36.0f), ImGuiChildFlags_Borders)) {
+            ImGui::SetCursorPos(ImVec2(10, 9));
+            ImGui::TextColored(ImVec4(1.0f, 0.88f, 0.28f, 1.0f), "%d blocks (%dx%dx%d)", totalBlk, wx_d, wy_d, wz_d);
+            ImGui::SameLine(0, 12);
+            ImGui::SetCursorPosY(4);
+            if (SubtleButton("Walk-To##w3sw", ImVec2(82, 26))) {
+                auto p = mini_json::Value::make_obj();
+                p.obj["x"] = mini_json::Value::make_num((ax + bx2) / 2);
+                p.obj["y"] = mini_json::Value::make_num(by2 + 1);
+                p.obj["z"] = mini_json::Value::make_num((az + bz2) / 2);
+                post_bot(b.id, "/goto", p);
+                ui.show_toast("Walking to selection");
+            }
+            ImGui::SameLine(0, 6);
+            if (SubtleButton("Set Quarry##w3sq", ImVec2(92, 26))) {
+                ui.quarry_mode = 1;
+                ui.quarry_x1 = ax; ui.quarry_y1 = ay; ui.quarry_z1 = az;
+                ui.quarry_x2 = bx2; ui.quarry_y2 = by2; ui.quarry_z2 = bz2;
+                ui.show_toast("Quarry bounds set");
+            }
+            ImGui::SameLine(0, 6);
+            if (SubtleButton("Set Origin##w3so", ImVec2(88, 26))) {
+                ui.schem_orig_x = ax; ui.schem_orig_y = ay; ui.schem_orig_z = az;
+                ui.show_toast("Schematic origin set");
+            }
+            if (totalBlk == 1) {
+                ImGui::SameLine(0, 6);
+                if (SubtleButton("Break##w3sb", ImVec2(68, 26))) {
+                    auto p = mini_json::Value::make_obj();
+                    p.obj["x"] = mini_json::Value::make_num(ax);
+                    p.obj["y"] = mini_json::Value::make_num(ay);
+                    p.obj["z"] = mini_json::Value::make_num(az);
+                    post_bot(b.id, "/break", p);
+                    ui.show_toast("Breaking block...");
+                }
+            }
+            ImGui::SameLine(0, 6);
+            if (SubtleButton("Cancel##w3sx", ImVec2(68, 26))) {
+                ui.world3d_has_sel = false;
+                ui.world3d_selecting = false;
+            }
+        }
+        ImGui::EndChild();
+        ImGui::PopStyleVar();
+        ImGui::PopStyleColor(2);
     }
 }
 
@@ -1358,22 +1367,20 @@ static void render_sign_and_form_banner(UiState& ui, const BotSnapshot& b) {
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14, 12));
         if (ImGui::BeginChild("##sign_editor_banner", ImVec2(0, 218), ImGuiChildFlags_Borders)) {
             ImGui::TextColored(ImVec4(0.98f, 0.80f, 0.42f, 1.0f),
-                               "SIGN INPUT TERBUKA  (%d, %d, %d)%s",
+                               "SIGN INPUT  (%d, %d, %d)%s",
                                b.signEditor.x, b.signEditor.y, b.signEditor.z,
-                               b.signEditor.isFront ? "" : " [Belakang]");
-            ImGui::SameLine();
-            ImGui::TextColored(g_theme.text_muted, "  —  Ketik lalu tekan Enter untuk kirim ke server");
+                               b.signEditor.isFront ? "" : " [Back]");
             ImGui::Spacing();
 
             bool submit_now = false;
             float avail_w = ImGui::GetContentRegionAvail().x;
             for (int i = 0; i < 4; ++i) {
                 char lbl[32];
-                std::snprintf(lbl, sizeof(lbl), i == focus_idx ? "Baris %d *" : "Baris %d", i + 1);
+                std::snprintf(lbl, sizeof(lbl), i == focus_idx ? "Line %d *" : "Line %d", i + 1);
                 ImGui::AlignTextToFramePadding();
                 ImGui::TextColored(i == focus_idx ? ImVec4(0.98f, 0.80f, 0.42f, 1.0f) : g_theme.text_muted, "%s", lbl);
-                ImGui::SameLine(80.0f);
-                ImGui::SetNextItemWidth(std::max(180.0f, avail_w - 84.0f));
+                ImGui::SameLine(72.0f);
+                ImGui::SetNextItemWidth(std::max(180.0f, avail_w - 76.0f));
                 if (i == focus_idx && ui.sign_focus_line0) {
                     ImGui::SetKeyboardFocusHere();
                     ui.sign_focus_line0 = false;
@@ -1386,22 +1393,27 @@ static void render_sign_and_form_banner(UiState& ui, const BotSnapshot& b) {
                 }
             }
             ImGui::Spacing();
-            if (AccentButton("Kirim Sign (Enter)", ImVec2(170, 30)) || submit_now) {
-                auto p = mini_json::Value::make_obj();
-                auto arr = mini_json::Value::make_arr();
-                for (int i = 0; i < 4; ++i) {
-                    arr.arr.push_back(mini_json::Value::make_str(ui.sign_lines_buf[i]));
+            if (ImGui::BeginTable("##sign_btns", 2, ImGuiTableFlags_SizingStretchSame)) {
+                ImGui::TableNextRow();
+                ImGui::TableNextColumn();
+                if (AccentButton("Submit Sign", ImVec2(-1, 30)) || submit_now) {
+                    auto p = mini_json::Value::make_obj();
+                    auto arr = mini_json::Value::make_arr();
+                    for (int i = 0; i < 4; ++i) {
+                        arr.arr.push_back(mini_json::Value::make_str(ui.sign_lines_buf[i]));
+                    }
+                    p.obj["lines"] = std::move(arr);
+                    post_bot(b.id, "/sign", p);
+                    ui.show_toast("Sign submitted");
                 }
-                p.obj["lines"] = std::move(arr);
-                post_bot(b.id, "/sign", p);
-                ui.show_toast("Sign dikirim ke server...");
-            }
-            ImGui::SameLine(0, 8);
-            if (SubtleButton("Batal Sign", ImVec2(110, 30))) {
-                auto p = mini_json::Value::make_obj();
-                p.obj["cancel"] = mini_json::Value::make_bool(true);
-                post_bot(b.id, "/sign", p);
-                ui.show_toast("Sign dibatalkan");
+                ImGui::TableNextColumn();
+                if (SubtleButton("Cancel", ImVec2(-1, 30))) {
+                    auto p = mini_json::Value::make_obj();
+                    p.obj["cancel"] = mini_json::Value::make_bool(true);
+                    post_bot(b.id, "/sign", p);
+                    ui.show_toast("Sign cancelled");
+                }
+                ImGui::EndTable();
             }
         }
         ImGui::EndChild();
@@ -1436,7 +1448,7 @@ static void render_sign_and_form_banner(UiState& ui, const BotSnapshot& b) {
         float est_h = 110.0f + static_cast<float>(b.modalForm.elements.size() + b.modalForm.buttons.size()) * 34.0f;
         est_h = std::clamp(est_h, 130.0f, 320.0f);
         if (ImGui::BeginChild("##modal_form_banner", ImVec2(0, est_h), ImGuiChildFlags_Borders)) {
-            ImGui::TextColored(g_theme.accent, "FORM SERVER: %s",
+            ImGui::TextColored(g_theme.accent, "SERVER FORM: %s",
                                b.modalForm.title.empty() ? "Input Form" : b.modalForm.title.c_str());
             if (!b.modalForm.content.empty()) {
                 ImGui::TextWrapped("%s", b.modalForm.content.c_str());
@@ -1451,12 +1463,12 @@ static void render_sign_and_form_banner(UiState& ui, const BotSnapshot& b) {
                         auto p = mini_json::Value::make_obj();
                         p.obj["response"] = mini_json::Value::make_num(btn.index);
                         post_bot(b.id, "/form", p);
-                        ui.show_toast("Pilihan form dikirim");
+                        ui.show_toast("Form option sent");
                     }
                 }
             } else if (b.modalForm.type == "modal") {
-                std::string b1 = b.modalForm.buttons.size() > 0 ? b.modalForm.buttons[0].text : "Ya";
-                std::string b2 = b.modalForm.buttons.size() > 1 ? b.modalForm.buttons[1].text : "Tidak";
+                std::string b1 = b.modalForm.buttons.size() > 0 ? b.modalForm.buttons[0].text : "Yes";
+                std::string b2 = b.modalForm.buttons.size() > 1 ? b.modalForm.buttons[1].text : "No";
                 if (AccentButton((b1 + "##mfyes").c_str(), ImVec2(140, 30))) {
                     auto p = mini_json::Value::make_obj();
                     p.obj["response"] = mini_json::Value::make_bool(true);
@@ -1511,7 +1523,7 @@ static void render_sign_and_form_banner(UiState& ui, const BotSnapshot& b) {
                     }
                 }
                 ImGui::Spacing();
-                if (AccentButton("Kirim Form (Enter)", ImVec2(170, 30)) || submit_form) {
+                if (AccentButton("Submit Form", ImVec2(140, 30)) || submit_form) {
                     auto p = mini_json::Value::make_obj();
                     auto arr = mini_json::Value::make_arr();
                     for (size_t i = 0; i < b.modalForm.elements.size(); ++i) {
@@ -1524,15 +1536,15 @@ static void render_sign_and_form_banner(UiState& ui, const BotSnapshot& b) {
                     }
                     p.obj["response"] = std::move(arr);
                     post_bot(b.id, "/form", p);
-                    ui.show_toast("Form dikirim ke server...");
+                    ui.show_toast("Form submitted");
                 }
                 ImGui::SameLine(0, 8);
             }
-            if (SubtleButton("Tutup Form##mfcancel", ImVec2(110, 30))) {
+            if (SubtleButton("Close##mfcancel", ImVec2(110, 30))) {
                 auto p = mini_json::Value::make_obj();
                 p.obj["cancel"] = mini_json::Value::make_bool(true);
                 post_bot(b.id, "/form", p);
-                ui.show_toast("Form dibatalkan");
+                ui.show_toast("Form closed");
             }
         }
         ImGui::EndChild();
@@ -1594,7 +1606,7 @@ static void render_subtab_inventory(UiState& ui, const BotSnapshot& b) {
         }
         if (cont == "offhand") return "Offhand";
         if (cont == "container") return "Container #" + std::to_string(idx + 1);
-        return (idx < 9) ? ("Hotbar #" + std::to_string(idx + 1)) : ("Tas #" + std::to_string(idx + 1));
+        return (idx < 9) ? ("Hotbar #" + std::to_string(idx + 1)) : ("Bag #" + std::to_string(idx + 1));
     };
 
     auto handle_right_click_quick = [&](const std::string& cont, int idx, const InvSlot& sl) {
@@ -1603,39 +1615,35 @@ static void render_subtab_inventory(UiState& ui, const BotSnapshot& b) {
             int dst = find_empty_inv_slot();
             if (dst >= 0) {
                 send_swap("container", idx, "hotbar_and_inventory", dst);
-                ui.show_toast("Ambil cepat ke Tas!");
+                ui.show_toast("Moved to inventory");
             } else {
-                ui.show_toast("Tas penuh!");
+                ui.show_toast("Inventory full");
             }
         } else if (cont == "armor" || cont == "offhand") {
             int dst = find_empty_inv_slot();
             if (dst >= 0) {
                 send_swap(cont, idx, "hotbar_and_inventory", dst);
-                ui.show_toast(cont == "armor" ? "Lepas armor ke Tas!" : "Pindah offhand ke Tas!");
+                ui.show_toast(cont == "armor" ? "Armor unequipped" : "Moved from offhand");
             } else {
-                ui.show_toast("Tas penuh!");
+                ui.show_toast("Inventory full");
             }
         } else {
-            // Inventory / Hotbar right-click:
-            // 1) Jika container terbuka -> pindah cepat ke container
-            // 2) Jika item armor -> pasang cepat ke slot armor
-            // 3) Selain itu -> pindah cepat ke offhand
             if (b.containerOpen) {
                 int dst = find_empty_container_slot();
                 if (dst >= 0) {
                     send_swap("hotbar_and_inventory", idx, "container", dst);
-                    ui.show_toast("Pindah cepat ke Container!");
+                    ui.show_toast("Moved to container");
                 } else {
-                    ui.show_toast("Container penuh!");
+                    ui.show_toast("Container full");
                 }
             } else {
                 int aSlot = armor_slot_for_item(sl.name);
                 if (aSlot >= 0) {
                     send_swap("hotbar_and_inventory", idx, "armor", aSlot);
-                    ui.show_toast("Pasang armor!");
+                    ui.show_toast("Armor equipped");
                 } else {
                     send_swap("hotbar_and_inventory", idx, "offhand", 0);
-                    ui.show_toast("Pindah ke Offhand!");
+                    ui.show_toast("Moved to offhand");
                 }
             }
         }
@@ -1645,7 +1653,6 @@ static void render_subtab_inventory(UiState& ui, const BotSnapshot& b) {
         bool is_move_src = (ui.swap_selecting_dst && ui.swap_has_src && ui.swap_src_container == cont && ui.swap_src_slot == idx);
         bool clicked = draw_inventory_slot_box(ui, id, sl, sz, extra_hl || is_move_src, empty_label);
 
-        // Drag source (item non-kosong dari Tas / Hotbar / Armor / Offhand / Container)
         if (!sl.empty && ImGui::BeginDragDropSource(ImGuiDragDropFlags_SourceAllowNullID)) {
             DragSlotPayload pl{};
             std::snprintf(pl.container, sizeof(pl.container), "%s", cont.c_str());
@@ -1656,11 +1663,10 @@ static void render_subtab_inventory(UiState& ui, const BotSnapshot& b) {
                 ImGui::Image(ImTextureRef(static_cast<ImTextureID>(tex->gl_id)), ImVec2(24, 24));
                 ImGui::SameLine(0, 6);
             }
-            ImGui::Text("Pindah: %s x%d", sl.displayName.empty() ? sl.name.c_str() : sl.displayName.c_str(), sl.count);
+            ImGui::Text("%s x%d", sl.displayName.empty() ? sl.name.c_str() : sl.displayName.c_str(), sl.count);
             ImGui::EndDragDropSource();
         }
 
-        // Drop target (bisa drop ke SEMUA slot: Tas / Hotbar / Armor / Offhand / Container)
         if (ImGui::BeginDragDropTarget()) {
             if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload("ISANC_INV_SLOT")) {
                 if (payload->DataSize == static_cast<int>(sizeof(DragSlotPayload))) {
@@ -1668,20 +1674,18 @@ static void render_subtab_inventory(UiState& ui, const BotSnapshot& b) {
                     std::string sCont(src->container);
                     if (!(sCont == cont && src->slot == idx)) {
                         send_swap(sCont, src->slot, cont, idx);
-                        ui.show_toast(("Pindah " + slot_human_label(sCont, src->slot) + " -> " + slot_human_label(cont, idx)).c_str());
+                        ui.show_toast(("Moved " + slot_human_label(sCont, src->slot) + " -> " + slot_human_label(cont, idx)).c_str());
                     }
                 }
             }
             ImGui::EndDragDropTarget();
         }
 
-        // Right-Click = Quick-Move (Tas <-> Container, Equip/Unequip Armor, Swap Offhand)
         if (ImGui::IsItemClicked(ImGuiMouseButton_Right)) {
             handle_right_click_quick(cont, idx, sl);
             return;
         }
 
-        // Left-Click handling
         if (clicked) {
             if (ui.swap_selecting_dst) {
                 if (!ui.swap_has_src) {
@@ -1693,7 +1697,7 @@ static void render_subtab_inventory(UiState& ui, const BotSnapshot& b) {
                 } else {
                     if (!(cont == ui.swap_src_container && idx == ui.swap_src_slot)) {
                         send_swap(ui.swap_src_container, ui.swap_src_slot, cont, idx);
-                        ui.show_toast(("Pindah " + slot_human_label(ui.swap_src_container, ui.swap_src_slot) + " -> " + slot_human_label(cont, idx)).c_str());
+                        ui.show_toast(("Moved " + slot_human_label(ui.swap_src_container, ui.swap_src_slot) + " -> " + slot_human_label(cont, idx)).c_str());
                     }
                     ui.swap_has_src = false;
                 }
@@ -1703,12 +1707,10 @@ static void render_subtab_inventory(UiState& ui, const BotSnapshot& b) {
                     p.obj["slot"] = mini_json::Value::make_num(idx);
                     post_bot(b.id, "/hotbar", p);
                 } else if (cont == "container") {
-                    // Klik kiri biasa di container = klik menu GUI (/shop, /order, /ah, dll)
                     auto p = mini_json::Value::make_obj();
                     p.obj["slot"] = mini_json::Value::make_num(idx);
                     post_bot(b.id, "/container/click", p);
                 } else {
-                    // Klik kiri di Tas / Armor / Offhand otomatis mulai 2-click move biar praktis!
                     if (!sl.empty) {
                         ui.swap_selecting_dst = true;
                         ui.swap_has_src = true;
@@ -1725,36 +1727,32 @@ static void render_subtab_inventory(UiState& ui, const BotSnapshot& b) {
         ui.swap_has_src = false;
     }
 
-    if (BeginCard("##inv_card", FA_BOX "  Inventory, Armor & Offhand", ImVec2(0, 0))) {
-        if (AccentButton("Jual (/sell)")) {
+    if (BeginCard("##inv_card", FA_BOX "  Inventory", ImVec2(0, 0))) {
+        if (AccentButton("Sell (/sell)", ImVec2(130, 30))) {
             post_bot(b.id, "/sell");
-            ui.show_toast("/sell dikirim");
+            ui.show_toast("/sell sent");
         }
-        ImGui::SameLine(0, 10);
+        ImGui::SameLine(0, 8);
         if (ui.swap_selecting_dst) {
-            if (AccentButton("Selesai Pindah (Esc)")) {
+            if (AccentButton("Done (Esc)", ImVec2(130, 30))) {
                 ui.swap_selecting_dst = false;
                 ui.swap_has_src = false;
             }
-            ImGui::SameLine(0, 8);
             if (ui.swap_has_src) {
-                ImGui::TextColored(g_theme.warning, "Sumber: %s  ->  klik slot tujuan (Tas / Armor / Offhand / Container)...",
+                ImGui::SameLine(0, 10);
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextColored(g_theme.warning, "From: %s",
                                    slot_human_label(ui.swap_src_container, ui.swap_src_slot).c_str());
-            } else {
-                ImGui::TextColored(g_theme.warning, "Klik item sumber yang mau dipindah...");
             }
         } else {
-            if (SubtleButton("Mode Pindah / Swap")) {
+            if (SubtleButton("Move / Swap", ImVec2(130, 30))) {
                 ui.swap_selecting_dst = true;
                 ui.swap_has_src = false;
             }
-            ImGui::SameLine(0, 10);
-            ImGui::TextColored(g_theme.text_muted, "Drag & Drop = Pindah bebas  |  Klik Kanan = Quick-Move / Armor / Offhand");
         }
 
         float cell_w = std::max(68.0f, (ImGui::GetContentRegionAvail().x - 48.0f) / 9.0f);
 
-        // Equipment row: 4 Armor Slots (Helm, Chest, Legs, Boots) + Offhand Slot
         ImGui::Spacing();
         ImGui::TextColored(g_theme.text_muted, "Armor & Offhand");
         static const char* kArmorLabels[4] = { "Helm", "Chest", "Legs", "Boots" };
@@ -1780,7 +1778,7 @@ static void render_subtab_inventory(UiState& ui, const BotSnapshot& b) {
         }
 
         ImGui::Spacing();
-        ImGui::TextColored(g_theme.text_muted, "Tas");
+        ImGui::TextColored(g_theme.text_muted, "Storage");
         for (size_t i = 9; i < 36; ++i) {
             if ((i - 9) % 9 != 0) ImGui::SameLine(0, 5);
             InvSlot sl = (i < b.inventory.size()) ? b.inventory[i] : InvSlot{};
@@ -1793,32 +1791,40 @@ static void render_subtab_inventory(UiState& ui, const BotSnapshot& b) {
 
     ImGui::Spacing();
 
-    // Container / Chest GUI langsung di bawah Inventory (bisa Drag & Drop / Quick-Move / 2-Klik dari & ke Inventory/Armor/Offhand!)
-    if (BeginCard("##chest_ctrl", FA_BOX "  Container / Chest GUI", ImVec2(0, 0))) {
+    if (BeginCard("##chest_ctrl", FA_BOX "  Container", ImVec2(0, 0))) {
         if (!b.containerOpen) {
-            if (AccentButton("Buka Chest / Block di Depan", ImVec2(210, 30))) {
-                post_bot(b.id, "/container/open");
-                ui.show_toast("Mencoba buka chest di depan...");
-            }
-            ImGui::SameLine(0, 12);
-            ImGui::SetNextItemWidth(92); ImGui::InputInt("X##cx", &ui.chest_x, 0, 0); ImGui::SameLine(0, 6);
-            ImGui::SetNextItemWidth(92); ImGui::InputInt("Y##cy", &ui.chest_y, 0, 0); ImGui::SameLine(0, 6);
-            ImGui::SetNextItemWidth(92); ImGui::InputInt("Z##cz", &ui.chest_z, 0, 0); ImGui::SameLine(0, 8);
-            if (SubtleButton("Buka Koordinat", ImVec2(132, 30))) {
-                auto p = mini_json::Value::make_obj();
-                p.obj["x"] = mini_json::Value::make_num(ui.chest_x);
-                p.obj["y"] = mini_json::Value::make_num(ui.chest_y);
-                p.obj["z"] = mini_json::Value::make_num(ui.chest_z);
-                post_bot(b.id, "/container/open", p);
+            if (ImGui::BeginTable("##chest_open_row", 5, ImGuiTableFlags_SizingStretchProp)) {
+                ImGui::TableSetupColumn("##co1", ImGuiTableColumnFlags_WidthStretch, 0.28f);
+                ImGui::TableSetupColumn("##co2", ImGuiTableColumnFlags_WidthStretch, 0.16f);
+                ImGui::TableSetupColumn("##co3", ImGuiTableColumnFlags_WidthStretch, 0.16f);
+                ImGui::TableSetupColumn("##co4", ImGuiTableColumnFlags_WidthStretch, 0.16f);
+                ImGui::TableSetupColumn("##co5", ImGuiTableColumnFlags_WidthStretch, 0.24f);
+                ImGui::TableNextRow();
+                ImGui::TableNextColumn();
+                if (AccentButton("Open Facing", ImVec2(-1, 30))) {
+                    post_bot(b.id, "/container/open");
+                    ui.show_toast("Opening container...");
+                }
+                ImGui::TableNextColumn(); ImGui::SetNextItemWidth(-1); ImGui::InputInt("##cx", &ui.chest_x, 0, 0);
+                ImGui::TableNextColumn(); ImGui::SetNextItemWidth(-1); ImGui::InputInt("##cy", &ui.chest_y, 0, 0);
+                ImGui::TableNextColumn(); ImGui::SetNextItemWidth(-1); ImGui::InputInt("##cz", &ui.chest_z, 0, 0);
+                ImGui::TableNextColumn();
+                if (SubtleButton("Open Coords", ImVec2(-1, 30))) {
+                    auto p = mini_json::Value::make_obj();
+                    p.obj["x"] = mini_json::Value::make_num(ui.chest_x);
+                    p.obj["y"] = mini_json::Value::make_num(ui.chest_y);
+                    p.obj["z"] = mini_json::Value::make_num(ui.chest_z);
+                    post_bot(b.id, "/container/open", p);
+                }
+                ImGui::EndTable();
             }
         } else {
-            ImGui::TextColored(g_theme.online, "Container terbuka: %s (%zu slot)",
-                               b.containerType.empty() ? "chest" : b.containerType.c_str(),
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextColored(g_theme.online, "%s (%zu slots)",
+                               b.containerType.empty() ? "Container" : b.containerType.c_str(),
                                b.containerSlots.size());
-            ImGui::SameLine();
-            if (SubtleButton("Tutup Container")) post_bot(b.id, "/container/close");
-            ImGui::SameLine(0, 10);
-            ImGui::TextColored(g_theme.text_muted, "Klik Kiri = Klik Menu  |  Drag/Klik Kanan = Pindah Item");
+            ImGui::SameLine(0, 12);
+            if (SubtleButton("Close Container", ImVec2(140, 28))) post_bot(b.id, "/container/close");
             ImGui::Spacing();
 
             float cell_w = std::max(68.0f, (ImGui::GetContentRegionAvail().x - 48.0f) / 9.0f);
@@ -1857,7 +1863,7 @@ static void render_subtab_players(UiState& ui, const BotSnapshot& b) {
         auto p = mini_json::Value::make_obj();
         p.obj["username"] = mini_json::Value::make_str(nm);
         g_backend.post_async("/api/friends", p);
-        ui.show_toast((nm + " ditambahkan ke List Teman (bebas notif)!").c_str());
+        ui.show_toast((nm + " added to Friends").c_str());
     };
 
     auto remove_friend_now = [&](size_t idx) {
@@ -1865,7 +1871,7 @@ static void render_subtab_players(UiState& ui, const BotSnapshot& b) {
         std::string nm = ui.safety_edit.whitelist[idx];
         ui.safety_edit.whitelist.erase(ui.safety_edit.whitelist.begin() + static_cast<long>(idx));
         g_backend.del_async("/api/friends/" + nm);
-        ui.show_toast((nm + " dihapus dari List Teman").c_str());
+        ui.show_toast((nm + " removed from Friends").c_str());
     };
 
     auto is_in_friends = [&](const std::string& name) -> bool {
@@ -1883,9 +1889,9 @@ static void render_subtab_players(UiState& ui, const BotSnapshot& b) {
     };
 
     ImGui::BeginGroup();
-    if (BeginCard("##players_radar", FA_USERS "  Players di Sekitar", ImVec2(col_w, ImGui::GetContentRegionAvail().y))) {
+    if (BeginCard("##players_radar", FA_USERS "  Nearby Players", ImVec2(col_w, ImGui::GetContentRegionAvail().y))) {
         ImGui::SetNextItemWidth(-1);
-        ImGui::InputTextWithHint("##pl_search", "Filter nama player...", ui.player_search, sizeof(ui.player_search));
+        ImGui::InputTextWithHint("##pl_search", "Filter players...", ui.player_search, sizeof(ui.player_search));
         ImGui::Spacing();
 
         std::string fq = to_lower(ui.player_search);
@@ -1893,9 +1899,9 @@ static void render_subtab_players(UiState& ui, const BotSnapshot& b) {
                 ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY,
                 ImGui::GetContentRegionAvail())) {
             ImGui::TableSetupColumn("Player", ImGuiTableColumnFlags_WidthStretch);
-            ImGui::TableSetupColumn("Jarak", ImGuiTableColumnFlags_WidthFixed, 70);
-            ImGui::TableSetupColumn("Status", ImGuiTableColumnFlags_WidthFixed, 78);
-            ImGui::TableSetupColumn("Aksi", ImGuiTableColumnFlags_WidthFixed, 108);
+            ImGui::TableSetupColumn("Dist", ImGuiTableColumnFlags_WidthFixed, 68);
+            ImGui::TableSetupColumn("Status", ImGuiTableColumnFlags_WidthFixed, 80);
+            ImGui::TableSetupColumn("Action", ImGuiTableColumnFlags_WidthFixed, 96);
             ImGui::TableHeadersRow();
 
             for (size_t i = 0; i < b.nearbyPlayers.size(); ++i) {
@@ -1909,15 +1915,15 @@ static void render_subtab_players(UiState& ui, const BotSnapshot& b) {
                 if (pl.distance >= 0) ImGui::Text("%.1fm", pl.distance);
                 else ImGui::Text("-");
                 ImGui::TableNextColumn();
-                ImGui::TextColored(trusted ? g_theme.online : g_theme.danger, trusted ? "Teman" : "Stranger");
+                ImGui::TextColored(trusted ? g_theme.online : g_theme.danger, trusted ? "Friend" : "Stranger");
                 ImGui::TableNextColumn();
                 ImGui::PushID(static_cast<int>(i));
                 if (!trusted) {
-                    if (SubtleButton("+Teman")) {
+                    if (SubtleButton("+ Friend", ImVec2(84, 24))) {
                         add_friend_now(pl.name);
                     }
                 } else {
-                    ImGui::TextColored(g_theme.online, "Aman");
+                    ImGui::TextColored(g_theme.online, "Safe");
                 }
                 ImGui::PopID();
             }
@@ -1930,17 +1936,16 @@ static void render_subtab_players(UiState& ui, const BotSnapshot& b) {
     ImGui::SameLine(0, 10.0f);
 
     ImGui::BeginGroup();
-    if (BeginCard("##friends_card", FA_USERS "  List Teman (Global & Bebas Notif)", ImVec2(col_w, 0))) {
-        ImGui::TextColored(g_theme.text_muted, "Teman tidak akan memicu alert Discord Webhook & berlaku untuk semua bot.");
-        ImGui::SetNextItemWidth(std::max(120.0f, ImGui::GetContentRegionAvail().x - 104.0f));
-        bool enter_add = ImGui::InputTextWithHint("##wl_add", "Ketik username teman lalu Enter...", ui.whitelist_add_buf, sizeof(ui.whitelist_add_buf), ImGuiInputTextFlags_EnterReturnsTrue);
+    if (BeginCard("##friends_card", FA_USERS "  Friends", ImVec2(col_w, 0))) {
+        ImGui::SetNextItemWidth(std::max(120.0f, ImGui::GetContentRegionAvail().x - 94.0f));
+        bool enter_add = ImGui::InputTextWithHint("##wl_add", "Username...", ui.whitelist_add_buf, sizeof(ui.whitelist_add_buf), ImGuiInputTextFlags_EnterReturnsTrue);
         ImGui::SameLine(0, 6);
-        if ((AccentButton("+ Tambah##wl_btn", ImVec2(98, 0)) || enter_add) && ui.whitelist_add_buf[0]) {
+        if ((AccentButton("+ Add##wl_btn", ImVec2(88, 30)) || enter_add) && ui.whitelist_add_buf[0]) {
             add_friend_now(ui.whitelist_add_buf);
             ui.whitelist_add_buf[0] = '\0';
         }
         ImGui::Spacing();
-        ImGui::Text("Daftar Teman (%zu):", ui.safety_edit.whitelist.size());
+        ImGui::TextColored(g_theme.text_muted, "Friends (%zu)", ui.safety_edit.whitelist.size());
         for (size_t i = 0; i < ui.safety_edit.whitelist.size(); ++i) {
             if (i > 0 && i % 3 != 0) ImGui::SameLine(0, 6);
             char wlbl[72];
@@ -1958,35 +1963,38 @@ static void render_subtab_players(UiState& ui, const BotSnapshot& b) {
     if (BeginCard("##safety_shield", FA_SHIELD "  Safety Shield", ImVec2(col_w, 0))) {
         const char* acts[] = { "none", "alert", "pause", "sneak", "home", "disconnect" };
         const char* act_labels[] = {
-            "None (Abaikan)",
-            "Alert Only (Discord Webhook)",
-            "Auto-Pause Farm & AutoSell",
-            "Auto-Sneak (Jongkok)",
-            "Auto /home Command",
-            "Auto-Disconnect Aman"
+            "None",
+            "Alert (Discord Webhook)",
+            "Auto-Pause",
+            "Auto-Sneak",
+            "Auto /home",
+            "Auto-Disconnect"
         };
         int cur_act = 1;
         for (int i = 0; i < 6; ++i) {
             if (ui.safety_edit.strangerAction == acts[i]) { cur_act = i; break; }
         }
-        ImGui::TextColored(g_theme.text_muted, "Reaksi Stranger");
+        ImGui::TextColored(g_theme.text_muted, "Stranger Action");
         ImGui::SetNextItemWidth(-1);
         if (ImGui::Combo("##sf_act", &cur_act, act_labels, 6)) {
             ui.safety_edit.strangerAction = acts[cur_act];
         }
-        ImGui::SetNextItemWidth(160);
-        ImGui::InputInt("Radius Trigger (blok)##sf_rad", &ui.safety_edit.strangerRadius, 0, 0);
-        ImGui::SetNextItemWidth(200);
-        ImGui::InputText("Home Command##sf_home", ui.home_cmd_buf, sizeof(ui.home_cmd_buf));
+        if (ImGui::BeginTable("##sf_grid", 2, ImGuiTableFlags_SizingStretchSame)) {
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn(); ImGui::TextColored(g_theme.text_muted, "Trigger Radius"); ImGui::SetNextItemWidth(-1); ImGui::InputInt("##sf_rad", &ui.safety_edit.strangerRadius, 0, 0);
+            ImGui::TableNextColumn(); ImGui::TextColored(g_theme.text_muted, "Home Command"); ImGui::SetNextItemWidth(-1); ImGui::InputText("##sf_home", ui.home_cmd_buf, sizeof(ui.home_cmd_buf));
+            ImGui::EndTable();
+        }
 
         ImGui::Separator();
-        ImGui::SetNextItemWidth(160);
-        ImGui::InputInt("Stop Durability <=##sf_dur", &ui.safety_edit.minDurabilityStop, 0, 0);
-        ImGui::Checkbox("Auto-Switch Pickaxe Cadangan", &ui.safety_edit.autoSwitchPickaxe);
-        ImGui::Checkbox("Alert Discord saat Durability Kritis", &ui.safety_edit.alertLowDurability);
+        ImGui::TextColored(g_theme.text_muted, "Min Durability Stop");
+        ImGui::SetNextItemWidth(-1);
+        ImGui::InputInt("##sf_dur", &ui.safety_edit.minDurabilityStop, 0, 0);
+        ImGui::Checkbox("Auto-Switch Pickaxe", &ui.safety_edit.autoSwitchPickaxe);
+        ImGui::Checkbox("Low Durability Alert", &ui.safety_edit.alertLowDurability);
 
         ImGui::Spacing();
-        if (AccentButton(FA_CHECK "  Simpan Safety Shield", ImVec2(-1, 28))) {
+        if (AccentButton(FA_CHECK "  Save Safety", ImVec2(-1, 30))) {
             auto p = mini_json::Value::make_obj();
             p.obj["strangerAction"] = mini_json::Value::make_str(ui.safety_edit.strangerAction);
             p.obj["strangerRadius"] = mini_json::Value::make_num(std::clamp(ui.safety_edit.strangerRadius, 4, 128));
@@ -1998,7 +2006,7 @@ static void render_subtab_players(UiState& ui, const BotSnapshot& b) {
             for (const auto& w : ui.safety_edit.whitelist) arr.arr.push_back(mini_json::Value::make_str(w));
             p.obj["whitelist"] = arr;
             post_bot(b.id, "/safety", p);
-            ui.show_toast("Safety Shield disimpan");
+            ui.show_toast("Safety settings saved");
         }
     }
     EndCard();
@@ -2029,7 +2037,7 @@ static void render_subtab_automation(UiState& ui, const BotSnapshot& b, const Ba
                           (i == 6 && b.automation.antiAfkProEnabled) ||
                           (i == 7 && b.automation.cmdSchedEnabled) ||
                           (i == 8 && b.schematic.state == "building") ||
-                          (i == 9 && b.quarry.state == "mining") ||
+                          (i == 9 && (b.quarry.state == "running" || b.quarry.state == "mining")) ||
                           (i == 10 && b.autoLava.running);
             ImGui::PushStyleColor(ImGuiCol_Button, sel ? g_theme.accent_dim : ImVec4(0, 0, 0, 0));
             ImGui::PushStyleColor(ImGuiCol_Text, active ? g_theme.online : (sel ? g_theme.text_primary : g_theme.text_muted));
@@ -2116,189 +2124,230 @@ static void render_subtab_automation(UiState& ui, const BotSnapshot& b, const Ba
             if (ui.auto_subtab == 0) {
                 bool s = b.autoSell;
                 ImGui::AlignTextToFramePadding(); ImGui::Text("Auto-Sell");
-                ImGui::SameLine(card_w - 64.0f);
+                ImGui::SameLine(ImGui::GetWindowContentRegionMax().x - 42.0f);
                 if (ToggleSwitch("##a_sell", &s)) {
                     auto p = mini_json::Value::make_obj(); p.obj["enabled"] = mini_json::Value::make_bool(s);
                     post_bot(b.id, "/autosell", p);
                 }
                 bool ap = b.autoPay;
                 ImGui::AlignTextToFramePadding(); ImGui::Text("Auto-Pay");
-                ImGui::SameLine(card_w - 64.0f);
+                ImGui::SameLine(ImGui::GetWindowContentRegionMax().x - 42.0f);
                 if (ToggleSwitch("##a_pay", &ap)) {
                     auto p = mini_json::Value::make_obj();
                     p.obj["enabled"] = mini_json::Value::make_bool(ap);
                     p.obj["target"] = mini_json::Value::make_str(ui.autopay_target_buf);
                     post_bot(b.id, "/autopay", p);
                 }
+                ImGui::TextColored(g_theme.text_muted, "Target");
                 ImGui::SetNextItemWidth(-1);
-                ImGui::InputTextWithHint("##a_pay_t", "Target (Sannbets)", ui.autopay_target_buf, sizeof(ui.autopay_target_buf));
+                ImGui::InputTextWithHint("##a_pay_t", "Player username...", ui.autopay_target_buf, sizeof(ui.autopay_target_buf));
                 ImGui::Spacing();
-                if (AccentButton("Sell Once", ImVec2(140, 28))) post_bot(b.id, "/sell");
-                ImGui::SameLine();
-                if (SubtleButton("Pay Once", ImVec2(140, 28))) post_bot(b.id, "/pay");
+                if (ImGui::BeginTable("##as_btns", 2, ImGuiTableFlags_SizingStretchSame)) {
+                    ImGui::TableNextRow();
+                    ImGui::TableNextColumn(); if (AccentButton("Sell Once", ImVec2(-1, 30))) post_bot(b.id, "/sell");
+                    ImGui::TableNextColumn(); if (SubtleButton("Pay Once", ImVec2(-1, 30))) post_bot(b.id, "/pay");
+                    ImGui::EndTable();
+                }
             } else if (ui.auto_subtab == 1) {
                 ImGui::AlignTextToFramePadding(); ImGui::Text("AFK Miner");
-                ImGui::SameLine(card_w - 64.0f);
+                ImGui::SameLine(ImGui::GetWindowContentRegionMax().x - 42.0f);
                 if (ToggleSwitch("##a_miner", &ui.auto_edit.afkMinerEnabled)) send_auto();
-                ImGui::SetNextItemWidth(160);
-                ImGui::InputInt("Interval Pukul (ms)", &ui.auto_edit.afkMinerIntervalMs, 0, 0);
-                if (AccentButton("Simpan", ImVec2(-1, 30))) { send_auto(); ui.show_toast("AFK Miner diperbarui"); }
+                ImGui::TextColored(g_theme.text_muted, "Hit Interval (ms)");
+                ImGui::SetNextItemWidth(-1);
+                ImGui::InputInt("##afk_mi", &ui.auto_edit.afkMinerIntervalMs, 0, 0);
+                ImGui::Spacing();
+                if (AccentButton("Save", ImVec2(-1, 30))) { send_auto(); ui.show_toast("AFK Miner saved"); }
             } else if (ui.auto_subtab == 2) {
                 ImGui::AlignTextToFramePadding(); ImGui::Text("Mob Grinder");
-                ImGui::SameLine(card_w - 64.0f);
+                ImGui::SameLine(ImGui::GetWindowContentRegionMax().x - 42.0f);
                 if (ToggleSwitch("##a_mob", &ui.auto_edit.mobGrinderEnabled)) send_auto();
-                double r = ui.auto_edit.mobGrinderRange;
-                float rf = static_cast<float>(r);
-                if (ImGui::SliderFloat("Jarak Serang (blok)", &rf, 2.0f, 4.8f, "%.1fm")) ui.auto_edit.mobGrinderRange = rf;
-                ImGui::SetNextItemWidth(160); ImGui::InputInt("Min Cooldown (ms)", &ui.auto_edit.mobGrinderMinMs, 0, 0);
-                ImGui::SetNextItemWidth(160); ImGui::InputInt("Max Cooldown (ms)", &ui.auto_edit.mobGrinderMaxMs, 0, 0);
-                if (AccentButton("Simpan", ImVec2(-1, 30))) { send_auto(); ui.show_toast("Mob Grinder diperbarui"); }
+                ImGui::TextColored(g_theme.text_muted, "Attack Range (blocks)");
+                float rf = static_cast<float>(ui.auto_edit.mobGrinderRange);
+                ImGui::SetNextItemWidth(-1);
+                if (ImGui::SliderFloat("##mg_r", &rf, 2.0f, 4.8f, "%.1fm")) ui.auto_edit.mobGrinderRange = rf;
+                if (ImGui::BeginTable("##mg_cd", 2, ImGuiTableFlags_SizingStretchSame)) {
+                    ImGui::TableNextRow();
+                    ImGui::TableNextColumn(); ImGui::TextColored(g_theme.text_muted, "Min Cooldown (ms)"); ImGui::SetNextItemWidth(-1); ImGui::InputInt("##mg_min", &ui.auto_edit.mobGrinderMinMs, 0, 0);
+                    ImGui::TableNextColumn(); ImGui::TextColored(g_theme.text_muted, "Max Cooldown (ms)"); ImGui::SetNextItemWidth(-1); ImGui::InputInt("##mg_max", &ui.auto_edit.mobGrinderMaxMs, 0, 0);
+                    ImGui::EndTable();
+                }
+                ImGui::Spacing();
+                if (AccentButton("Save", ImVec2(-1, 30))) { send_auto(); ui.show_toast("Mob Grinder saved"); }
             } else if (ui.auto_subtab == 3) {
                 ImGui::AlignTextToFramePadding(); ImGui::Text("Auto-Place");
-                ImGui::SameLine(card_w - 64.0f);
+                ImGui::SameLine(ImGui::GetWindowContentRegionMax().x - 42.0f);
                 if (ToggleSwitch("##a_place", &ui.auto_edit.autoPlaceEnabled)) send_auto();
-                ImGui::SetNextItemWidth(160); ImGui::InputInt("Interval (ms)", &ui.auto_edit.autoPlaceIntervalMs, 0, 0);
-                ImGui::SetNextItemWidth(160); ImGui::InputInt("Hotbar Slot (0-8)", &ui.auto_edit.autoPlaceSlot, 0, 0);
-                if (AccentButton("Simpan", ImVec2(-1, 30))) { send_auto(); ui.show_toast("Auto-Place diperbarui"); }
+                if (ImGui::BeginTable("##ap_cfg", 2, ImGuiTableFlags_SizingStretchSame)) {
+                    ImGui::TableNextRow();
+                    ImGui::TableNextColumn(); ImGui::TextColored(g_theme.text_muted, "Interval (ms)"); ImGui::SetNextItemWidth(-1); ImGui::InputInt("##ap_i", &ui.auto_edit.autoPlaceIntervalMs, 0, 0);
+                    ImGui::TableNextColumn(); ImGui::TextColored(g_theme.text_muted, "Hotbar Slot (0-8)"); ImGui::SetNextItemWidth(-1); ImGui::InputInt("##ap_s", &ui.auto_edit.autoPlaceSlot, 0, 0);
+                    ImGui::EndTable();
+                }
+                ImGui::Spacing();
+                if (AccentButton("Save", ImVec2(-1, 30))) { send_auto(); ui.show_toast("Auto-Place saved"); }
             } else if (ui.auto_subtab == 4) {
                 ImGui::AlignTextToFramePadding(); ImGui::Text("Auto-Drop");
-                ImGui::SameLine(card_w - 64.0f);
+                ImGui::SameLine(ImGui::GetWindowContentRegionMax().x - 42.0f);
                 if (ToggleSwitch("##a_drop", &ui.auto_edit.autoDropEnabled)) send_auto();
-                ImGui::SetNextItemWidth(160); ImGui::InputInt("Interval (ms)##ad", &ui.auto_edit.autoDropIntervalMs, 0, 0);
-                ImGui::TextColored(g_theme.text_muted, "Filter Item (pisahkan koma)");
-                ImGui::SetNextItemWidth(-1);
-                ImGui::InputText("##ad_bl", ui.auto_drop_buf, sizeof(ui.auto_drop_buf));
-                if (AccentButton("Simpan", ImVec2(-1, 30))) { send_auto(); ui.show_toast("Auto-Drop diperbarui"); }
+                ImGui::TextColored(g_theme.text_muted, "Interval (ms)");
+                ImGui::SetNextItemWidth(-1); ImGui::InputInt("##ad", &ui.auto_edit.autoDropIntervalMs, 0, 0);
+                ImGui::TextColored(g_theme.text_muted, "Item Filter (comma-separated)");
+                ImGui::SetNextItemWidth(-1); ImGui::InputText("##ad_bl", ui.auto_drop_buf, sizeof(ui.auto_drop_buf));
+                ImGui::Spacing();
+                if (AccentButton("Save", ImVec2(-1, 30))) { send_auto(); ui.show_toast("Auto-Drop saved"); }
             } else if (ui.auto_subtab == 5) {
-                ImGui::AlignTextToFramePadding(); ImGui::Text("Auto-Totem (Offhand)");
-                ImGui::SameLine(card_w - 64.0f);
+                ImGui::AlignTextToFramePadding(); ImGui::Text("Auto-Totem");
+                ImGui::SameLine(ImGui::GetWindowContentRegionMax().x - 42.0f);
                 if (ToggleSwitch("##a_totem", &ui.auto_edit.autoTotemEnabled)) send_auto();
-                ImGui::SetNextItemWidth(160); ImGui::InputInt("Cek Interval (ms)##at", &ui.auto_edit.autoTotemIntervalMs, 0, 0);
-                if (AccentButton("Simpan", ImVec2(-1, 30))) { send_auto(); ui.show_toast("Auto-Totem diperbarui"); }
+                ImGui::TextColored(g_theme.text_muted, "Check Interval (ms)");
+                ImGui::SetNextItemWidth(-1); ImGui::InputInt("##at", &ui.auto_edit.autoTotemIntervalMs, 0, 0);
+                ImGui::Spacing();
+                if (AccentButton("Save", ImVec2(-1, 30))) { send_auto(); ui.show_toast("Auto-Totem saved"); }
             } else if (ui.auto_subtab == 6) {
                 ImGui::AlignTextToFramePadding(); ImGui::Text("Anti-AFK Pro");
-                ImGui::SameLine(card_w - 64.0f);
+                ImGui::SameLine(ImGui::GetWindowContentRegionMax().x - 42.0f);
                 if (ToggleSwitch("##a_aafk", &ui.auto_edit.antiAfkProEnabled)) send_auto();
                 const char* mlabels[] = { "Strafe + Look", "Look Spin", "Pulse Only" };
-                ImGui::SetNextItemWidth(180); ImGui::Combo("Mode##aap", &ui.antiafk_mode_idx, mlabels, 3);
-                ImGui::SetNextItemWidth(160); ImGui::InputInt("Interval (detik)##aap", &ui.auto_edit.antiAfkProIntervalSec, 0, 0);
-                ImGui::Checkbox("Jump##aap", &ui.auto_edit.antiAfkProJump); ImGui::SameLine(0, 12);
-                ImGui::Checkbox("Sneak##aap", &ui.auto_edit.antiAfkProSneak); ImGui::SameLine(0, 12);
+                if (ImGui::BeginTable("##aap_cfg", 2, ImGuiTableFlags_SizingStretchSame)) {
+                    ImGui::TableNextRow();
+                    ImGui::TableNextColumn(); ImGui::TextColored(g_theme.text_muted, "Mode"); ImGui::SetNextItemWidth(-1); ImGui::Combo("##aap_m", &ui.antiafk_mode_idx, mlabels, 3);
+                    ImGui::TableNextColumn(); ImGui::TextColored(g_theme.text_muted, "Interval (sec)"); ImGui::SetNextItemWidth(-1); ImGui::InputInt("##aap_i", &ui.auto_edit.antiAfkProIntervalSec, 0, 0);
+                    ImGui::EndTable();
+                }
+                ImGui::Checkbox("Jump##aap", &ui.auto_edit.antiAfkProJump); ImGui::SameLine(0, 14);
+                ImGui::Checkbox("Sneak##aap", &ui.auto_edit.antiAfkProSneak); ImGui::SameLine(0, 14);
                 ImGui::Checkbox("Swing##aap", &ui.auto_edit.antiAfkProSwing);
-                if (AccentButton("Simpan", ImVec2(-1, 30))) { send_auto(); ui.show_toast("Anti-AFK Pro diperbarui"); }
+                ImGui::Spacing();
+                if (AccentButton("Save", ImVec2(-1, 30))) { send_auto(); ui.show_toast("Anti-AFK Pro saved"); }
             } else if (ui.auto_subtab == 7) {
                 ImGui::AlignTextToFramePadding(); ImGui::Text("Scheduler");
-                ImGui::SameLine(card_w - 64.0f);
+                ImGui::SameLine(ImGui::GetWindowContentRegionMax().x - 42.0f);
                 if (ToggleSwitch("##a_sched", &ui.auto_edit.cmdSchedEnabled)) send_auto();
+                ImGui::TextColored(g_theme.text_muted, "Command");
                 ImGui::SetNextItemWidth(-1);
                 ImGui::InputTextWithHint("##cmd_sc", "/bal", ui.cmd_sched_buf, sizeof(ui.cmd_sched_buf));
-                ImGui::SetNextItemWidth(160); ImGui::InputInt("Interval (detik)", &ui.auto_edit.cmdSchedIntervalSec, 0, 0);
-                ImGui::SetNextItemWidth(160); ImGui::InputInt("Jitter (detik)", &ui.auto_edit.cmdSchedJitterSec, 0, 0);
-                if (AccentButton("Simpan", ImVec2(-1, 30))) { send_auto(); ui.show_toast("Scheduler diperbarui"); }
+                if (ImGui::BeginTable("##sc_cfg", 2, ImGuiTableFlags_SizingStretchSame)) {
+                    ImGui::TableNextRow();
+                    ImGui::TableNextColumn(); ImGui::TextColored(g_theme.text_muted, "Interval (sec)"); ImGui::SetNextItemWidth(-1); ImGui::InputInt("##sc_i", &ui.auto_edit.cmdSchedIntervalSec, 0, 0);
+                    ImGui::TableNextColumn(); ImGui::TextColored(g_theme.text_muted, "Jitter (sec)"); ImGui::SetNextItemWidth(-1); ImGui::InputInt("##sc_j", &ui.auto_edit.cmdSchedJitterSec, 0, 0);
+                    ImGui::EndTable();
+                }
+                ImGui::Spacing();
+                if (AccentButton("Save", ImVec2(-1, 30))) { send_auto(); ui.show_toast("Scheduler saved"); }
             } else if (ui.auto_subtab == 8) {
-                // Schematic Builder (koordinat schematic tetap ditampilkan)
                 ImGui::Text("Status: %s  |  File: %s", b.schematic.state.c_str(),
                             b.schematic.fileName.empty() ? "-" : b.schematic.fileName.c_str());
                 if (b.schematic.totalBlocks > 0) {
                     float pct = static_cast<float>(b.schematic.builtBlocks) / static_cast<float>(b.schematic.totalBlocks);
-                    char pb[48]; std::snprintf(pb, sizeof(pb), "%d / %d blok", b.schematic.builtBlocks, b.schematic.totalBlocks);
+                    char pb[48]; std::snprintf(pb, sizeof(pb), "%d / %d blocks", b.schematic.builtBlocks, b.schematic.totalBlocks);
                     ImGui::ProgressBar(pct, ImVec2(-1, 20), pb);
                 }
                 ImGui::Spacing();
                 if (!snap.schematicFiles.empty()) {
                     ui.schem_file_idx = std::clamp(ui.schem_file_idx, 0, static_cast<int>(snap.schematicFiles.size()) - 1);
-                    ImGui::SetNextItemWidth(card_w - 134.0f);
+                    ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - 106.0f);
                     if (ImGui::BeginCombo("##sch_f", snap.schematicFiles[ui.schem_file_idx].c_str())) {
                         for (int i = 0; i < static_cast<int>(snap.schematicFiles.size()); ++i) {
                             if (ImGui::Selectable(snap.schematicFiles[i].c_str(), ui.schem_file_idx == i)) ui.schem_file_idx = i;
                         }
                         ImGui::EndCombo();
                     }
-                    ImGui::SameLine();
-                    if (SubtleButton("Muat File", ImVec2(98, 0))) {
+                    ImGui::SameLine(0, 6);
+                    if (SubtleButton("Load", ImVec2(100, 30))) {
                         auto p = mini_json::Value::make_obj();
                         p.obj["fileName"] = mini_json::Value::make_str(snap.schematicFiles[ui.schem_file_idx]);
                         post_bot(b.id, "/schematic/load", p);
-                        ui.show_toast("Memuat schematic...");
+                        ui.show_toast("Loading schematic...");
                     }
                 }
                 if (ImGui::BeginTable("##sch_xyz", 3, ImGuiTableFlags_SizingStretchSame)) {
                     ImGui::TableNextRow();
-                    ImGui::TableNextColumn(); ImGui::TextColored(g_theme.text_muted, "X Pojok"); ImGui::SetNextItemWidth(-1); ImGui::InputInt("##sx", &ui.schem_orig_x, 0, 0);
-                    ImGui::TableNextColumn(); ImGui::TextColored(g_theme.text_muted, "Y Bawah"); ImGui::SetNextItemWidth(-1); ImGui::InputInt("##sy", &ui.schem_orig_y, 0, 0);
-                    ImGui::TableNextColumn(); ImGui::TextColored(g_theme.text_muted, "Z Pojok"); ImGui::SetNextItemWidth(-1); ImGui::InputInt("##sz", &ui.schem_orig_z, 0, 0);
+                    ImGui::TableNextColumn(); ImGui::TextColored(g_theme.text_muted, "Origin X"); ImGui::SetNextItemWidth(-1); ImGui::InputInt("##sx", &ui.schem_orig_x, 0, 0);
+                    ImGui::TableNextColumn(); ImGui::TextColored(g_theme.text_muted, "Origin Y"); ImGui::SetNextItemWidth(-1); ImGui::InputInt("##sy", &ui.schem_orig_y, 0, 0);
+                    ImGui::TableNextColumn(); ImGui::TextColored(g_theme.text_muted, "Origin Z"); ImGui::SetNextItemWidth(-1); ImGui::InputInt("##sz", &ui.schem_orig_z, 0, 0);
                     ImGui::EndTable();
                 }
                 const char* anchors[] = { "nw", "ne", "sw", "se" };
                 const char* rots[] = { "0°", "90°", "180°", "270°" };
-                ImGui::SetNextItemWidth(130); ImGui::Combo("Anchor##sa", &ui.schem_anchor_idx, anchors, 4); ImGui::SameLine(0, 12);
-                ImGui::SetNextItemWidth(130);
-                if (ImGui::Combo("Rotasi##sr", &ui.schem_rot_idx, rots, 4)) {
-                    auto p = mini_json::Value::make_obj(); p.obj["rotation"] = mini_json::Value::make_num(ui.schem_rot_idx * 90);
-                    post_bot(b.id, "/schematic/rotate", p);
+                if (ImGui::BeginTable("##sch_ar", 2, ImGuiTableFlags_SizingStretchSame)) {
+                    ImGui::TableNextRow();
+                    ImGui::TableNextColumn(); ImGui::TextColored(g_theme.text_muted, "Anchor"); ImGui::SetNextItemWidth(-1); ImGui::Combo("##sa", &ui.schem_anchor_idx, anchors, 4);
+                    ImGui::TableNextColumn(); ImGui::TextColored(g_theme.text_muted, "Rotation"); ImGui::SetNextItemWidth(-1);
+                    if (ImGui::Combo("##sr", &ui.schem_rot_idx, rots, 4)) {
+                        auto p = mini_json::Value::make_obj(); p.obj["rotation"] = mini_json::Value::make_num(ui.schem_rot_idx * 90);
+                        post_bot(b.id, "/schematic/rotate", p);
+                    }
+                    ImGui::EndTable();
                 }
-                if (SubtleButton("Set Origin Pojok", ImVec2(150, 28))) {
-                    auto p = mini_json::Value::make_obj();
-                    p.obj["x"] = mini_json::Value::make_num(ui.schem_orig_x);
-                    p.obj["y"] = mini_json::Value::make_num(ui.schem_orig_y);
-                    p.obj["z"] = mini_json::Value::make_num(ui.schem_orig_z);
-                    p.obj["anchor"] = mini_json::Value::make_str(anchors[ui.schem_anchor_idx]);
-                    post_bot(b.id, "/schematic/origin", p);
-                }
-                ImGui::SameLine();
-                if (SubtleButton("Scan Area", ImVec2(106, 28))) post_bot(b.id, "/schematic/scan");
-                ImGui::SameLine();
-                if (SubtleButton("Cek Bahan", ImVec2(106, 28))) post_bot(b.id, "/schematic/materials");
                 ImGui::Spacing();
-                if (AccentButton(FA_PLAY "  Mulai Auto-Build", ImVec2(175, 30))) post_bot(b.id, "/schematic/start");
-                ImGui::SameLine();
-                if (SubtleButton("Pause", ImVec2(90, 30))) post_bot(b.id, "/schematic/pause");
-                ImGui::SameLine();
-                if (SubtleButton("Stop", ImVec2(90, 30))) post_bot(b.id, "/schematic/stop");
+                if (ImGui::BeginTable("##sch_tools", 3, ImGuiTableFlags_SizingStretchSame)) {
+                    ImGui::TableNextRow();
+                    ImGui::TableNextColumn();
+                    if (SubtleButton("Set Origin", ImVec2(-1, 28))) {
+                        auto p = mini_json::Value::make_obj();
+                        p.obj["x"] = mini_json::Value::make_num(ui.schem_orig_x);
+                        p.obj["y"] = mini_json::Value::make_num(ui.schem_orig_y);
+                        p.obj["z"] = mini_json::Value::make_num(ui.schem_orig_z);
+                        p.obj["anchor"] = mini_json::Value::make_str(anchors[ui.schem_anchor_idx]);
+                        post_bot(b.id, "/schematic/origin", p);
+                    }
+                    ImGui::TableNextColumn(); if (SubtleButton("Scan Area", ImVec2(-1, 28))) post_bot(b.id, "/schematic/scan");
+                    ImGui::TableNextColumn(); if (SubtleButton("Materials", ImVec2(-1, 28))) post_bot(b.id, "/schematic/materials");
+                    ImGui::EndTable();
+                }
+                ImGui::Spacing();
+                if (ImGui::BeginTable("##sch_run", 3, ImGuiTableFlags_SizingStretchSame)) {
+                    ImGui::TableNextRow();
+                    ImGui::TableNextColumn(); if (AccentButton(FA_PLAY "  Start", ImVec2(-1, 30))) post_bot(b.id, "/schematic/start");
+                    ImGui::TableNextColumn(); if (SubtleButton("Pause", ImVec2(-1, 30))) post_bot(b.id, "/schematic/pause");
+                    ImGui::TableNextColumn(); if (SubtleButton("Stop", ImVec2(-1, 30))) post_bot(b.id, "/schematic/stop");
+                    ImGui::EndTable();
+                }
             } else if (ui.auto_subtab == 9) {
-                // Quarry & Auto Area Mine (Zigzag Lane-by-Lane, Layer-by-Layer, 3x3 Drill)
                 ImGui::Text("State: %s  |  Mode: %s  |  Durability: %d/%d (%d%%)",
                             b.quarry.state.c_str(), b.quarry.mode.c_str(), b.quarry.durCurrent, b.quarry.durMax, b.quarry.durPct);
                 if (!b.quarry.pauseReason.empty() && b.quarry.state == "paused") {
-                    ImGui::TextColored(g_theme.warning, "Alasan Pause: %s", b.quarry.pauseReason.c_str());
+                    ImGui::TextColored(g_theme.warning, "Paused: %s", b.quarry.pauseReason.c_str());
                 }
                 if (b.quarry.layerTotal > 0 && (b.quarry.mode == "area" || b.quarry.mode == "box")) {
-                    ImGui::TextColored(g_theme.accent_hover, "Auto Area Mine  •  Lane %d of %d  |  Layer %d of %d  (Y=%d)",
+                    ImGui::TextColored(g_theme.accent_hover, "Lane %d of %d  |  Layer %d of %d  (Y=%d)",
                                        b.quarry.laneCurrent, b.quarry.laneTotal,
                                        b.quarry.layerCurrent, b.quarry.layerTotal,
                                        b.quarry.currentSliceY);
                 } else if (!b.quarry.statusText.empty() && b.quarry.state != "idle") {
                     ImGui::TextColored(g_theme.accent_hover, "%s", b.quarry.statusText.c_str());
                 } else if (b.quarry.tunnelLength > 0) {
-                    ImGui::TextColored(g_theme.text_muted, "Dinding (%s): Step %d / %d",
+                    ImGui::TextColored(g_theme.text_muted, "Tunnel (%s): Step %d / %d",
                                        b.quarry.tunnelDir.c_str(), b.quarry.tunnelStep, b.quarry.tunnelLength);
                 }
                 if (b.quarry.totalBlocks > 0) {
                     float pct = std::clamp(static_cast<float>(b.quarry.brokenCount) / static_cast<float>(b.quarry.totalBlocks), 0.0f, 1.0f);
                     char pb[80];
                     if (b.quarry.layerTotal > 0 && (b.quarry.mode == "area" || b.quarry.mode == "box")) {
-                        std::snprintf(pb, sizeof(pb), "Lane %d/%d | Layer %d/%d (%d/%d blok)",
+                        std::snprintf(pb, sizeof(pb), "Lane %d/%d | Layer %d/%d (%d/%d)",
                                       b.quarry.laneCurrent, b.quarry.laneTotal,
                                       b.quarry.layerCurrent, b.quarry.layerTotal,
                                       b.quarry.brokenCount, b.quarry.totalBlocks);
                     } else {
-                        std::snprintf(pb, sizeof(pb), "%d / %d blok", b.quarry.brokenCount, b.quarry.totalBlocks);
+                        std::snprintf(pb, sizeof(pb), "%d / %d blocks", b.quarry.brokenCount, b.quarry.totalBlocks);
                     }
                     ImGui::ProgressBar(pct, ImVec2(-1, 20), pb);
                 }
-                const char* q_modes[] = { "Tunnel 3x3x1 (Shard Wall)", "Auto Area Mine Zigzag (3x3 Drill)" };
-                ImGui::SetNextItemWidth(240);
-                ImGui::Combo("Mode##qm", &ui.quarry_mode, q_modes, 2);
+                const char* q_modes[] = { "Tunnel 3x3x1", "Area Mine (Zigzag)" };
+                ImGui::TextColored(g_theme.text_muted, "Mode");
+                ImGui::SetNextItemWidth(-1);
+                ImGui::Combo("##qm", &ui.quarry_mode, q_modes, 2);
                 ImGui::Spacing();
 
                 if (ui.quarry_mode == 0) {
                     const char* dlabels[] = { "Facing Bot", "North (-Z)", "South (+Z)", "East (+X)", "West (-X)" };
-                    ImGui::SetNextItemWidth(180); ImGui::Combo("Arah Gali##qd", &ui.quarry_tunnel_dir, dlabels, 5);
+                    ImGui::TextColored(g_theme.text_muted, "Direction");
+                    ImGui::SetNextItemWidth(-1); ImGui::Combo("##qd", &ui.quarry_tunnel_dir, dlabels, 5);
                     if (ImGui::BeginTable("##qt_dim", 3, ImGuiTableFlags_SizingStretchSame)) {
                         ImGui::TableNextRow();
-                        ImGui::TableNextColumn(); ImGui::TextColored(g_theme.text_muted, "Panjang"); ImGui::SetNextItemWidth(-1); ImGui::InputInt("##qlen", &ui.quarry_tunnel_length, 0, 0);
-                        ImGui::TableNextColumn(); ImGui::TextColored(g_theme.text_muted, "Lebar (def 3)"); ImGui::SetNextItemWidth(-1); ImGui::InputInt("##qwid", &ui.quarry_tunnel_width, 0, 0);
-                        ImGui::TableNextColumn(); ImGui::TextColored(g_theme.text_muted, "Tinggi (def 3)"); ImGui::SetNextItemWidth(-1); ImGui::InputInt("##qhei", &ui.quarry_tunnel_height, 0, 0);
+                        ImGui::TableNextColumn(); ImGui::TextColored(g_theme.text_muted, "Length"); ImGui::SetNextItemWidth(-1); ImGui::InputInt("##qlen", &ui.quarry_tunnel_length, 0, 0);
+                        ImGui::TableNextColumn(); ImGui::TextColored(g_theme.text_muted, "Width"); ImGui::SetNextItemWidth(-1); ImGui::InputInt("##qwid", &ui.quarry_tunnel_width, 0, 0);
+                        ImGui::TableNextColumn(); ImGui::TextColored(g_theme.text_muted, "Height"); ImGui::SetNextItemWidth(-1); ImGui::InputInt("##qhei", &ui.quarry_tunnel_height, 0, 0);
                         ImGui::EndTable();
                     }
                 } else {
@@ -2314,20 +2363,16 @@ static void render_subtab_automation(UiState& ui, const BotSnapshot& b, const Ba
                         ImGui::EndTable();
                     }
                 }
-                ImGui::Checkbox("Shard Pickaxe 3x3x1##qsh", &ui.quarry_shard_pickaxe);
-                ImGui::SameLine(0, 12);
-                ImGui::Checkbox("Bridge Lubang##qbr", &ui.quarry_bridge_holes);
-                ImGui::SameLine(0, 12);
-                ImGui::Checkbox("Stop jika Lava##qlv", &ui.quarry_stop_lava);
+                ImGui::Checkbox("Shard 3x3x1##qsh", &ui.quarry_shard_pickaxe);
+                ImGui::SameLine(0, 14);
+                ImGui::Checkbox("Auto-Bridge##qbr", &ui.quarry_bridge_holes);
+                ImGui::SameLine(0, 14);
+                ImGui::Checkbox("Stop on Lava##qlv", &ui.quarry_stop_lava);
                 ImGui::Spacing();
-                if (ImGui::BeginTable("##q_btns", 4, ImGuiTableFlags_SizingStretchProp)) {
-                    ImGui::TableSetupColumn("##qb1", ImGuiTableColumnFlags_WidthStretch, 0.40f);
-                    ImGui::TableSetupColumn("##qb2", ImGuiTableColumnFlags_WidthStretch, 0.20f);
-                    ImGui::TableSetupColumn("##qb3", ImGuiTableColumnFlags_WidthStretch, 0.20f);
-                    ImGui::TableSetupColumn("##qb4", ImGuiTableColumnFlags_WidthStretch, 0.20f);
+                if (ImGui::BeginTable("##q_btns", 4, ImGuiTableFlags_SizingStretchSame)) {
                     ImGui::TableNextRow();
                     ImGui::TableNextColumn();
-                    if (AccentButton(ui.quarry_mode == 0 ? (FA_PLAY "  Mulai Tunnel 3x3x1") : (FA_PLAY "  Mulai Area 3x3x1"), ImVec2(-1, 30))) {
+                    if (AccentButton(FA_PLAY "  Start", ImVec2(-1, 30))) {
                         auto p = mini_json::Value::make_obj();
                         p.obj["shardPickaxe"] = mini_json::Value::make_bool(ui.quarry_shard_pickaxe);
                         p.obj["bridgeHoles"] = mini_json::Value::make_bool(ui.quarry_bridge_holes);
@@ -2368,22 +2413,20 @@ static void render_subtab_automation(UiState& ui, const BotSnapshot& b, const Ba
                     ImGui::EndTable();
                 }
             } else if (ui.auto_subtab == 10) {
-                // Auto Lava (Order Bucket -> Collect Half Inv -> Scoop Nether Lava + /rtp nether -> /sell)
                 ImVec4 st_col = b.autoLava.running ? g_theme.online : (b.autoLava.state == "error" ? g_theme.danger : g_theme.text_muted);
                 ImGui::TextColored(st_col, "Status: %s", b.autoLava.state.c_str());
-                ImGui::TextWrapped("%s", b.autoLava.statusText.c_str());
+                if (!b.autoLava.statusText.empty()) ImGui::TextWrapped("%s", b.autoLava.statusText.c_str());
                 ImGui::Spacing();
                 ImGui::TextColored(g_theme.text_muted,
-                    "Tas: %d Bucket  |  %d Lava  |  %d Dirt  |  %d G.Carrot  |  %d Slot bebas",
+                    "Inv: %d Buckets | %d Lava | %d Dirt | %d Food | %d Free",
                     b.autoLava.emptyBuckets, b.autoLava.lavaBuckets, b.autoLava.bridgeBlocks, b.autoLava.foodCount, b.autoLava.freeSlots);
                 ImGui::TextColored(g_theme.text_muted,
-                    "Pasar: %s  |  Order: %d/%d  |  Sedot: %d  |  Jual: %d  |  Bridge: %d  |  Dirt: %d  |  Food: %d  |  RTP: %d",
+                    "Market: %s | Orders: %d/%d | Scoops: %d | Sold: %d | RTP: %d",
                     fmt_money(b.autoLava.lastMarketBucketPrice).c_str(),
                     b.autoLava.deliveredCount, b.autoLava.orderedAmount,
-                    b.autoLava.lavaScooped, b.autoLava.lavaSold,
-                    b.autoLava.blocksBridged, b.autoLava.dirtStacksBought, b.autoLava.foodStacksBought, b.autoLava.rtpCount);
+                    b.autoLava.lavaScooped, b.autoLava.lavaSold, b.autoLava.rtpCount);
                 ImGui::TextColored(g_theme.online,
-                    "Profit terakhir: %s  |  Total profit dikirim ke Auto-Pay (%s): %s",
+                    "Last Profit: %s  |  Paid (%s): %s",
                     fmt_money(b.autoLava.lastCycleProfit).c_str(),
                     b.autoPayTarget.empty() ? "-" : b.autoPayTarget.c_str(),
                     fmt_money(b.autoLava.totalProfitPaid).c_str());
@@ -2392,55 +2435,34 @@ static void render_subtab_automation(UiState& ui, const BotSnapshot& b, const Ba
 
                 if (ImGui::BeginTable("##al_cfg", 2, ImGuiTableFlags_SizingStretchSame)) {
                     ImGui::TableNextRow();
-                    ImGui::TableNextColumn();
-                    ImGui::TextColored(g_theme.text_muted, "Outbid Markup (+%% di atas termahal)");
-                    ImGui::SetNextItemWidth(-1);
-                    ImGui::InputInt("##al_pct", &ui.autolava_markup_pct, 1, 5);
-
-                    ImGui::TableNextColumn();
-                    ImGui::TextColored(g_theme.text_muted, "Max Harga/Bucket (0 = ikut pasar)");
-                    ImGui::SetNextItemWidth(-1);
-                    ImGui::InputInt("##al_maxp", &ui.autolava_max_price, 100, 1000);
+                    ImGui::TableNextColumn(); ImGui::TextColored(g_theme.text_muted, "Outbid Markup (%%)"); ImGui::SetNextItemWidth(-1); ImGui::InputInt("##al_pct", &ui.autolava_markup_pct, 1, 5);
+                    ImGui::TableNextColumn(); ImGui::TextColored(g_theme.text_muted, "Max Price / Bucket"); ImGui::SetNextItemWidth(-1); ImGui::InputInt("##al_maxp", &ui.autolava_max_price, 100, 1000);
 
                     ImGui::TableNextRow();
-                    ImGui::TableNextColumn();
-                    ImGui::TextColored(g_theme.text_muted, "Max Amount/Order (0 = semua saldo)");
-                    ImGui::SetNextItemWidth(-1);
-                    ImGui::InputInt("##al_maxa", &ui.autolava_max_amount, 16, 64);
-
-                    ImGui::TableNextColumn();
-                    ImGui::TextColored(g_theme.text_muted, "Saldo Cadangan ($ tidak dipakai)");
-                    ImGui::SetNextItemWidth(-1);
-                    ImGui::InputInt("##al_res", &ui.autolava_reserve_bal, 1000, 10000);
+                    ImGui::TableNextColumn(); ImGui::TextColored(g_theme.text_muted, "Max Order Amount"); ImGui::SetNextItemWidth(-1); ImGui::InputInt("##al_maxa", &ui.autolava_max_amount, 16, 64);
+                    ImGui::TableNextColumn(); ImGui::TextColored(g_theme.text_muted, "Reserve Balance ($)"); ImGui::SetNextItemWidth(-1); ImGui::InputInt("##al_res", &ui.autolava_reserve_bal, 1000, 10000);
 
                     ImGui::TableNextRow();
-                    ImGui::TableNextColumn();
-                    ImGui::TextColored(g_theme.text_muted, "Radius Scan Lautan Lava (0=full render)");
-                    ImGui::SetNextItemWidth(-1);
-                    ImGui::InputInt("##al_rad", &ui.autolava_scan_radius, 8, 16);
+                    ImGui::TableNextColumn(); ImGui::TextColored(g_theme.text_muted, "Scan Radius"); ImGui::SetNextItemWidth(-1); ImGui::InputInt("##al_rad", &ui.autolava_scan_radius, 8, 16);
+                    ImGui::TableNextColumn(); ImGui::TextColored(g_theme.text_muted, "RTP Command"); ImGui::SetNextItemWidth(-1); ImGui::InputText("##al_rtp", ui.autolava_rtp_cmd, sizeof(ui.autolava_rtp_cmd));
 
-                    ImGui::TableNextColumn();
-                    ImGui::TextColored(g_theme.text_muted, "Perintah RTP");
-                    ImGui::SetNextItemWidth(-1);
-                    ImGui::InputText("##al_rtp", ui.autolava_rtp_cmd, sizeof(ui.autolava_rtp_cmd));
+                    ImGui::TableNextRow();
+                    ImGui::TableNextColumn(); ImGui::TextColored(g_theme.text_muted, "Max Dirt Price ($)"); ImGui::SetNextItemWidth(-1); ImGui::InputInt("##al_mdp", &ui.autolava_max_dirt_price, 1000, 10000);
+                    ImGui::TableNextColumn(); ImGui::TextColored(g_theme.text_muted, "Max Food Price ($)"); ImGui::SetNextItemWidth(-1); ImGui::InputInt("##al_mfp", &ui.autolava_max_food_price, 2000, 10000);
 
                     ImGui::EndTable();
                 }
 
-                ImGui::Checkbox("Ambil maksimal setengah inventory dari Order (sisanya untuk lava)##al_half", &ui.autolava_half_inv);
-                ImGui::Checkbox("Auto-Bridge (bikin jalan ke lautan lava)##al_br", &ui.autolava_auto_bridge);
+                ImGui::Checkbox("Half Inventory Collect##al_half", &ui.autolava_half_inv);
                 ImGui::SameLine(0, 14);
-                ImGui::Checkbox("Auto-Beli Dirt (/ah dirt)##al_dirt", &ui.autolava_auto_buy_dirt);
-                ImGui::Checkbox("Auto-Beli Golden Carrot (/ah) + Auto-Eat##al_food", &ui.autolava_auto_buy_food);
-                ImGui::Checkbox("Kirim %% profit ke Auto-Pay (sisanya modal AutoLava lagi)##al_payp", &ui.autolava_pay_half_profit);
+                ImGui::Checkbox("Auto-Bridge##al_br", &ui.autolava_auto_bridge);
+                ImGui::Checkbox("Auto-Buy Dirt##al_dirt", &ui.autolava_auto_buy_dirt);
+                ImGui::SameLine(0, 14);
+                ImGui::Checkbox("Auto-Buy Food##al_food", &ui.autolava_auto_buy_food);
+                ImGui::Checkbox("Auto-Pay Profit %##al_payp", &ui.autolava_pay_half_profit);
                 ImGui::SameLine(0, 10);
-                ImGui::SetNextItemWidth(110);
-                ImGui::InputInt("%##al_ppct", &ui.autolava_profit_pay_pct, 5, 10);
-                ImGui::SetNextItemWidth(170);
-                ImGui::InputInt("Max Dirt ($)##al_mdp", &ui.autolava_max_dirt_price, 1000, 10000);
-                ImGui::SameLine(0, 10);
-                ImGui::SetNextItemWidth(170);
-                ImGui::InputInt("Max G.Carrot ($)##al_mfp", &ui.autolava_max_food_price, 2000, 10000);
+                ImGui::SetNextItemWidth(96);
+                ImGui::InputInt("##al_ppct", &ui.autolava_profit_pay_pct, 5, 10);
                 ImGui::Spacing();
 
                 auto build_al_cfg = [&]() {
@@ -2463,21 +2485,26 @@ static void render_subtab_automation(UiState& ui, const BotSnapshot& b, const Ba
                     return p;
                 };
 
-                if (!b.autoLava.running) {
-                    if (AccentButton(FA_PLAY "  Mulai Auto Lava", ImVec2(190, 32))) {
-                        post_bot(b.id, "/autolava/start", build_al_cfg());
-                        ui.show_toast("Auto Lava dimulai");
+                if (ImGui::BeginTable("##al_btns", 2, ImGuiTableFlags_SizingStretchSame)) {
+                    ImGui::TableNextRow();
+                    ImGui::TableNextColumn();
+                    if (!b.autoLava.running) {
+                        if (AccentButton(FA_PLAY "  Start Auto Lava", ImVec2(-1, 32))) {
+                            post_bot(b.id, "/autolava/start", build_al_cfg());
+                            ui.show_toast("Auto Lava started");
+                        }
+                    } else {
+                        if (SubtleButton(FA_STOP "  Stop Auto Lava", ImVec2(-1, 32))) {
+                            post_bot(b.id, "/autolava/stop");
+                            ui.show_toast("Auto Lava stopped");
+                        }
                     }
-                } else {
-                    if (SubtleButton(FA_STOP "  Stop Auto Lava", ImVec2(190, 32))) {
-                        post_bot(b.id, "/autolava/stop");
-                        ui.show_toast("Auto Lava dihentikan");
+                    ImGui::TableNextColumn();
+                    if (SubtleButton("Save Config##al_save", ImVec2(-1, 32))) {
+                        post_bot(b.id, "/autolava/config", build_al_cfg());
+                        ui.show_toast("Auto Lava config saved");
                     }
-                }
-                ImGui::SameLine(0, 8);
-                if (SubtleButton("Simpan Pengaturan##al_save", ImVec2(160, 32))) {
-                    post_bot(b.id, "/autolava/config", build_al_cfg());
-                    ui.show_toast("Pengaturan Auto Lava disimpan");
+                    ImGui::EndTable();
                 }
             }
         }
@@ -2514,12 +2541,12 @@ static void render_subtab_profile(UiState& ui, const BotSnapshot& b, const Backe
     };
 
     if (BeginCard("##bot_profile_save", FA_ROTATE "  Profile Editor", ImVec2(left_w, 0))) {
-        ImGui::Text("Akun Aktif: %s", b.username.c_str());
+        ImGui::Text("Account: %s", b.username.c_str());
         ImGui::SameLine(0, 12);
         ImGui::TextColored(g_theme.text_muted, "Uptime: %s", fmt_uptime(b.uptimeSec).c_str());
         ImGui::Spacing();
 
-        ImGui::TextColored(g_theme.text_muted, "Label Profil");
+        ImGui::TextColored(g_theme.text_muted, "Profile Name");
         ImGui::SetNextItemWidth(-1); ImGui::InputText("##pr_lbl", ui.prof_label, sizeof(ui.prof_label));
 
         if (ImGui::BeginTable("##pr_srv_tbl", 2, ImGuiTableFlags_SizingStretchProp)) {
@@ -2531,18 +2558,18 @@ static void render_subtab_profile(UiState& ui, const BotSnapshot& b, const Backe
             ImGui::EndTable();
         }
 
-        ImGui::TextColored(g_theme.text_muted, "Versi Bedrock");
+        ImGui::TextColored(g_theme.text_muted, "Version");
         ImGui::SetNextItemWidth(130); ImGui::InputText("##pr_v", ui.prof_version, sizeof(ui.prof_version));
         ImGui::SameLine(0, 12);
         ImGui::Checkbox("Offline Mode##pr_off", &ui.prof_offline);
 
         const char* p_preview = (ui.prof_proxy_idx > 0 && ui.prof_proxy_idx <= static_cast<int>(snap.proxies.size()))
             ? snap.proxies[ui.prof_proxy_idx - 1].host.c_str()
-            : "Direct (Tanpa Proxy)";
+            : "Direct";
         ImGui::TextColored(g_theme.text_muted, "Proxy");
         ImGui::SetNextItemWidth(-1);
         if (ImGui::BeginCombo("##pr_px", p_preview)) {
-            if (ImGui::Selectable("Direct (Tanpa Proxy)", ui.prof_proxy_idx == 0)) ui.prof_proxy_idx = 0;
+            if (ImGui::Selectable("Direct", ui.prof_proxy_idx == 0)) ui.prof_proxy_idx = 0;
             for (int i = 0; i < static_cast<int>(snap.proxies.size()); ++i) {
                 std::string lbl = snap.proxies[i].host + ":" + std::to_string(snap.proxies[i].port);
                 if (ImGui::Selectable(lbl.c_str(), ui.prof_proxy_idx == i + 1)) ui.prof_proxy_idx = i + 1;
@@ -2557,24 +2584,24 @@ static void render_subtab_profile(UiState& ui, const BotSnapshot& b, const Backe
         ImGui::Checkbox("Auto-Sell##pr_asl", &ui.prof_autosell); ImGui::SameLine(0, 14);
         ImGui::Checkbox("Auto-Pay##pr_apy", &ui.prof_autopay);
 
-        ImGui::TextColored(g_theme.text_muted, "Target Auto-Pay");
+        ImGui::TextColored(g_theme.text_muted, "Auto-Pay Target");
         ImGui::SetNextItemWidth(-1);
-        ImGui::InputTextWithHint("##pr_pt", "Sannbets", ui.prof_autopay_target, sizeof(ui.prof_autopay_target));
+        ImGui::InputTextWithHint("##pr_pt", "Player username...", ui.prof_autopay_target, sizeof(ui.prof_autopay_target));
         ImGui::Spacing();
 
         if (ImGui::BeginTable("##pr_act_btns", 2, ImGuiTableFlags_SizingStretchSame)) {
             ImGui::TableNextRow();
             ImGui::TableNextColumn();
-            if (AccentButton("Simpan Profil", ImVec2(-1, 30))) {
+            if (AccentButton("Save Profile", ImVec2(-1, 30))) {
                 g_backend.post_async("/api/profiles", build_profile_payload());
-                ui.show_toast("Profil disimpan");
+                ui.show_toast("Profile saved");
             }
             ImGui::TableNextColumn();
             if (SubtleButton("Save & Reconnect", ImVec2(-1, 30))) {
                 auto payload = build_profile_payload();
                 g_backend.post_async("/api/profiles", payload);
                 post_bot(b.id, "/reconnect", payload);
-                ui.show_toast("Menyimpan & reconnect...");
+                ui.show_toast("Saving & reconnecting...");
             }
             ImGui::EndTable();
         }
@@ -2583,12 +2610,12 @@ static void render_subtab_profile(UiState& ui, const BotSnapshot& b, const Backe
 
     ImGui::SameLine(0, 10.0f);
 
-    if (BeginCard("##bot_saved_profiles", FA_DATABASE "  Daftar Profil Tersimpan", ImVec2(right_w, ImGui::GetContentRegionAvail().y))) {
+    if (BeginCard("##bot_saved_profiles", FA_DATABASE "  Saved Profiles", ImVec2(right_w, ImGui::GetContentRegionAvail().y))) {
         if (ImGui::BeginTable("##prof_tbl", 4, ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY, ImGui::GetContentRegionAvail())) {
             ImGui::TableSetupColumn("Username", ImGuiTableColumnFlags_WidthStretch, 0.28f);
             ImGui::TableSetupColumn("Server", ImGuiTableColumnFlags_WidthStretch, 0.34f);
             ImGui::TableSetupColumn("Auto", ImGuiTableColumnFlags_WidthFixed, 44);
-            ImGui::TableSetupColumn("Aksi", ImGuiTableColumnFlags_WidthFixed, 162);
+            ImGui::TableSetupColumn("Actions", ImGuiTableColumnFlags_WidthFixed, 174);
             ImGui::TableHeadersRow();
             for (size_t i = 0; i < snap.profiles.size(); ++i) {
                 const auto& pr = snap.profiles[i];
@@ -2598,7 +2625,7 @@ static void render_subtab_profile(UiState& ui, const BotSnapshot& b, const Backe
                 ImGui::TableNextColumn(); ImGui::TextColored(g_theme.text_muted, "%s:%d", pr.host.c_str(), pr.port);
                 ImGui::TableNextColumn(); ImGui::TextColored(pr.autoStart ? g_theme.online : g_theme.text_muted, pr.autoStart ? "ON" : "-");
                 ImGui::TableNextColumn();
-                if (AccentButton("Play##pl", ImVec2(48, 22))) {
+                if (AccentButton("Run##pl", ImVec2(52, 24))) {
                     auto p = mini_json::Value::make_obj();
                     p.obj["name"] = mini_json::Value::make_str(pr.name.empty() ? pr.host : pr.name);
                     p.obj["host"] = mini_json::Value::make_str(pr.host);
@@ -2611,10 +2638,10 @@ static void render_subtab_profile(UiState& ui, const BotSnapshot& b, const Backe
                     p.obj["autoPay"] = mini_json::Value::make_bool(pr.autoPay);
                     p.obj["autoPayTarget"] = mini_json::Value::make_str(pr.autoPayTarget);
                     g_backend.post_async("/api/bot/connect", p);
-                    ui.show_toast(("Menjalankan profil " + pr.username).c_str());
+                    ui.show_toast(("Starting " + pr.username).c_str());
                 }
                 ImGui::SameLine(0, 4);
-                if (SubtleButton("Load##pld", ImVec2(44, 22))) {
+                if (SubtleButton("Load##pld", ImVec2(52, 24))) {
                     std::snprintf(ui.prof_label, sizeof(ui.prof_label), "%s", pr.name.c_str());
                     std::snprintf(ui.prof_host, sizeof(ui.prof_host), "%s", pr.host.c_str());
                     ui.prof_port = pr.port;
@@ -2628,12 +2655,12 @@ static void render_subtab_profile(UiState& ui, const BotSnapshot& b, const Backe
                     for (size_t pi = 0; pi < snap.proxies.size(); ++pi) {
                         if (snap.proxies[pi].id == pr.proxyId) { ui.prof_proxy_idx = static_cast<int>(pi) + 1; break; }
                     }
-                    ui.show_toast("Profil dimuat ke editor");
+                    ui.show_toast("Profile loaded");
                 }
                 ImGui::SameLine(0, 4);
-                if (SubtleButton("X##pdel", ImVec2(32, 22))) {
+                if (SubtleButton("Del##pdel", ImVec2(48, 24))) {
                     g_backend.del_async("/api/profiles/" + pr.id);
-                    ui.show_toast("Profil dihapus");
+                    ui.show_toast("Profile deleted");
                 }
                 ImGui::PopID();
             }
@@ -2644,32 +2671,34 @@ static void render_subtab_profile(UiState& ui, const BotSnapshot& b, const Backe
 }
 
 static void render_subtab_logs(UiState& ui, const BotSnapshot& b) {
-    float avail_w = ImGui::GetContentRegionAvail().x;
-    float third_w = (avail_w - 12.0f) / 3.0f;
-
-    auto ltab = [&](const char* lbl, int idx) {
-        bool act = (ui.logs_subtab == idx);
-        ImGui::PushStyleColor(ImGuiCol_Button, act ? g_theme.accent_dim : g_theme.bg_card);
-        ImGui::PushStyleColor(ImGuiCol_Text, act ? g_theme.text_primary : g_theme.text_muted);
-        if (ImGui::Button(lbl, ImVec2(third_w, 26))) ui.logs_subtab = idx;
-        if (act) {
-            ImVec2 a = ImGui::GetItemRectMin(), m = ImGui::GetItemRectMax();
-            ImGui::GetWindowDrawList()->AddRectFilled(ImVec2(a.x, m.y - 2.0f), m, ImGui::GetColorU32(g_theme.accent));
-        }
-        ImGui::PopStyleColor(2);
-    };
-    ltab("All Logs", 0); ImGui::SameLine(0, 6);
-    ltab("Server Chat", 1); ImGui::SameLine(0, 6);
-    ltab("Packets / Traffic", 2);
+    if (ImGui::BeginTable("##log_tabs", 3, ImGuiTableFlags_SizingStretchSame)) {
+        ImGui::TableNextRow();
+        auto ltab = [&](const char* lbl, int idx) {
+            ImGui::TableNextColumn();
+            bool act = (ui.logs_subtab == idx);
+            ImGui::PushStyleColor(ImGuiCol_Button, act ? g_theme.accent_dim : g_theme.bg_card);
+            ImGui::PushStyleColor(ImGuiCol_Text, act ? g_theme.text_primary : g_theme.text_muted);
+            if (ImGui::Button(lbl, ImVec2(-1, 28))) ui.logs_subtab = idx;
+            if (act) {
+                ImVec2 a = ImGui::GetItemRectMin(), m = ImGui::GetItemRectMax();
+                ImGui::GetWindowDrawList()->AddRectFilled(ImVec2(a.x, m.y - 2.0f), m, ImGui::GetColorU32(g_theme.accent));
+            }
+            ImGui::PopStyleColor(2);
+        };
+        ltab("All Logs", 0);
+        ltab("Server Chat", 1);
+        ltab("Packets", 2);
+        ImGui::EndTable();
+    }
     ImGui::Spacing();
 
-    ImGui::AlignTextToFramePadding(); ImGui::Text("Auto scroll");
+    ImGui::AlignTextToFramePadding(); ImGui::Text("Auto-scroll");
     ImGui::SameLine(0, 6); ToggleSwitch("##bl_auto", &ui.log_autoscroll);
-    ImGui::SameLine(0, 10);
+    ImGui::SameLine(0, 12);
     ImGui::SetNextItemWidth(240);
-    ImGui::InputTextWithHint("##bl_filter", "Cari pesan / paket...", ui.log_filter, sizeof(ui.log_filter));
+    ImGui::InputTextWithHint("##bl_filter", "Filter logs...", ui.log_filter, sizeof(ui.log_filter));
     ImGui::SameLine(0, 6);
-    if (SubtleButton("Clear Filter")) ui.log_filter[0] = '\0';
+    if (SubtleButton("Clear", ImVec2(72, 28))) ui.log_filter[0] = '\0';
 
     std::string q = to_lower(ui.log_filter);
     float term_h = std::max(120.0f, ImGui::GetContentRegionAvail().y - 38.0f);
@@ -2689,7 +2718,7 @@ static void render_subtab_logs(UiState& ui, const BotSnapshot& b) {
                 if (!q.empty() && to_lower(cl.message).find(q) == std::string::npos) continue;
                 ImVec4 c = cl.is_system ? g_theme.text_muted : ImVec4(0.38f, 0.78f, 0.98f, 1.0f);
                 if (cl.message.find("error") != std::string::npos || cl.message.find("ban") != std::string::npos) c = g_theme.danger;
-                else if (cl.message.find("sukses") != std::string::npos || cl.message.find("$") != std::string::npos) c = g_theme.online;
+                else if (cl.message.find("success") != std::string::npos || cl.message.find("$") != std::string::npos) c = g_theme.online;
                 RenderMcChatLine(cl.is_system ? "[SYS] " : "", cl, c);
             }
         }
@@ -2702,11 +2731,11 @@ static void render_subtab_logs(UiState& ui, const BotSnapshot& b) {
     ImGui::PopStyleColor();
 
     ImGui::Spacing();
-    float sw = std::max(100.0f, ImGui::GetContentRegionAvail().x - 74.0f);
+    float sw = std::max(100.0f, ImGui::GetContentRegionAvail().x - 86.0f);
     ImGui::SetNextItemWidth(sw);
-    bool ent = ImGui::InputTextWithHint("##lsay", "Say atau /command...", ui.logs_say_input, sizeof(ui.logs_say_input), ImGuiInputTextFlags_EnterReturnsTrue);
+    bool ent = ImGui::InputTextWithHint("##lsay", "Message or /command...", ui.logs_say_input, sizeof(ui.logs_say_input), ImGuiInputTextFlags_EnterReturnsTrue);
     ImGui::SameLine(0, 6);
-    if (AccentButton("Send", ImVec2(68, 0)) || ent) {
+    if (AccentButton("Send", ImVec2(80, 30)) || ent) {
         if (ui.logs_say_input[0]) {
             auto p = mini_json::Value::make_obj(); p.obj["message"] = mini_json::Value::make_str(ui.logs_say_input);
             post_bot(b.id, "/chat", p);
@@ -2719,17 +2748,16 @@ void render_page_bots(UiState& ui, const BackendSnapshot& snap) {
     ImVec2 avail = ImGui::GetContentRegionAvail();
     const float sidebar_w = 264.0f;
 
-    // --- LEFT FLEET SIDEBAR (Lucifer style) ---
     ImGui::PushStyleColor(ImGuiCol_ChildBg, g_theme.bg_sidebar);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10, 10));
     if (ImGui::BeginChild("##bots_sidebar", ImVec2(sidebar_w, avail.y), ImGuiChildFlags_Borders)) {
-        if (AccentButton(FA_PLUS "  Add bot", ImVec2(-1, 32))) ui.open_add_bot_modal = true;
+        if (AccentButton(FA_PLUS "  Add Bot", ImVec2(-1, 32))) ui.open_add_bot_modal = true;
         ImGui::Spacing();
 
         ImGui::SetNextItemWidth(sidebar_w - 94.0f);
-        ImGui::InputTextWithHint("##bots_filter", "Search bots", ui.fleet_search, sizeof(ui.fleet_search));
+        ImGui::InputTextWithHint("##bots_filter", "Search bots...", ui.fleet_search, sizeof(ui.fleet_search));
         ImGui::SameLine(0, 6);
-        if (SubtleButton("Clear", ImVec2(64, 0))) ui.fleet_search[0] = '\0';
+        if (SubtleButton("Clear", ImVec2(64, 28))) ui.fleet_search[0] = '\0';
 
         size_t count = snap.bots.size();
         if (ui.fleet_checked.size() != count) ui.fleet_checked.assign(count, false);
@@ -2747,10 +2775,11 @@ void render_page_bots(UiState& ui, const BackendSnapshot& snap) {
 
         int sel_count = 0;
         for (bool c : ui.fleet_checked) if (c) sel_count++;
-        if (SubtleButton(sel_count > 0 ? "Clear sel" : "Select all", ImVec2(0, 22))) {
+        if (SubtleButton(sel_count > 0 ? "Clear Sel" : "Select All", ImVec2(92, 24))) {
             std::fill(ui.fleet_checked.begin(), ui.fleet_checked.end(), sel_count == 0);
         }
         ImGui::SameLine(0, 8);
+        ImGui::AlignTextToFramePadding();
         ImGui::TextColored(g_theme.text_muted, "%zu bot(s)", count);
         ImGui::Separator();
 
@@ -2759,7 +2788,7 @@ void render_page_bots(UiState& ui, const BackendSnapshot& snap) {
         if (ImGui::BeginChild("##bot_rows", ImVec2(-1, list_h), 0)) {
             if (count == 0) {
                 ImGui::Spacing();
-                ImGui::TextColored(g_theme.text_muted, "Belum ada bot aktif");
+                ImGui::TextColored(g_theme.text_muted, "No bots yet");
             }
             for (size_t i = 0; i < count; ++i) {
                 const auto& b = snap.bots[i];
@@ -2794,9 +2823,9 @@ void render_page_bots(UiState& ui, const BackendSnapshot& snap) {
                 if (ImGui::BeginPopupContextItem("##bm")) {
                     if (b.status != "spawned" && ImGui::MenuItem("Connect")) post_bot(b.id, "/connect");
                     if (b.status == "spawned" || b.status == "connecting" || b.status == "awaiting_auth") {
-                        if (ImGui::MenuItem("Disconnect (Offline)")) g_backend.post_async("/api/bot/" + b.id + "/disconnect");
+                        if (ImGui::MenuItem("Disconnect")) g_backend.post_async("/api/bot/" + b.id + "/disconnect");
                     }
-                    if (ImGui::MenuItem("Remove dari List")) g_backend.post_async("/api/bot/" + b.id + "/remove");
+                    if (ImGui::MenuItem("Remove Bot")) g_backend.post_async("/api/bot/" + b.id + "/remove");
                     ImGui::EndPopup();
                 }
 
@@ -2806,19 +2835,23 @@ void render_page_bots(UiState& ui, const BackendSnapshot& snap) {
         ImGui::EndChild();
 
         ImGui::Separator();
-        float half = (ImGui::GetContentRegionAvail().x - 6.0f) * 0.5f;
-        if (SubtleButton("Start all", ImVec2(half, 28))) {
-            auto p = mini_json::Value::make_obj(); p.obj["includeAll"] = mini_json::Value::make_bool(true);
-            g_backend.post_async("/api/fleet/start-all", p);
-            ui.show_toast("Menyalakan semua profil...");
-        }
-        ImGui::SameLine(0, 6);
-        if (SubtleButton("Stop all", ImVec2(half, 28))) {
-            g_backend.post_async("/api/fleet/stop-all");
-            ui.show_toast("Semua bot di-disconnect (offline)");
+        if (ImGui::BeginTable("##sb_all_btns", 2, ImGuiTableFlags_SizingStretchSame)) {
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+            if (SubtleButton("Start All", ImVec2(-1, 28))) {
+                auto p = mini_json::Value::make_obj(); p.obj["includeAll"] = mini_json::Value::make_bool(true);
+                g_backend.post_async("/api/fleet/start-all", p);
+                ui.show_toast("Starting all profiles...");
+            }
+            ImGui::TableNextColumn();
+            if (SubtleButton("Stop All", ImVec2(-1, 28))) {
+                g_backend.post_async("/api/fleet/stop-all");
+                ui.show_toast("All bots disconnected");
+            }
+            ImGui::EndTable();
         }
         ImGui::Spacing();
-        if (SubtleButton(FA_TRASH "  Remove bot", ImVec2(-1, 28))) {
+        if (SubtleButton(FA_TRASH "  Remove Bot", ImVec2(-1, 28))) {
             if (sel_count > 0) {
                 for (size_t i = 0; i < count; ++i) {
                     if (ui.fleet_checked[i]) g_backend.post_async("/api/bot/" + snap.bots[i].id + "/remove");
@@ -2928,40 +2961,44 @@ void render_page_bots(UiState& ui, const BackendSnapshot& snap) {
 
         struct SubTab { const char* label; int id; };
         const SubTab subtabs[7] = {
-            { FA_HOME "  Main", 0 },
-            { FA_GLOBE "  World", 1 },
-            { FA_BOX "  Inventory", 2 },
-            { FA_USERS "  Players", 3 },
-            { FA_GEAR "  Automation", 4 },
-            { FA_ROTATE "  Profile", 5 },
-            { FA_TERMINAL "  Logs", 6 },
+            { FA_HOME " Main", 0 },
+            { FA_GLOBE " World", 1 },
+            { FA_BOX " Inventory", 2 },
+            { FA_USERS " Players", 3 },
+            { FA_GEAR " Automation", 4 },
+            { FA_ROTATE " Profile", 5 },
+            { FA_TERMINAL " Logs", 6 },
         };
-        float tab_w = (ImGui::GetContentRegionAvail().x - 30.0f) / 7.0f;
-        for (int i = 0; i < 7; ++i) {
-            if (i > 0) ImGui::SameLine(0, 5);
-            bool act = (ui.active_bot_subtab == subtabs[i].id);
-            ImGui::PushStyleColor(ImGuiCol_Button, act ? g_theme.accent_dim : ImVec4(0.08f, 0.095f, 0.135f, 0.55f));
-            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(g_theme.accent.x, g_theme.accent.y, g_theme.accent.z, 0.18f));
-            ImGui::PushStyleColor(ImGuiCol_Border, act ? ImVec4(g_theme.accent.x, g_theme.accent.y, g_theme.accent.z, 0.65f) : ImVec4(0, 0, 0, 0));
-            ImGui::PushStyleColor(ImGuiCol_Text, act ? g_theme.text_primary : g_theme.text_muted);
-            ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 9.0f);
-            if (ImGui::Button(subtabs[i].label, ImVec2(tab_w, 30))) {
-                if (ui.active_bot_subtab != subtabs[i].id) {
-                    ui.active_bot_subtab = subtabs[i].id;
-                    g_sfx.play(SfxKind::TabSwitch);
+        if (ImGui::BeginTable("##bot_subtabs", 7, ImGuiTableFlags_SizingStretchSame)) {
+            ImGui::TableNextRow();
+            for (int i = 0; i < 7; ++i) {
+                ImGui::TableNextColumn();
+                bool act = (ui.active_bot_subtab == subtabs[i].id);
+                ImGui::PushStyleColor(ImGuiCol_Button, act ? g_theme.accent_dim : ImVec4(0.08f, 0.095f, 0.135f, 0.55f));
+                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(g_theme.accent.x, g_theme.accent.y, g_theme.accent.z, 0.18f));
+                ImGui::PushStyleColor(ImGuiCol_Border, act ? ImVec4(g_theme.accent.x, g_theme.accent.y, g_theme.accent.z, 0.65f) : ImVec4(0, 0, 0, 0));
+                ImGui::PushStyleColor(ImGuiCol_Text, act ? g_theme.text_primary : g_theme.text_muted);
+                ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 9.0f);
+                ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(4, 6));
+                if (ImGui::Button(subtabs[i].label, ImVec2(-1, 30))) {
+                    if (ui.active_bot_subtab != subtabs[i].id) {
+                        ui.active_bot_subtab = subtabs[i].id;
+                        g_sfx.play(SfxKind::TabSwitch);
+                    }
                 }
+                if (act) {
+                    ImVec2 a = ImGui::GetItemRectMin(), m = ImGui::GetItemRectMax();
+                    ImGui::GetWindowDrawList()->AddRectFilled(
+                        ImVec2(a.x + 12, m.y - 2.5f),
+                        ImVec2(m.x - 12, m.y),
+                        ImGui::GetColorU32(g_theme.accent),
+                        2.0f
+                    );
+                }
+                ImGui::PopStyleVar(2);
+                ImGui::PopStyleColor(4);
             }
-            if (act) {
-                ImVec2 a = ImGui::GetItemRectMin(), m = ImGui::GetItemRectMax();
-                ImGui::GetWindowDrawList()->AddRectFilled(
-                    ImVec2(a.x + 14, m.y - 2.5f),
-                    ImVec2(m.x - 14, m.y),
-                    ImGui::GetColorU32(g_theme.accent),
-                    2.0f
-                );
-            }
-            ImGui::PopStyleVar();
-            ImGui::PopStyleColor(4);
+            ImGui::EndTable();
         }
         ImGui::Dummy(ImVec2(0, 3.0f));
         ImGui::Separator();
