@@ -1143,20 +1143,30 @@ static void render_subtab_world(UiState& ui, const BotSnapshot& b, const Backend
             dl->AddText(ImVec2(ha.x + padLeft, ha.y + (boxH - ts.y) * 0.5f), IM_COL32(236, 242, 250, 255), hud);
         }
 
-        // Mini Rotating Compass (just left of the floating circular sidebar toggle)
+        // Mini Compass: fixed N/E/S/W dial bezel + rotating heading needle (never drags 'N' around!)
         {
             ImVec2 cc(fab_center.x - 48.0f, fab_center.y);
-            dl->AddCircleFilled(cc, 20.0f, IM_COL32(12, 16, 24, 205), 24);
-            dl->AddCircle(cc, 20.0f, IM_COL32(90, 108, 138, 175), 24, 1.2f);
+            const float cr = 20.0f;
+            dl->AddCircleFilled(cc, cr, IM_COL32(12, 16, 24, 215), 28);
+            dl->AddCircle(cc, cr, IM_COL32(90, 108, 138, 185), 28, 1.2f);
+            // Subtle fixed E / S / W bezel ticks
+            dl->AddLine(ImVec2(cc.x + cr - 4.0f, cc.y), ImVec2(cc.x + cr - 1.5f, cc.y), IM_COL32(140, 156, 180, 165), 1.2f);
+            dl->AddLine(ImVec2(cc.x - cr + 1.5f, cc.y), ImVec2(cc.x - cr + 4.0f, cc.y), IM_COL32(140, 156, 180, 165), 1.2f);
+            dl->AddLine(ImVec2(cc.x, cc.y + cr - 4.0f), ImVec2(cc.x, cc.y + cr - 1.5f), IM_COL32(140, 156, 180, 165), 1.2f);
+            // Fixed 'N' badge centered at top of the dial
+            ImFont* f_cmp = g_fonts.semibold ? g_fonts.semibold : ImGui::GetFont();
+            ImVec2 n_sz = f_cmp->CalcTextSizeA(10.5f, FLT_MAX, 0.0f, "N");
+            dl->AddText(f_cmp, 10.5f, ImVec2(cc.x - n_sz.x * 0.5f, cc.y - cr + 1.5f), IM_COL32(252, 110, 110, 255), "N");
+            // Rotating heading needle: yaw=0 -> North (up), yaw=90 -> West (left), yaw=180 -> South (down), yaw=270 -> East (right)
             float yr = (isTop2D ? 0.0f : ui.world3d_yaw) * 3.14159265f / 180.0f;
-            float nx = -std::sin(yr) * 12.5f;
-            float ny = -std::cos(yr) * 12.5f;
-            dl->AddLine(cc, ImVec2(cc.x + nx, cc.y + ny), IM_COL32(239, 68, 68, 255), 2.2f);
-            dl->AddLine(cc, ImVec2(cc.x - nx * 0.6f, cc.y - ny * 0.6f), IM_COL32(160, 175, 198, 200), 1.6f);
-            dl->AddText(ImVec2(cc.x + nx * 1.15f - 4.0f, cc.y + ny * 1.15f - 6.0f), IM_COL32(252, 120, 120, 255), "N");
+            float hx = -std::sin(yr) * 10.5f;
+            float hy = -std::cos(yr) * 10.5f;
+            dl->AddLine(cc, ImVec2(cc.x + hx, cc.y + hy), IM_COL32(239, 68, 68, 255), 2.3f);
+            dl->AddLine(cc, ImVec2(cc.x - hx * 0.55f, cc.y - hy * 0.55f), IM_COL32(168, 184, 206, 205), 1.7f);
+            dl->AddCircleFilled(cc, 2.2f, IM_COL32(240, 245, 252, 240), 12);
         }
 
-        if (hovered && hoverHit.hit && !ui.world3d_selecting) {
+        if (ui.world3d_show_badges && hovered && hoverHit.hit && !ui.world3d_selecting) {
             int hx = w3.originX + hoverHit.dx;
             int hy = w3.originY + hoverHit.dy;
             int hz = w3.originZ + hoverHit.dz;
@@ -1311,7 +1321,7 @@ static void render_subtab_world(UiState& ui, const BotSnapshot& b, const Backend
             if (dr_toggle("Follow Bot", "##w3fol", &ui.world3d_follow_bot) && ui.world3d_follow_bot) {
                 ui.world3d_pan_x = 0.0f; ui.world3d_pan_y = 0.0f; ui.world3d_pan_z = 0.0f;
             }
-            dr_toggle("Badges", "##w3bdg", &ui.world3d_show_badges);
+            dr_toggle("Block Labels", "##w3bdg", &ui.world3d_show_badges);
             dr_toggle("Grid", "##w3grd", &ui.world3d_show_grid);
             if (dr_toggle("Cut Y", "##w3cut", &ui.world3d_cut_enabled) && ui.world3d_cut_enabled && w3.valid) {
                 ui.world3d_cut_y = w3.originY + 12;
@@ -2405,6 +2415,42 @@ static void render_subtab_automation(UiState& ui, const BotSnapshot& b, const Ba
                         ImGui::EndTable();
                     }
                 } else {
+                    if (ImGui::BeginTable("##q_set_pos", 2, ImGuiTableFlags_SizingStretchSame)) {
+                        int bx_i = static_cast<int>(std::floor(b.posX));
+                        int by_i = static_cast<int>(std::floor(b.posY - 1.62 + 0.05));
+                        int bz_i = static_cast<int>(std::floor(b.posZ));
+                        ImGui::TableNextRow();
+                        ImGui::TableNextColumn();
+                        if (SubtleButton(FA_GLOBE "  Set Pos 1 (Bot)##qsp1", ImVec2(-1, 28))) {
+                            ui.quarry_x1 = bx_i;
+                            ui.quarry_y1 = by_i;
+                            ui.quarry_z1 = bz_i;
+                            g_sfx.play(SfxKind::Click);
+                            if (ui.coords_hidden_runtime) {
+                                ui.show_toast("Pos 1 set from bot");
+                            } else {
+                                char tb[80];
+                                std::snprintf(tb, sizeof(tb), "Pos 1 set (%d, %d, %d)", bx_i, by_i, bz_i);
+                                ui.show_toast(tb);
+                            }
+                        }
+                        ImGui::TableNextColumn();
+                        if (SubtleButton(FA_GLOBE "  Set Pos 2 (Bot)##qsp2", ImVec2(-1, 28))) {
+                            ui.quarry_x2 = bx_i;
+                            ui.quarry_y2 = by_i;
+                            ui.quarry_z2 = bz_i;
+                            g_sfx.play(SfxKind::Click);
+                            if (ui.coords_hidden_runtime) {
+                                ui.show_toast("Pos 2 set from bot");
+                            } else {
+                                char tb[80];
+                                std::snprintf(tb, sizeof(tb), "Pos 2 set (%d, %d, %d)", bx_i, by_i, bz_i);
+                                ui.show_toast(tb);
+                            }
+                        }
+                        ImGui::EndTable();
+                    }
+                    ImGui::Spacing();
                     if (ImGui::BeginTable("##q_xyz", 3, ImGuiTableFlags_SizingStretchSame)) {
                         ImGui::TableNextRow();
                         ImGui::TableNextColumn(); ImGui::TextColored(g_theme.text_muted, "X1"); ImGui::SetNextItemWidth(-1); ImGui::InputInt("##qx1", &ui.quarry_x1, 0, 0);
@@ -2416,6 +2462,10 @@ static void render_subtab_automation(UiState& ui, const BotSnapshot& b, const Ba
                         ImGui::TableNextColumn(); ImGui::TextColored(g_theme.text_muted, "Z2"); ImGui::SetNextItemWidth(-1); ImGui::InputInt("##qz2", &ui.quarry_z2, 0, 0);
                         ImGui::EndTable();
                     }
+                    int dx_q = std::abs(ui.quarry_x2 - ui.quarry_x1) + 1;
+                    int dy_q = std::abs(ui.quarry_y2 - ui.quarry_y1) + 1;
+                    int dz_q = std::abs(ui.quarry_z2 - ui.quarry_z1) + 1;
+                    ImGui::TextColored(g_theme.text_muted, "Area: %d x %d x %d (%d blocks)", dx_q, dy_q, dz_q, dx_q * dy_q * dz_q);
                 }
                 ImGui::Checkbox("Shard 3x3x1##qsh", &ui.quarry_shard_pickaxe);
                 ImGui::SameLine(0, 14);
