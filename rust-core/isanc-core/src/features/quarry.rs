@@ -381,24 +381,49 @@ impl QuarryEngine {
         let dz = stand_z as f64 + 0.5 - bot_z;
         let dist_xz = (dx * dx + dz * dz).sqrt();
         if dist_xz > 0.70 {
-            // Check if a block directly in front along travel path is blocking us -> clear it!
-            let step_dx = if dx.abs() > dz.abs() { dx.signum() as i32 } else { 0 };
-            let step_dz = if dz.abs() >= dx.abs() { dz.signum() as i32 } else { 0 };
             let cur_bx = bot_x.floor() as i32;
             let cur_by = bot_feet_y.round() as i32;
             let cur_bz = bot_z.floor() as i32;
-            let nx = cur_bx + step_dx;
-            let nz = cur_bz + step_dz;
-            if world.is_solid(nx, cur_by + 1, nz) {
-                self.broken_count += if self.config.shard_3x3x1 { 9 } else { 1 };
-                return Ok(QuarryAction::BreakBlock(nx, cur_by + 1, nz));
+            // Check primary and secondary travel axes so diagonal travel never gets wedged on a wall!
+            let mut step_dirs: Vec<(i32, i32)> = Vec::new();
+            if dx.abs() >= dz.abs() {
+                if dx.abs() > 0.15 { step_dirs.push((dx.signum() as i32, 0)); }
+                if dz.abs() > 0.15 { step_dirs.push((0, dz.signum() as i32)); }
+            } else {
+                if dz.abs() > 0.15 { step_dirs.push((0, dz.signum() as i32)); }
+                if dx.abs() > 0.15 { step_dirs.push((dx.signum() as i32, 0)); }
             }
-            if world.is_solid(nx, cur_by, nz) {
-                self.broken_count += 1;
-                return Ok(QuarryAction::BreakBlock(nx, cur_by, nz));
+            for (sdx, sdz) in &step_dirs {
+                let nx = cur_bx + sdx;
+                let nz = cur_bz + sdz;
+                if world.is_solid(nx, cur_by + 1, nz) {
+                    self.broken_count += if self.config.shard_3x3x1 { 9 } else { 1 };
+                    return Ok(QuarryAction::BreakBlock(nx, cur_by + 1, nz));
+                }
+                if world.is_solid(nx, cur_by, nz) {
+                    self.broken_count += 1;
+                    return Ok(QuarryAction::BreakBlock(nx, cur_by, nz));
+                }
             }
-            if !world.is_solid(nx, cur_by - 1, nz) && self.config.auto_bridge {
-                return Ok(QuarryAction::PlaceBridge(nx, cur_by - 1, nz));
+            if let Some(&(sdx, sdz)) = step_dirs.first() {
+                let nx = cur_bx + sdx;
+                let nz = cur_bz + sdz;
+                if !world.is_solid(nx, cur_by - 1, nz) && self.config.auto_bridge {
+                    return Ok(QuarryAction::PlaceBridge(nx, cur_by - 1, nz));
+                }
+            }
+            // If we're already close enough to the lane wall (<= 1.4m) and it's solid, break it right away!
+            if dist_xz <= 1.40 {
+                let wall_x = stand_x + fx;
+                let wall_z = stand_z + fz;
+                if world.is_solid(wall_x, stand_y + 1, wall_z) {
+                    self.broken_count += if self.config.shard_3x3x1 { 9 } else { 1 };
+                    return Ok(QuarryAction::BreakBlock(wall_x, stand_y + 1, wall_z));
+                }
+                if world.is_solid(wall_x, stand_y, wall_z) {
+                    self.broken_count += 1;
+                    return Ok(QuarryAction::BreakBlock(wall_x, stand_y, wall_z));
+                }
             }
             return Ok(QuarryAction::WalkTo(
                 stand_x as f64 + 0.5,

@@ -46,16 +46,19 @@ pub mod id {
     pub const PLAYER_SKIN: u32 = 93;
     pub const MODAL_FORM_REQUEST: u32 = 100;
     pub const MODAL_FORM_RESPONSE: u32 = 101;
+    pub const UPDATE_BLOCK_SYNCED: u32 = 110;
     pub const MOVE_ENTITY_DELTA: u32 = 111;
     pub const SET_LOCAL_PLAYER_INITIALIZED: u32 = 113;
     pub const NETWORK_STACK_LATENCY: u32 = 115;
     pub const CLIENT_CACHE_STATUS: u32 = 129;
+    pub const UPDATE_BLOCK_PROPERTIES: u32 = 134;
     pub const NETWORK_SETTINGS: u32 = 143;
     pub const PLAYER_AUTH_INPUT: u32 = 144;
     pub const ITEM_STACK_REQUEST: u32 = 147;
     pub const ITEM_STACK_RESPONSE: u32 = 148;
     pub const CORRECT_PLAYER_MOVE_PREDICTION: u32 = 161;
     pub const ITEM_REGISTRY: u32 = 162;
+    pub const UPDATE_SUBCHUNK_BLOCKS: u32 = 172;
     pub const SUBCHUNK: u32 = 174;
     pub const SUBCHUNK_REQUEST: u32 = 175;
     pub const REQUEST_NETWORK_SETTINGS: u32 = 193;
@@ -704,6 +707,51 @@ fn parse_custom_block_state_count_nbt(r: &mut Reader<'_>) -> Result<usize> {
                     skip_network_nbt_payload(r, elem_tag, 1)?;
                 }
             }
+        } else if tag == 9 && kbytes == b"traits" {
+            let elem_tag = r.read_u8()?;
+            let n = r.read_zigzag32()?.max(0) as usize;
+            for _ in 0..n {
+                if elem_tag == 10 {
+                    loop {
+                        let ttag = r.read_u8()?;
+                        if ttag == 0 {
+                            break;
+                        }
+                        let tklen = r.read_var_u32()? as usize;
+                        let tkbytes = r.read_bytes(tklen)?;
+                        if ttag == 10 && tkbytes == b"enabled_states" {
+                            loop {
+                                let stag = r.read_u8()?;
+                                if stag == 0 {
+                                    break;
+                                }
+                                let sklen = r.read_var_u32()? as usize;
+                                let skbytes = r.read_bytes(sklen)?;
+                                if stag == 1 {
+                                    let on = r.read_u8()? != 0;
+                                    if on {
+                                        if skbytes == b"minecraft:cardinal_direction" {
+                                            total = total.saturating_mul(4);
+                                        } else if skbytes == b"minecraft:facing_direction"
+                                            || skbytes == b"minecraft:block_face"
+                                        {
+                                            total = total.saturating_mul(6);
+                                        } else if skbytes == b"minecraft:vertical_half" {
+                                            total = total.saturating_mul(2);
+                                        }
+                                    }
+                                } else {
+                                    skip_network_nbt_payload(r, stag, 3)?;
+                                }
+                            }
+                        } else {
+                            skip_network_nbt_payload(r, ttag, 2)?;
+                        }
+                    }
+                } else {
+                    skip_network_nbt_payload(r, elem_tag, 1)?;
+                }
+            }
         } else {
             skip_network_nbt_payload(r, tag, 1)?;
         }
@@ -932,6 +980,26 @@ pub fn decode_set_entity_motion(body: &[u8]) -> Result<(u64, [f32; 3])> {
     let runtime_entity_id = r.read_var_u64()?;
     let velocity = r.read_vec3f()?;
     Ok((runtime_entity_id, velocity))
+}
+
+/// Decode `update_subchunk_blocks` (packet 172) primary layer (`blocks` array).
+/// Returns `(world_block_pos, block_runtime_id)` pairs.
+pub fn decode_update_subchunk_blocks(body: &[u8]) -> Result<Vec<([i32; 3], u32)>> {
+    let mut r = Reader::new(body);
+    let _cx = r.read_zigzag32()?;
+    let _cy = r.read_zigzag32()?;
+    let _cz = r.read_zigzag32()?;
+    let count = r.read_var_u32()?.min(4096) as usize;
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let pos = r.read_block_coords()?;
+        let rid = r.read_var_u32()?;
+        let _flags = r.read_var_u32()?;
+        let _entity_uid = r.read_zigzag64()?;
+        let _transition = r.read_var_u32()?;
+        out.push((pos, rid));
+    }
+    Ok(out)
 }
 
 #[derive(Debug)]

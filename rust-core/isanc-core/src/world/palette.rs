@@ -270,10 +270,11 @@ impl SessionPalette {
             }
             let custom_idx = base_name_offset.saturating_add(self.custom_names.len() as u16);
             self.custom_names.push(full.clone());
+            let (mat_id, flags) = classify_custom_block(&full);
             let info = BlockStateInfo {
                 name_idx: custom_idx,
-                mat_id: 4, // neutral stone-like fallback for custom server blocks
-                flags: 1 << 1, // solid
+                mat_id,
+                flags,
             };
             groups.push(Group {
                 hash64: fnv1_64(&full),
@@ -336,6 +337,62 @@ impl SessionPalette {
             .map(|s| s.as_str())
             .unwrap_or("air")
     }
+}
+
+/// Classify custom server blocks (e.g. `geyser_custom:obsidian`, `geyser_custom:piston_head`, etc.)
+/// by matching the base name against the vanilla 1.26.60 palette first, then keyword fallbacks.
+fn classify_custom_block(full_name: &str) -> (u8, u8) {
+    let short = full_name.rsplit(':').next().unwrap_or(full_name);
+    if let Some(rid) = PALETTE.find_first_state(short) {
+        let st = PALETTE.get(rid);
+        return (st.mat_id, st.flags);
+    }
+    // Try stripping trailing `_<number>` or variant suffix (e.g. `geyser_custom:light_block_15`)
+    if let Some((head, _)) = short.rsplit_once('_') {
+        if let Some(rid) = PALETTE.find_first_state(head) {
+            let st = PALETTE.get(rid);
+            return (st.mat_id, st.flags);
+        }
+    }
+    if short.contains("air") || short.contains("barrier") || short.contains("light_block") || short.contains("structure_void") {
+        return (0, 1 << 0);
+    }
+    let mat = if short.contains("obsidian") || short.contains("respawn_anchor") { 29 }
+        else if short.contains("bedrock") { 30 }
+        else if short.contains("lava") { 17 }
+        else if short.contains("water") { 15 }
+        else if short.contains("glass") || short.contains("pane") { 14 }
+        else if short.contains("ice") { 16 }
+        else if short.contains("chest") || short.contains("barrel") { 18 }
+        else if short.contains("hopper") || short.contains("anvil") { 19 }
+        else if short.contains("piston") { 20 }
+        else if short.contains("furnace") || short.contains("observer") || short.contains("dispenser") || short.contains("dropper") { 21 }
+        else if short.contains("redstone") || short.contains("rail") { 22 }
+        else if short.contains("lantern") || short.contains("torch") || short.contains("glowstone") || short.contains("beacon") { 23 }
+        else if short.contains("shulker") || short.contains("amethyst") || short.contains("purpur") { 34 }
+        else if short.contains("deepslate") || short.contains("blackstone") || short.contains("basalt") { 7 }
+        else if short.contains("cobblestone") || short.contains("cobbled") { 5 }
+        else if short.contains("brick") || short.contains("smooth_stone") { 6 }
+        else if short.contains("slab") { 39 }
+        else if short.contains("grass") { 1 }
+        else if short.contains("dirt") { 2 }
+        else if short.contains("sand") { 8 }
+        else if short.contains("gravel") || short.contains("clay") { 9 }
+        else if short.contains("log") || short.contains("wood") { 11 }
+        else if short.contains("plank") { 10 }
+        else if short.contains("leaves") { 12 }
+        else if short.contains("netherrack") || short.contains("magma") { 31 }
+        else if short.contains("soul_") { 33 }
+        else if short.contains("diamond") || short.contains("prismarine") { 26 }
+        else if short.contains("emerald") || short.contains("slime") { 27 }
+        else if short.contains("ore") || short.contains("debris") { 28 }
+        else if short.contains("gold") { 25 }
+        else if short.contains("iron") || short.contains("quartz") || short.contains("snow") { 24 }
+        else { 4 };
+    let mut flags = 1u8 << 1; // solid
+    if mat == 15 { flags = 1u8 << 3; } // water (non-solid)
+    if mat == 17 { flags = (1u8 << 4) | (1u8 << 2); } // lava (non-solid)
+    (mat, flags)
 }
 
 /// Non-occluding materials (transparent / partial geometry) must NOT hide adjacent full cubes

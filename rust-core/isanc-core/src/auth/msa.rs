@@ -244,27 +244,67 @@ fn load_cached_msa_token(username: &str, cache_dir: &Path) -> Option<CachedMsaTo
     None
 }
 
+/// POST JSON with automatic retry on transient HTTP 429/5xx or empty/non-JSON responses
+/// (avoids opaque reqwest `error decoding response body` on Xbox/PlayFab/Minecraft auth bursts).
+async fn post_json_retry(
+    http: &reqwest::Client,
+    url: &str,
+    headers: &[(&str, &str)],
+    payload: &serde_json::Value,
+    label: &str,
+) -> Result<serde_json::Value> {
+    let mut last_err = String::new();
+    for attempt in 0..3u32 {
+        if attempt > 0 {
+            tokio::time::sleep(Duration::from_millis(750 * attempt as u64)).await;
+        }
+        let mut req = http.post(url).json(payload);
+        for &(k, v) in headers {
+            req = req.header(k, v);
+        }
+        match req.send().await {
+            Ok(resp) => {
+                let status = resp.status();
+                let text = resp.text().await.unwrap_or_default();
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
+                    if status.is_success() || (status.as_u16() < 500 && status.as_u16() != 429) {
+                        return Ok(val);
+                    }
+                    last_err = format!("{label} HTTP {status}: {text}");
+                } else {
+                    let snip: String = text.chars().take(160).collect();
+                    last_err = format!("{label} HTTP {status} non-JSON response: {snip}");
+                }
+            }
+            Err(e) => {
+                last_err = format!("{label} network error: {e}");
+            }
+        }
+    }
+    bail!("{last_err}")
+}
+
 async fn request_xsts(
     http: &reqwest::Client,
     xbl_token: &str,
     relying_party: &str,
 ) -> Result<(String, String)> {
-    let resp: serde_json::Value = http
-        .post("https://xsts.auth.xboxlive.com/xsts/authorize")
-        .header("x-xbl-contract-version", "1")
-        .json(&serde_json::json!({
-            "RelyingParty": relying_party,
-            "TokenType": "JWT",
-            "Properties": {
-                "SandboxId": "RETAIL",
-                "UserTokens": [xbl_token]
-            }
-        }))
-        .send()
-        .await
-        .with_context(|| format!("XSTS request gagal ({relying_party})"))?
-        .json()
-        .await?;
+    let payload = serde_json::json!({
+        "RelyingParty": relying_party,
+        "TokenType": "JWT",
+        "Properties": {
+            "SandboxId": "RETAIL",
+            "UserTokens": [xbl_token]
+        }
+    });
+    let resp = post_json_retry(
+        http,
+        "https://xsts.auth.xboxlive.com/xsts/authorize",
+        &[("x-xbl-contract-version", "1")],
+        &payload,
+        &format!("XSTS ({relying_party})"),
+    )
+    .await?;
     let token = resp
         .get("Token")
         .and_then(|v| v.as_str())
@@ -435,22 +475,23 @@ where
     }
 
     // 3) Xbox Live User Token
-    let xbl_resp: serde_json::Value = http
-        .post("https://user.auth.xboxlive.com/user/authenticate")
-        .header("x-xbl-contract-version", "1")
-        .json(&serde_json::json!({
-            "RelyingParty": "http://auth.xboxlive.com",
-            "TokenType": "JWT",
-            "Properties": {
-                "AuthMethod": "RPS",
-                "SiteName": "user.auth.xboxlive.com",
-                "RpsTicket": format!("t={msa_access}")
-            }
-        }))
-        .send()
-        .await?
-        .json()
-        .await?;
+    let xbl_payload = serde_json::json!({
+        "RelyingParty": "http://auth.xboxlive.com",
+        "TokenType": "JWT",
+        "Properties": {
+            "AuthMethod": "RPS",
+            "SiteName": "user.auth.xboxlive.com",
+            "RpsTicket": format!("t={msa_access}")
+        }
+    });
+    let xbl_resp = post_json_retry(
+        &http,
+        "https://user.auth.xboxlive.com/user/authenticate",
+        &[("x-xbl-contract-version", "1")],
+        &xbl_payload,
+        "XBL Authenticate",
+    )
+    .await?;
     let xbl_token = xbl_resp
         .get("Token")
         .and_then(|v| v.as_str())
@@ -461,16 +502,20 @@ where
 
     // 5A) Minecraft Bedrock Certificate Chain (/authentication)
     let pub_b64 = kp.public_x509_b64()?;
-    let mc_resp: serde_json::Value = http
-        .post("https://multiplayer.minecraft.net/authentication")
-        .header("Authorization", format!("XBL3.0 x={uhs_mc};{xsts_mc}"))
-        .header("User-Agent", "MCPE/UWP")
-        .header("Client-Version", "1.26.60")
-        .json(&serde_json::json!({ "identityPublicKey": pub_b64 }))
-        .send()
-        .await?
-        .json()
-        .await?;
+    let auth_hdr = format!("XBL3.0 x={uhs_mc};{xsts_mc}");
+    let mc_payload = serde_json::json!({ "identityPublicKey": pub_b64 });
+    let mc_resp = post_json_retry(
+        &http,
+        "https://multiplayer.minecraft.net/authentication",
+        &[
+            ("Authorization", auth_hdr.as_str()),
+            ("User-Agent", "MCPE/UWP"),
+            ("Client-Version", "1.26.60"),
+        ],
+        &mc_payload,
+        "Minecraft Authentication",
+    )
+    .await?;
 
     let chain: Vec<String> = mc_resp
         .get("chain")
@@ -540,36 +585,38 @@ async fn fetch_multiplayer_token(
         request_xsts(http, xbl_token, "https://b980a380.minecraft.playfabapi.com/").await?;
 
     // 2. PlayFab LoginWithXbox -> SessionTicket
-    let pf_resp: serde_json::Value = http
-        .post("https://20ca2.playfabapi.com/Client/LoginWithXbox")
-        .json(&serde_json::json!({
-            "CreateAccount": true,
-            "EncryptedRequest": null,
-            "InfoRequestParameters": {
-                "GetCharacterInventories": false,
-                "GetCharacterList": false,
-                "GetPlayerProfile": true,
-                "GetPlayerStatistics": false,
-                "GetTitleData": false,
-                "GetUserAccountInfo": true,
-                "GetUserData": false,
-                "GetUserInventory": false,
-                "GetUserReadOnlyData": false,
-                "GetUserVirtualCurrency": false,
-                "PlayerStatisticNames": null,
-                "ProfileConstraints": null,
-                "TitleDataKeys": null,
-                "UserDataKeys": null,
-                "UserReadOnlyDataKeys": null
-            },
-            "PlayerSecret": null,
-            "TitleId": "20CA2",
-            "XboxToken": format!("XBL3.0 x={uhs_pf};{xsts_pf}")
-        }))
-        .send()
-        .await?
-        .json()
-        .await?;
+    let pf_payload = serde_json::json!({
+        "CreateAccount": true,
+        "EncryptedRequest": null,
+        "InfoRequestParameters": {
+            "GetCharacterInventories": false,
+            "GetCharacterList": false,
+            "GetPlayerProfile": true,
+            "GetPlayerStatistics": false,
+            "GetTitleData": false,
+            "GetUserAccountInfo": true,
+            "GetUserData": false,
+            "GetUserInventory": false,
+            "GetUserReadOnlyData": false,
+            "GetUserVirtualCurrency": false,
+            "PlayerStatisticNames": null,
+            "ProfileConstraints": null,
+            "TitleDataKeys": null,
+            "UserDataKeys": null,
+            "UserReadOnlyDataKeys": null
+        },
+        "PlayerSecret": null,
+        "TitleId": "20CA2",
+        "XboxToken": format!("XBL3.0 x={uhs_pf};{xsts_pf}")
+    });
+    let pf_resp = post_json_retry(
+        http,
+        "https://20ca2.playfabapi.com/Client/LoginWithXbox",
+        &[],
+        &pf_payload,
+        "PlayFab LoginWithXbox",
+    )
+    .await?;
 
     let session_ticket = pf_resp
         .pointer("/data/SessionTicket")
@@ -577,28 +624,30 @@ async fn fetch_multiplayer_token(
         .context("PlayFab SessionTicket kosong")?;
 
     // 3. Minecraft Services session/start -> authorizationHeader (mcToken)
-    let mcs_resp: serde_json::Value = http
-        .post("https://authorization.franchise.minecraft-services.net/api/v1.0/session/start")
-        .json(&serde_json::json!({
-            "device": {
-                "applicationType": "MinecraftPE",
-                "gameVersion": "1.26.60",
-                "id": Uuid::new_v4().to_string(),
-                "memory": "8589934592",
-                "platform": "Windows10",
-                "playFabTitleId": "20CA2",
-                "storePlatform": "uwp.store",
-                "type": "Windows10"
-            },
-            "user": {
-                "token": session_ticket,
-                "tokenType": "PlayFab"
-            }
-        }))
-        .send()
-        .await?
-        .json()
-        .await?;
+    let mcs_payload = serde_json::json!({
+        "device": {
+            "applicationType": "MinecraftPE",
+            "gameVersion": "1.26.60",
+            "id": Uuid::new_v4().to_string(),
+            "memory": "8589934592",
+            "platform": "Windows10",
+            "playFabTitleId": "20CA2",
+            "storePlatform": "uwp.store",
+            "type": "Windows10"
+        },
+        "user": {
+            "token": session_ticket,
+            "tokenType": "PlayFab"
+        }
+    });
+    let mcs_resp = post_json_retry(
+        http,
+        "https://authorization.franchise.minecraft-services.net/api/v1.0/session/start",
+        &[],
+        &mcs_payload,
+        "Minecraft Services session/start",
+    )
+    .await?;
 
     let mc_token = mcs_resp
         .pointer("/result/authorizationHeader")
@@ -606,17 +655,20 @@ async fn fetch_multiplayer_token(
         .context("Minecraft Services authorizationHeader kosong")?;
 
     // 4. Minecraft Services multiplayer/session/start -> signedToken (multiplayerToken JWT)
-    let mp_resp: serde_json::Value = http
-        .post("https://authorization.franchise.minecraft-services.net/api/v1.0/multiplayer/session/start")
-        .header("Accept", "*/*")
-        .header("Authorization", mc_token)
-        .header("User-Agent", "libhttpclient/1.0.0.0")
-        .header("Accept-Language", "en-US")
-        .json(&serde_json::json!({ "publicKey": pub_b64 }))
-        .send()
-        .await?
-        .json()
-        .await?;
+    let mp_payload = serde_json::json!({ "publicKey": pub_b64 });
+    let mp_resp = post_json_retry(
+        http,
+        "https://authorization.franchise.minecraft-services.net/api/v1.0/multiplayer/session/start",
+        &[
+            ("Accept", "*/*"),
+            ("Authorization", mc_token),
+            ("User-Agent", "libhttpclient/1.0.0.0"),
+            ("Accept-Language", "en-US"),
+        ],
+        &mp_payload,
+        "Minecraft Services multiplayer/session/start",
+    )
+    .await?;
 
     let signed_token = mp_resp
         .pointer("/result/signedToken")

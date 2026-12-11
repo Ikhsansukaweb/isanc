@@ -1,7 +1,7 @@
 use crate::bedrock::codec::Reader;
 use crate::world::palette::{is_occluding_mat, BlockStateInfo, SessionPalette};
 use serde::Serialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 const MAX_CHUNKS: usize = 2500;
 const SUBCHUNK_VOLUME: usize = 4096;
@@ -320,6 +320,10 @@ impl WorldTracker {
             }
         }
         if parsed_any {
+            // Clear stale overrides in this chunk column so fresh server chunk data always wins
+            self.overrides.retain(|&(ox, _, oz), _| {
+                ox.div_euclid(16) != cx || oz.div_euclid(16) != cz
+            });
             self.evict_if_needed();
         }
     }
@@ -331,6 +335,7 @@ impl WorldTracker {
         }
         let mut r = Reader::new(payload);
         if let Some((sy_opt, sc)) = decode_subchunk(&mut r, self.palette.air_id) {
+            let final_sy = sy_opt.unwrap_or(cy);
             self.touch_seq += 1;
             let touch = self.touch_seq;
             let col = self.chunks.entry((cx, cz)).or_insert_with(|| ChunkColumn {
@@ -338,9 +343,29 @@ impl WorldTracker {
                 last_touch: touch,
             });
             col.last_touch = touch;
-            col.subchunks.insert(sy_opt.unwrap_or(cy), sc);
+            col.subchunks.insert(final_sy, sc);
+            // Clear stale overrides in this subchunk so updated blocks/emptied regions stay in sync
+            self.overrides.retain(|&(ox, oy, oz), _| {
+                ox.div_euclid(16) != cx || oy.div_euclid(16) != final_sy || oz.div_euclid(16) != cz
+            });
             self.evict_if_needed();
         }
+    }
+
+    /// Mark a subchunk as completely air (`subchunk` packet result == 6 `success_all_air`).
+    pub fn set_subchunk_all_air(&mut self, cx: i32, cy: i32, cz: i32) {
+        self.touch_seq += 1;
+        let touch = self.touch_seq;
+        let air_id = self.palette.air_id;
+        let col = self.chunks.entry((cx, cz)).or_insert_with(|| ChunkColumn {
+            subchunks: HashMap::new(),
+            last_touch: touch,
+        });
+        col.last_touch = touch;
+        col.subchunks.insert(cy, SubChunk::filled(air_id));
+        self.overrides.retain(|&(ox, oy, oz), _| {
+            ox.div_euclid(16) != cx || oy.div_euclid(16) != cy || oz.div_euclid(16) != cz
+        });
     }
 
     pub fn build_slice_2d(
@@ -430,8 +455,11 @@ impl WorldTracker {
         let radius = radius_req.clamp(12, 160);
         let y_below = y_below_req.clamp(8, 96);
         let y_above = y_above_req.clamp(8, 96);
+        // Bedrock `bot_y` is eye height (feet_y + 1.62); anchor origin_y to feet level so
+        // floor blocks sit at dy=-1 (top face y=0.0) and bot/players stand flush on the floor!
+        let feet_y = bot_y - 1.62;
         let origin_x = bot_x.floor() as i32;
-        let origin_y = bot_y.floor() as i32;
+        let origin_y = feet_y.floor() as i32;
         let origin_z = bot_z.floor() as i32;
         let min_y = origin_y - y_below;
         let max_y = cut_y.map(|cy| cy.min(origin_y + y_above)).unwrap_or(origin_y + y_above);
@@ -515,17 +543,15 @@ impl WorldTracker {
         }
 
         let max_voxels: usize = match radius {
-            r if r <= 32 => 90_000,
-            r if r <= 64 => 140_000,
-            r if r <= 96 => 180_000,
-            _ => 220_000,
+            r if r <= 32 => 160_000,
+            r if r <= 64 => 220_000,
+            r if r <= 96 => 280_000,
+            _ => 340_000,
         };
 
         let mut voxels = Vec::with_capacity(max_voxels.min(65536));
-        let mut emitted: HashSet<usize> = HashSet::new();
+        let mut emitted = vec![false; total];
 
-        // Pass 1A: Near detail shell (R <= 40) emitted first so close terrain has zero holes
-        let near_r = radius.min(40);
         let emit_cell = |ix: usize,
                              iy: usize,
                              iz: usize,
@@ -629,58 +655,74 @@ impl WorldTracker {
             }
         };
 
-        // Pass 1A: Near shell
-        let near_min = (radius - near_r) as usize;
-        let near_max = (radius + near_r) as usize;
-        for iz in near_min..=near_max {
-            for ix in near_min..=near_max {
-                for iy in 0..height {
-                    let cell = idx3(ix, iy, iz);
-                    let mat = mat_grid[cell];
-                    if mat == 0 {
-                        continue;
-                    }
-                    emitted.insert(cell);
-                    emit_cell(
-                        ix,
-                        iy,
-                        iz,
-                        mat,
-                        &mat_grid,
-                        &mut voxels,
-                        &mut stats,
-                        &mut badge_buckets,
-                    );
+        // Emit radially from center (bot) outward in 2 vertical passes:
+        // Pass 1: primary gameplay band around bot (-24..+32 Y) across ALL concentric rings
+        //         so surrounding terrain & builds NEVER get sliced off by deep underground caves!
+        // Pass 2: remaining deep/high Y (-64..-25 and +33..+64) outward from center.
+        let band_lo = ((origin_y - 24).max(min_y) - min_y) as usize;
+        let band_hi = ((origin_y + 32).min(max_y) - min_y) as usize;
+        let emit_column = |ix: usize,
+                               iz: usize,
+                               y_start: usize,
+                               y_end: usize,
+                               emitted: &mut [bool],
+                               voxels: &mut Vec<Voxel3D>,
+                               stats: &mut World3DStats,
+                               badge_buckets: &mut HashMap<(u8, i32, i32, i32), (i32, i64, i64, i64)>| {
+            for iy in (y_start..=y_end).rev() {
+                if voxels.len() >= max_voxels {
+                    return;
                 }
+                let cell = idx3(ix, iy, iz);
+                if emitted[cell] {
+                    continue;
+                }
+                let mat = mat_grid[cell];
+                if mat == 0 {
+                    continue;
+                }
+                emitted[cell] = true;
+                emit_cell(ix, iy, iz, mat, &mat_grid, voxels, stats, badge_buckets);
             }
-        }
+        };
 
-        // Pass 1B: Outer ring (top-down exposed terrain + key landmarks)
-        if radius > near_r && voxels.len() < max_voxels {
-            for iz in 0..span {
-                for ix in 0..span {
-                    for iy in (0..height).rev() {
-                        if voxels.len() >= max_voxels {
-                            break;
+        for pass in 0..2 {
+            if voxels.len() >= max_voxels {
+                break;
+            }
+            for ring in 0..=radius {
+                if voxels.len() >= max_voxels {
+                    break;
+                }
+                let emit_pt = |dx: i32,
+                               dz: i32,
+                               emitted: &mut [bool],
+                               voxels: &mut Vec<Voxel3D>,
+                               stats: &mut World3DStats,
+                               badge_buckets: &mut HashMap<(u8, i32, i32, i32), (i32, i64, i64, i64)>| {
+                    let ix = (dx + radius) as usize;
+                    let iz = (dz + radius) as usize;
+                    if pass == 0 {
+                        emit_column(ix, iz, band_lo, band_hi, emitted, voxels, stats, badge_buckets);
+                    } else {
+                        if band_hi + 1 < height {
+                            emit_column(ix, iz, band_hi + 1, height - 1, emitted, voxels, stats, badge_buckets);
                         }
-                        let cell = idx3(ix, iy, iz);
-                        if emitted.contains(&cell) {
-                            continue;
+                        if band_lo > 0 {
+                            emit_column(ix, iz, 0, band_lo - 1, emitted, voxels, stats, badge_buckets);
                         }
-                        let mat = mat_grid[cell];
-                        if mat == 0 {
-                            continue;
-                        }
-                        emit_cell(
-                            ix,
-                            iy,
-                            iz,
-                            mat,
-                            &mat_grid,
-                            &mut voxels,
-                            &mut stats,
-                            &mut badge_buckets,
-                        );
+                    }
+                };
+                if ring == 0 {
+                    emit_pt(0, 0, &mut emitted, &mut voxels, &mut stats, &mut badge_buckets);
+                } else {
+                    for d in -ring..=ring {
+                        emit_pt(d, -ring, &mut emitted, &mut voxels, &mut stats, &mut badge_buckets);
+                        emit_pt(d, ring, &mut emitted, &mut voxels, &mut stats, &mut badge_buckets);
+                    }
+                    for d in (-ring + 1)..=(ring - 1) {
+                        emit_pt(-ring, d, &mut emitted, &mut voxels, &mut stats, &mut badge_buckets);
+                        emit_pt(ring, d, &mut emitted, &mut voxels, &mut stats, &mut badge_buckets);
                     }
                 }
             }
@@ -717,9 +759,11 @@ impl WorldTracker {
             max_y,
             dimension: self.dimension,
             render_distance: self.render_distance,
-            bot_x: bot_x as f32,
-            bot_y: bot_y as f32,
-            bot_z: bot_z as f32,
+            // Relative to (origin_x, origin_y, origin_z) so bot avatar & Follow-Bot camera
+            // sit right inside the voxel mesh at ~(0.5, 0.0, 0.5) instead of world coords!
+            bot_x: (bot_x - origin_x as f64) as f32,
+            bot_y: (feet_y - origin_y as f64) as f32,
+            bot_z: (bot_z - origin_z as f64) as f32,
             yaw,
             pitch,
             bot_skin_hash,
@@ -839,9 +883,9 @@ mod tests {
         wt.set_block(0, 10, 0, stone);
 
         let res = wt.build_world_3d(
-            0.0,
-            64.0,
-            0.0,
+            0.5,
+            64.0 + 1.62,
+            0.5,
             0.0,
             0.0,
             "12345678".into(),
@@ -854,6 +898,8 @@ mod tests {
         );
         assert_eq!(res.meta.min_y, 0);
         assert_eq!(res.meta.max_y, 128);
+        assert!((res.meta.bot_x - 0.5).abs() < 0.01);
+        assert!(res.meta.bot_y.abs() < 0.01);
         // Stone at y=64 under glass at y=65 MUST have its +Y face exposed (bit 0)
         let stone_v = res
             .voxels

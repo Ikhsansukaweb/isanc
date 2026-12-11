@@ -247,6 +247,7 @@ pub struct BotState {
     pub vel_x: f64,
     pub vel_y: f64,
     pub vel_z: f64,
+    pub goto_stuck_ticks: u8,
     pub want_jump: bool,
     pub pending_handled_teleport: bool,
     pub pending_stack_req: Option<Vec<u8>>,
@@ -352,6 +353,7 @@ impl BotState {
             vel_x: 0.0,
             vel_y: 0.0,
             vel_z: 0.0,
+            goto_stuck_ticks: 0,
             want_jump: false,
             pending_handled_teleport: false,
             pending_stack_req: None,
@@ -658,6 +660,9 @@ impl BotInstance {
         own_bots: &[String],
     ) -> World3DResult {
         let st = self.state.lock().unwrap();
+        let origin_x = st.pos_x.floor() as i32;
+        let origin_y = (st.pos_y - 1.62).floor() as i32;
+        let origin_z = st.pos_z.floor() as i32;
         let bot_skin_hash = st
             .skins
             .get_hash(Some(&st.config.username), if st.uuid.is_empty() { None } else { Some(&st.uuid) });
@@ -667,9 +672,10 @@ impl BotInstance {
             .map(|p| Player3D {
                 name: p.name.clone(),
                 uuid: p.uuid.clone(),
-                dx: (p.x - st.pos_x) as f32,
-                dy: (p.y - st.pos_y) as f32,
-                dz: (p.z - st.pos_z) as f32,
+                // Bedrock player Y is eye height (feet + 1.62); subtract 1.62 so avatars stand flush on blocks!
+                dx: (p.x - origin_x as f64) as f32,
+                dy: ((p.y - 1.62) - origin_y as f64) as f32,
+                dz: (p.z - origin_z as f64) as f32,
                 yaw: p.yaw,
                 trusted: is_friend_or_self(&p.name, global_friends, &st.safety.whitelist, own_bots),
                 skin_hash: st.skins.get_hash(Some(&p.name), Some(&p.uuid)),
@@ -679,9 +685,9 @@ impl BotInstance {
             .path
             .iter()
             .map(|&(px, py, pz)| PathPoint3D {
-                dx: (px - st.pos_x) as f32,
-                dy: (py - st.pos_y) as f32,
-                dz: (pz - st.pos_z) as f32,
+                dx: (px - origin_x as f64) as f32,
+                dy: ((py - 1.62) - origin_y as f64) as f32,
+                dz: (pz - origin_z as f64) as f32,
             })
             .collect();
         st.world.build_world_3d(
@@ -1067,6 +1073,7 @@ async fn run_single_session(
                         continue;
                     }
                 };
+                let mut batch_replies: Vec<Vec<u8>> = Vec::new();
                 for (pid, body_vec) in pkts {
                     let body = body_vec.as_slice();
                     let mut replies: Vec<Vec<u8>> = Vec::new();
@@ -1121,6 +1128,8 @@ async fn run_single_session(
                                     st.pos_z = sg.position[2] as f64;
                                     st.pitch = sg.pitch;
                                     st.yaw = sg.yaw;
+                                    st.world.clear();
+                                    st.players.clear();
                                     st.world.dimension = sg.dimension;
                                     st.world.configure_palette(
                                         sg.block_network_ids_are_hashes,
@@ -1325,7 +1334,7 @@ async fn run_single_session(
                                 );
                             }
                         }
-                        id::UPDATE_BLOCK => {
+                        id::UPDATE_BLOCK | id::UPDATE_BLOCK_SYNCED => {
                             let mut br = Reader::new(body);
                             if let (Ok(x), Ok(y), Ok(z), Ok(rid)) = (
                                 br.read_zigzag32(),
@@ -1339,6 +1348,16 @@ async fn run_single_session(
                                 if layer == 0 {
                                     let mut st = state.lock().unwrap();
                                     st.world.set_block(x, y, z, rid);
+                                }
+                            }
+                        }
+                        id::UPDATE_SUBCHUNK_BLOCKS => {
+                            if let Ok(changes) = packets::decode_update_subchunk_blocks(body) {
+                                if !changes.is_empty() {
+                                    let mut st = state.lock().unwrap();
+                                    for (pos, rid) in changes {
+                                        st.world.set_block(pos[0], pos[1], pos[2], rid);
+                                    }
                                 }
                             }
                         }
@@ -1486,10 +1505,15 @@ async fn run_single_session(
                         id::LEVEL_CHUNK => {
                             if let Ok(lc) = packets::decode_level_chunk(body) {
                                 if lc.sub_chunk_count == 0xFFFFFFFE || lc.sub_chunk_count == 0xFFFFFFFF {
-                                    // Server uses SubChunk request mode — request full vertical column
-                                    let min_sy: i8 = if lc.dimension == 0 { -4 } else { 0 };
-                                    let max_sy: i8 = lc.highest_subchunk_count.unwrap_or(16).clamp(8, 24) as i8;
-                                    let offsets: Vec<[i8; 3]> = (min_sy..max_sy).map(|sy| [0i8, sy, 0i8]).collect();
+                                    // Server uses SubChunk request mode — request strictly within valid dimension Y bounds
+                                    let (min_sy, max_bound): (i32, i32) = match lc.dimension {
+                                        0 => (-4, 20), // Overworld: Y=-64..319 (sy -4..19)
+                                        1 => (0, 8),   // Nether: Y=0..127 (sy 0..7)
+                                        _ => (0, 16),  // End: Y=0..255 (sy 0..15)
+                                    };
+                                    let cnt = lc.highest_subchunk_count.unwrap_or(max_bound - min_sy).clamp(8, max_bound - min_sy);
+                                    let max_sy = (min_sy + cnt).min(max_bound);
+                                    let offsets: Vec<[i8; 3]> = (min_sy..max_sy).map(|sy| [0i8, sy as i8, 0i8]).collect();
                                     replies.push(packets::encode_subchunk_request(lc.dimension, [lc.x, 0, lc.z], &offsets));
                                 } else if !lc.cache_enabled && lc.sub_chunk_count > 0 && lc.sub_chunk_count < 32 && !lc.payload.is_empty() {
                                     state.lock().unwrap().world.ingest_level_chunk(
@@ -1506,13 +1530,14 @@ async fn run_single_session(
                             if let Ok(batch) = packets::decode_subchunk(body) {
                                 let mut st = state.lock().unwrap();
                                 for e in batch.entries {
+                                    let scx = batch.origin[0] + e.dx as i32;
+                                    let scy = batch.origin[1] + e.dy as i32;
+                                    let scz = batch.origin[2] + e.dz as i32;
                                     if e.result == 1 && !e.payload.is_empty() {
-                                        st.world.ingest_subchunk(
-                                            batch.origin[0] + e.dx as i32,
-                                            batch.origin[1] + e.dy as i32,
-                                            batch.origin[2] + e.dz as i32,
-                                            &e.payload,
-                                        );
+                                        st.world.ingest_subchunk(scx, scy, scz, &e.payload);
+                                    } else if e.result == 6 {
+                                        // success_all_air: clear stale blocks in emptied subchunk
+                                        st.world.set_subchunk_all_air(scx, scy, scz);
                                     }
                                 }
                             }
@@ -1639,9 +1664,20 @@ async fn run_single_session(
                     }
 
                     if !replies.is_empty() {
-                        if let Ok(out) = codec.encode_packets(&replies) {
-                            let _ = transport.send_game_packet(out).await;
+                        // Send immediately during handshake (cipher/compression changes mid-batch),
+                        // otherwise batch replies per incoming frame to avoid packet floods!
+                        if matches!(pid, id::NETWORK_SETTINGS | id::SERVER_TO_CLIENT_HANDSHAKE) {
+                            if let Ok(out) = codec.encode_packets(&replies) {
+                                let _ = transport.send_game_packet(out).await;
+                            }
+                        } else {
+                            batch_replies.extend(replies);
                         }
+                    }
+                }
+                if !batch_replies.is_empty() {
+                    if let Ok(out) = codec.encode_packets(&batch_replies) {
+                        let _ = transport.send_game_packet(out).await;
                     }
                 }
             }
@@ -2101,6 +2137,22 @@ async fn run_single_session(
                                     st.vel_z = 0.0;
                                     horiz_coll = true;
                                 }
+                            }
+                            // If Walk-To / Quarry goto hits a wall, clear goto_target promptly so Quarry
+                            // can break the blocking block instead of stalling forever!
+                            if used_goto {
+                                let moved_xz = ((st.pos_x - prev_x).powi(2) + (st.pos_z - prev_z).powi(2)).sqrt();
+                                if horiz_coll || moved_xz < 0.015 {
+                                    st.goto_stuck_ticks = st.goto_stuck_ticks.saturating_add(1);
+                                    if st.goto_stuck_ticks >= 3 {
+                                        st.goto_target = None;
+                                        st.goto_stuck_ticks = 0;
+                                    }
+                                } else {
+                                    st.goto_stuck_ticks = 0;
+                                }
+                            } else {
+                                st.goto_stuck_ticks = 0;
                             }
                         }
 
@@ -3534,14 +3586,46 @@ mod live_tests {
             .map(|(i, s)| format!("[{}] {} ({}) x{}", i, s["name"], s["displayName"], s["count"]))
             .collect();
         println!(
-            "[DONUT SPAWNED] chunks={} voxels3d={} players={} hp={} food={} pos=({:.2},{:.2},{:.2}) inv={:?}",
+            "[DONUT SPAWNED] chunks={} voxels3d={} players={} hp={} food={} pos=({:.2},{:.2},{:.2}) origin=({},{},{}) botRel=({:.2},{:.2},{:.2}) inv={:?}",
             chunks, w3d.voxels.len(), b0["nearbyPlayers"].as_array().map(|a| a.len()).unwrap_or(0),
             b0["health"], b0["food"],
             b0["position"]["x"].as_f64().unwrap_or(0.0),
             b0["position"]["y"].as_f64().unwrap_or(0.0),
             b0["position"]["z"].as_f64().unwrap_or(0.0),
+            w3d.meta.origin_x, w3d.meta.origin_y, w3d.meta.origin_z,
+            w3d.meta.bot_x, w3d.meta.bot_y, w3d.meta.bot_z,
             inv0
         );
+        {
+            let st = bot_arc.state.lock().unwrap();
+            let bx = st.pos_x.floor() as i32;
+            let by = (st.pos_y - 1.62).floor() as i32;
+            let bz = st.pos_z.floor() as i32;
+            let mut rid_counts: HashMap<u32, usize> = HashMap::new();
+            for dx in -12..=12 {
+                for dy in -8..=8 {
+                    for dz in -12..=12 {
+                        if let Some(r) = st.world.get_runtime_id(bx + dx, by + dy, bz + dz) {
+                            *rid_counts.entry(r).or_insert(0) += 1;
+                        }
+                    }
+                }
+            }
+            let mut top: Vec<(u32, usize)> = rid_counts.into_iter().collect();
+            top.sort_by(|a, b| b.1.cmp(&a.1));
+            let top_str: Vec<String> = top.into_iter().take(20).map(|(r, c)| {
+                let inf = st.world.palette.get(r);
+                format!("rid={} -> {} (mat={}) x{}", r, st.world.palette.name(r), inf.mat_id, c)
+            }).collect();
+            println!(
+                "[DONUT PALETTE] air_id={} use_hashes={} pkts={:?} top={:?}",
+                st.world.palette.air_id,
+                st.world.palette.use_hashes,
+                b0["packetLogs"].as_array().map(|a| a.iter().take(6).map(|p| format!("{}:{}", p["name"], p["summary"])).collect::<Vec<_>>()),
+                top_str
+            );
+            println!("[DONUT PLAYERS3D]: {:?}", w3d.meta.players.iter().take(5).map(|p| format!("{} rel=({:.2},{:.2},{:.2})", p.name, p.dx, p.dy, p.dz)).collect::<Vec<_>>());
+        }
 
         // 1) Test LOOK (delta yaw +30, pitch +10)
         let yaw0 = b0["yaw"].as_f64().unwrap_or(0.0);
