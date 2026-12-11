@@ -1,11 +1,16 @@
 node_modules/
 native-ui/build/
+native-ui/build-*/
+target/
+dist/
 /isanc/
 
 # Secrets & environment
 .env
 .env.*
 !.env.example
+*.key
+*.pem
 web/.env.local
 *.log
 *.db

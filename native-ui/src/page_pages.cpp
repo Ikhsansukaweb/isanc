@@ -27,7 +27,11 @@ static std::string fmt_time_hms(int64_t ms) {
     if (ms <= 0) return "--:--:--";
     std::time_t t = static_cast<std::time_t>(ms / 1000);
     std::tm tm_v{};
+#ifdef _WIN32
+    localtime_s(&tm_v, &t);
+#else
     localtime_r(&t, &tm_v);
+#endif
     char buf[16];
     std::snprintf(buf, sizeof(buf), "%02d:%02d:%02d", tm_v.tm_hour, tm_v.tm_min, tm_v.tm_sec);
     return buf;

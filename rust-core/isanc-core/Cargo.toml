@@ -1,0 +1,54 @@
+[package]
+name = "isanc-core"
+version = "3.0.0"
+edition = "2021"
+build = "build.rs"
+
+[lib]
+name = "isanc_core"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+# Async runtime & networking (100% pure Rust, Linux + Windows portable)
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros", "io-util"] }
+async-trait = "0.1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip"] }
+webrtc = "0.12"
+url = "2"
+
+# Serialization & encoding
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+uuid = { version = "1", features = ["v4", "v3"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+flate2 = "1"
+snap = "1"
+png = "0.17"
+
+# Cryptography (Bedrock 1.26.60 + Offline 30-day Ed25519 Licenser)
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+chacha20poly1305 = "0.10"
+p384 = { version = "0.13", features = ["ecdh", "ecdsa", "pkcs8", "pem"] }
+aes = "0.8"
+cfb8 = "0.8"
+sha2 = "0.10"
+hmac = "0.12"
+rand = "0.8"
+hex = "0.4"
+
+# Compile-time string obfuscation (free, open-source)
+obfstr = "0.4"
+
+# Embedded scripting engine for Executor tab
+rhai = { version = "1", features = ["sync", "serde"] }
+
+# Utilities
+anyhow = "1"
+parking_lot = "0.12"
+once_cell = "1"
+bytes = "1"
+
+[build-dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

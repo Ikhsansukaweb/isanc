@@ -1,10 +1,12 @@
 #include "theme.h"
 #include "app_state.h"
 #include "imgui_internal.h"
+#include "isanc_core.h"
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 
 ThemeColors g_theme;
@@ -51,26 +53,44 @@ static bool file_exists(const std::string& p) {
     return f.good();
 }
 
+static ImFont* add_embedded_or_file_font(
+    ImGuiIO& io,
+    const std::string& fonts_dir,
+    std::initializer_list<const char*> names,
+    float size_px,
+    const ImFontConfig* cfg = nullptr,
+    const ImWchar* ranges = nullptr
+) {
+    // 1) Try embedded assets inside native binary first (100% standalone!)
+    for (const char* nm : names) {
+        IsancBuffer buf = isanc_get_embedded_asset(nm);
+        if (buf.ptr && buf.len > 0) {
+            void* copy = IM_ALLOC(buf.len);
+            if (copy) {
+                std::memcpy(copy, buf.ptr, buf.len);
+                isanc_free_buffer(buf);
+                ImFontConfig fcfg = cfg ? *cfg : ImFontConfig();
+                fcfg.FontDataOwnedByAtlas = true;
+                return io.Fonts->AddFontFromMemoryTTF(copy, static_cast<int>(buf.len), size_px, &fcfg, ranges);
+            }
+            isanc_free_buffer(buf);
+        }
+    }
+    // 2) Fallback to external disk folder if present
+    for (const char* nm : names) {
+        std::string p = fonts_dir + "/" + nm;
+        if (file_exists(p)) {
+            return io.Fonts->AddFontFromFileTTF(p.c_str(), size_px, cfg, ranges);
+        }
+    }
+    return nullptr;
+}
+
 void load_isanc_fonts(const std::string& asset_dir, float ui_scale) {
     ImGuiIO& io = ImGui::GetIO();
     io.Fonts->Clear();
 
     const std::string fonts = asset_dir + "/fonts";
-    auto first_existing = [&](std::initializer_list<const char*> names) -> std::string {
-        for (const char* n : names) {
-            std::string p = fonts + "/" + n;
-            if (file_exists(p)) return p;
-        }
-        return "";
-    };
-
-    const std::string f_reg = first_existing({"VarelaRound-Regular.ttf", "Baloo2.ttf", "Inter-Regular.ttf"});
-    const std::string f_semi = first_existing({"BubblegumSans.ttf", "Sniglet-ExtraBold.ttf", "Inter-SemiBold.ttf"});
-    const std::string f_title = first_existing({"LilitaOne-Regular.ttf", "Sniglet-ExtraBold.ttf", "BubblegumSans.ttf", "Inter-SemiBold.ttf"});
-    const std::string f_mono = first_existing({"CascadiaCode.ttf"});
-    std::string f_fa = fonts + "/icons-nf.ttf";
-    if (!file_exists(f_fa)) f_fa = "/usr/share/fonts/TTF/JetBrainsMonoNLNerdFontPropo-Regular.ttf";
-
     static const ImWchar fa_ranges[] = { 0xf000, 0xf8ff, 0 };
 
     float base_sz  = 15.5f * ui_scale;
@@ -79,42 +99,38 @@ void load_isanc_fonts(const std::string& asset_dir, float ui_scale) {
     float mono_sz  = 13.5f * ui_scale;
 
     auto merge_fa = [&](float sz) {
-        if (file_exists(f_fa)) {
-            ImFontConfig cfg;
-            cfg.MergeMode = true;
-            cfg.PixelSnapH = true;
-            cfg.GlyphMinAdvanceX = sz * 0.92f;
-            io.Fonts->AddFontFromFileTTF(f_fa.c_str(), sz * 0.84f, &cfg, fa_ranges);
+        ImFontConfig cfg;
+        cfg.MergeMode = true;
+        cfg.PixelSnapH = true;
+        cfg.GlyphMinAdvanceX = sz * 0.92f;
+        if (!add_embedded_or_file_font(io, fonts, {"icons-nf.ttf"}, sz * 0.84f, &cfg, fa_ranges)) {
+            const char* sys_fa = "/usr/share/fonts/TTF/JetBrainsMonoNLNerdFontPropo-Regular.ttf";
+            if (file_exists(sys_fa)) {
+                io.Fonts->AddFontFromFileTTF(sys_fa, sz * 0.84f, &cfg, fa_ranges);
+            }
         }
     };
 
-    if (!f_reg.empty()) {
-        g_fonts.regular = io.Fonts->AddFontFromFileTTF(f_reg.c_str(), base_sz);
-        merge_fa(base_sz);
-    } else {
-        g_fonts.regular = io.Fonts->AddFontDefault();
-        merge_fa(base_sz);
-    }
+    g_fonts.regular = add_embedded_or_file_font(io, fonts, {"VarelaRound-Regular.ttf", "Baloo2.ttf", "Inter-Regular.ttf"}, base_sz);
+    if (!g_fonts.regular) g_fonts.regular = io.Fonts->AddFontDefault();
+    merge_fa(base_sz);
 
-    if (!f_semi.empty()) {
-        g_fonts.semibold = io.Fonts->AddFontFromFileTTF(f_semi.c_str(), semi_sz);
+    g_fonts.semibold = add_embedded_or_file_font(io, fonts, {"BubblegumSans.ttf", "Sniglet-ExtraBold.ttf", "Inter-SemiBold.ttf"}, semi_sz);
+    if (g_fonts.semibold) {
         merge_fa(semi_sz);
     } else {
         g_fonts.semibold = g_fonts.regular;
     }
 
-    if (!f_title.empty()) {
-        g_fonts.title = io.Fonts->AddFontFromFileTTF(f_title.c_str(), title_sz);
+    g_fonts.title = add_embedded_or_file_font(io, fonts, {"LilitaOne-Regular.ttf", "Sniglet-ExtraBold.ttf", "BubblegumSans.ttf", "Inter-SemiBold.ttf"}, title_sz);
+    if (g_fonts.title) {
         merge_fa(title_sz);
     } else {
         g_fonts.title = g_fonts.semibold;
     }
 
-    if (!f_mono.empty()) {
-        g_fonts.mono = io.Fonts->AddFontFromFileTTF(f_mono.c_str(), mono_sz);
-    } else {
-        g_fonts.mono = g_fonts.regular;
-    }
+    g_fonts.mono = add_embedded_or_file_font(io, fonts, {"CascadiaCode.ttf"}, mono_sz);
+    if (!g_fonts.mono) g_fonts.mono = g_fonts.regular;
 
     io.FontDefault = g_fonts.regular;
 }

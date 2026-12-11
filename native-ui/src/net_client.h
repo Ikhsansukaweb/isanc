@@ -16,12 +16,14 @@ struct HttpResponse {
     std::string error;
 };
 
+// ISANC v3.0: 100% Zero-Port In-Process Native Bridge (Direct C-FFI to Rust libisanc_core.a)
+// ZERO local TCP/UDP ports, ZERO HTTP, ZERO Node.js runtime!
 class BackendClient {
 public:
-    BackendClient(std::string host = "127.0.0.1", int port = 3003);
+    BackendClient();
     ~BackendClient();
 
-    void start(const std::string& project_root);
+    void start(const std::string& data_dir);
     void stop();
 
     BackendSnapshot snapshot() const;
@@ -37,9 +39,7 @@ public:
                               const std::string& body = "", int timeout_ms = 2500);
 
 private:
-    std::string host_;
-    int port_;
-    std::string project_root_;
+    std::string data_dir_;
     std::atomic<bool> running_{false};
     std::atomic<bool> refresh_now_{false};
 
@@ -75,7 +75,6 @@ private:
 
     void poll_loop();
     void op_loop();
-    void ensure_backend_running();
     bool parse_bots_json(const std::string& body, std::vector<BotSnapshot>& out);
     bool parse_proxies_json(const std::string& body, std::vector<ProxyItem>& out);
     bool parse_profiles_json(const std::string& body, std::vector<ProfileItem>& out);
@@ -84,7 +83,7 @@ private:
     bool parse_app_config_json(const std::string& body, AppConfigData& out);
     bool parse_schematics_json(const std::string& body, std::vector<std::string>& out);
     bool parse_worldslice_json(const std::string& body, const std::string& bot_id, WorldSlice& out);
-    bool parse_world3d_json(const std::string& body, const std::string& bot_id, World3DSnapshot& out);
+    bool fetch_world3d_direct(const std::string& bot_id, int radius, bool cut_enabled, int cut_y, World3DSnapshot& out);
     void sync_world3d_skins(const std::string& bot_id, const std::string& bot_username, World3DSnapshot& w3d);
 };
 

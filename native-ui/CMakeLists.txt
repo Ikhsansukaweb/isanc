@@ -3,33 +3,12 @@ project(isanc-desktop CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(CMAKE_CXX_COMPILER "/usr/bin/g++")
 
-set(SDL2_INC "")
-if(EXISTS "/usr/include/SDL2/SDL.h")
-    set(SDL2_INC "/usr/include/SDL2")
-elseif(EXISTS "/home/linuxbrew/.linuxbrew/include/SDL2/SDL.h")
-    set(SDL2_INC "/home/linuxbrew/.linuxbrew/include/SDL2")
-endif()
+option(ISANC_HARDEN "Enable standard release hardening (LTO, strip, visibility=hidden, prefix-map)" ON)
+option(ISANC_OLLVM "Enable optional OLLVM Clang passes (-fla -sub -bcf) when using an OLLVM compiler" OFF)
 
-set(SDL2_LIB "")
-if(EXISTS "/usr/lib/x86_64-linux-gnu/libSDL2-2.0.so.0")
-    set(SDL2_LIB "/usr/lib/x86_64-linux-gnu/libSDL2-2.0.so.0")
-else()
-    find_package(PkgConfig REQUIRED)
-    pkg_check_modules(SDL2 REQUIRED sdl2)
-    set(SDL2_INC ${SDL2_INCLUDE_DIRS})
-    set(SDL2_LIB ${SDL2_LIBRARIES})
-endif()
-
-set(GL_LIB "")
-if(EXISTS "/usr/lib/x86_64-linux-gnu/libGL.so")
-    set(GL_LIB "/usr/lib/x86_64-linux-gnu/libGL.so")
-elseif(EXISTS "/usr/lib/x86_64-linux-gnu/libGL.so.1")
-    set(GL_LIB "/usr/lib/x86_64-linux-gnu/libGL.so.1")
-else()
-    set(GL_LIB GL)
-endif()
+set(ISANC_CORE_LIB "" CACHE FILEPATH "Path to Rust static library libisanc_core.a")
+set(ISANC_CORE_INCLUDE "${CMAKE_CURRENT_SOURCE_DIR}/../rust-core/isanc-core/include")
 
 set(IMGUI_SOURCES
     imgui/imgui.cpp
@@ -51,23 +30,126 @@ add_executable(isanc-desktop
     src/main.cpp
 )
 
-target_include_directories(isanc-desktop PRIVATE
-    src
-    imgui
-    ${SDL2_INC}
-    /usr/include
-    /usr/include/libpng16
+if(WIN32)
+    set(SDL2_MINGW_DIR "/home/ikhsan/.local/opt/sdl2-mingw" CACHE PATH "Path to MinGW SDL2 root")
+    target_include_directories(isanc-desktop PRIVATE
+        src
+        imgui
+        "${ISANC_CORE_INCLUDE}"
+        "${SDL2_MINGW_DIR}/include"
+        "${SDL2_MINGW_DIR}/include/SDL2"
+    )
+    target_compile_definitions(isanc-desktop PRIVATE SDL_MAIN_HANDLED WIN32_LEAN_AND_MEAN NOMINMAX)
+    if(NOT ISANC_CORE_LIB)
+        set(ISANC_CORE_LIB "${CMAKE_CURRENT_SOURCE_DIR}/../target/x86_64-pc-windows-gnullvm/release/libisanc_core.a")
+    endif()
+
+    target_link_libraries(isanc-desktop PRIVATE
+        "${ISANC_CORE_LIB}"
+        "${SDL2_MINGW_DIR}/lib/libSDL2.a"
+        opengl32
+        ws2_32
+        bcrypt
+        userenv
+        ntdll
+        crypt32
+        secur32
+        iphlpapi
+        ole32
+        oleaut32
+        uuid
+        imm32
+        setupapi
+        version
+        winmm
+        gdi32
+        user32
+        shell32
+        advapi32
+        cfgmgr32
+        -static-libgcc
+        -static-libstdc++
+    )
+else()
+    set(SDL2_INC "")
+    if(EXISTS "/usr/include/SDL2/SDL.h")
+        set(SDL2_INC "/usr/include/SDL2")
+    elseif(EXISTS "/home/linuxbrew/.linuxbrew/include/SDL2/SDL.h")
+        set(SDL2_INC "/home/linuxbrew/.linuxbrew/include/SDL2")
+    endif()
+
+    set(SDL2_LIB "")
+    if(EXISTS "/usr/lib/x86_64-linux-gnu/libSDL2-2.0.so.0")
+        set(SDL2_LIB "/usr/lib/x86_64-linux-gnu/libSDL2-2.0.so.0")
+    else()
+        find_package(PkgConfig REQUIRED)
+        pkg_check_modules(SDL2 REQUIRED sdl2)
+        set(SDL2_INC ${SDL2_INCLUDE_DIRS})
+        set(SDL2_LIB ${SDL2_LIBRARIES})
+    endif()
+
+    set(GL_LIB "")
+    if(EXISTS "/usr/lib/x86_64-linux-gnu/libGL.so")
+        set(GL_LIB "/usr/lib/x86_64-linux-gnu/libGL.so")
+    elseif(EXISTS "/usr/lib/x86_64-linux-gnu/libGL.so.1")
+        set(GL_LIB "/usr/lib/x86_64-linux-gnu/libGL.so.1")
+    else()
+        set(GL_LIB GL)
+    endif()
+
+    if(NOT ISANC_CORE_LIB)
+        set(ISANC_CORE_LIB "${CMAKE_CURRENT_SOURCE_DIR}/../target/release/libisanc_core.a")
+    endif()
+
+    target_include_directories(isanc-desktop PRIVATE
+        src
+        imgui
+        "${ISANC_CORE_INCLUDE}"
+        ${SDL2_INC}
+        /usr/include
+    )
+
+    target_link_libraries(isanc-desktop PRIVATE
+        "${ISANC_CORE_LIB}"
+        ${SDL2_LIB}
+        ${GL_LIB}
+        -lpthread
+        -ldl
+        -lm
+    )
+endif()
+
+target_compile_options(isanc-desktop PRIVATE
+    -O3
+    -Wall
+    -Wextra
+    -Wno-unused-parameter
+    -Wno-missing-field-initializers
 )
 
-find_library(PNG16_LIB png16 HINTS /usr/lib/x86_64-linux-gnu)
+if(ISANC_HARDEN)
+    target_compile_options(isanc-desktop PRIVATE
+        -fvisibility=hidden
+        -fno-rtti
+        -fdata-sections
+        -ffunction-sections
+        -ffile-prefix-map=${CMAKE_CURRENT_SOURCE_DIR}/..=/isanc
+        -ffile-prefix-map=/home/ikhsan=/isanc
+    )
+    target_link_options(isanc-desktop PRIVATE
+        -Wl,--gc-sections
+        -s
+    )
+    if(NOT WIN32)
+        target_compile_options(isanc-desktop PRIVATE -flto)
+        target_link_options(isanc-desktop PRIVATE -flto)
+    endif()
+endif()
 
-target_link_libraries(isanc-desktop PRIVATE
-    ${SDL2_LIB}
-    ${GL_LIB}
-    ${PNG16_LIB}
-    -lpthread
-    -ldl
-    -lm
-)
-
-target_compile_options(isanc-desktop PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
+if(ISANC_OLLVM)
+    target_compile_options(isanc-desktop PRIVATE
+        -mllvm -fla
+        -mllvm -sub
+        -mllvm -bcf
+    )
+endif()

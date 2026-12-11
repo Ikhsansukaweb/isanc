@@ -1,28 +1,23 @@
 #include "net_client.h"
+#include "isanc_core.h"
 
-#include <arpa/inet.h>
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
-#include <netdb.h>
-#include <sys/socket.h>
-#include <sys/time.h>
-#include <sys/wait.h>
-#include <unistd.h>
 
-BackendClient g_backend("127.0.0.1", 3003);
+BackendClient g_backend;
 
-BackendClient::BackendClient(std::string host, int port)
-    : host_(std::move(host)), port_(port) {}
+BackendClient::BackendClient() = default;
 
 BackendClient::~BackendClient() {
     stop();
 }
 
-void BackendClient::start(const std::string& project_root) {
+void BackendClient::start(const std::string& data_dir) {
     if (running_.load()) return;
-    project_root_ = project_root;
-    ensure_backend_running();
+    data_dir_ = data_dir;
+    isanc_core_init(data_dir_.c_str());
     running_.store(true);
     poll_thread_ = std::thread(&BackendClient::poll_loop, this);
     op_thread_ = std::thread(&BackendClient::op_loop, this);
@@ -33,21 +28,7 @@ void BackendClient::stop() {
     op_cv_.notify_all();
     if (poll_thread_.joinable()) poll_thread_.join();
     if (op_thread_.joinable()) op_thread_.join();
-}
-
-void BackendClient::ensure_backend_running() {
-    HttpResponse probe = request_sync("GET", "/api/settings/app", "", 500);
-    if (probe.ok) return;
-
-    if (project_root_.empty()) return;
-    // Start Node.js daemon secara background terpisah bila PM2/server belum berjalan
-    std::string cmd = "cd '" + project_root_ + "' && nohup node server.js > /tmp/isanc-daemon.log 2>&1 < /dev/null &";
-    int rc = std::system(cmd.c_str());
-    (void)rc;
-    for (int i = 0; i < 15; ++i) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(150));
-        if (request_sync("GET", "/api/settings/app", "", 400).ok) break;
-    }
+    isanc_core_shutdown();
 }
 
 BackendSnapshot BackendClient::snapshot() const {
@@ -92,114 +73,26 @@ void BackendClient::del_async(const std::string& path, std::function<void(const 
     op_cv_.notify_one();
 }
 
-static std::string decode_chunked(const std::string& in) {
-    std::string out;
-    size_t pos = 0;
-    while (pos < in.size()) {
-        size_t eol = in.find("\r\n", pos);
-        if (eol == std::string::npos) break;
-        std::string hex = in.substr(pos, eol - pos);
-        size_t semi = hex.find(';');
-        if (semi != std::string::npos) hex.resize(semi);
-        unsigned long chunk_len = std::strtoul(hex.c_str(), nullptr, 16);
-        pos = eol + 2;
-        if (chunk_len == 0) break;
-        if (pos + chunk_len > in.size()) {
-            out.append(in, pos, in.size() - pos);
-            break;
-        }
-        out.append(in, pos, chunk_len);
-        pos += chunk_len + 2;
-    }
-    return out;
-}
-
 HttpResponse BackendClient::request_sync(const std::string& method, const std::string& path,
-                                         const std::string& body, int timeout_ms) {
+                                         const std::string& body, int /*timeout_ms*/) {
     HttpResponse res;
-    int fd = ::socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) {
-        res.error = "socket() gagal";
+    int32_t status = 0;
+    char* raw = isanc_core_request(method.c_str(), path.c_str(), body.c_str(), &status);
+    if (!raw) {
+        res.status = 500;
+        res.error = "Native core null response";
         return res;
     }
-
-    struct timeval tv;
-    tv.tv_sec = timeout_ms / 1000;
-    tv.tv_usec = (timeout_ms % 1000) * 1000;
-    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(static_cast<uint16_t>(port_));
-    if (::inet_pton(AF_INET, host_.c_str(), &addr.sin_addr) <= 0) {
-        ::close(fd);
-        res.error = "Alamat loopback invalid";
-        return res;
-    }
-
-    if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
-        ::close(fd);
-        res.error = "Daemon offline";
-        return res;
-    }
-
-    std::string req = method + " " + path + " HTTP/1.1\r\n";
-    req += "Host: " + host_ + ":" + std::to_string(port_) + "\r\n";
-    req += "Connection: close\r\n";
-    if (!body.empty() || method == "POST") {
-        req += "Content-Type: application/json\r\n";
-        req += "Content-Length: " + std::to_string(body.size()) + "\r\n";
-    }
-    req += "\r\n";
-    if (!body.empty()) req += body;
-
-    size_t sent = 0;
-    while (sent < req.size()) {
-        ssize_t n = ::send(fd, req.data() + sent, req.size() - sent, 0);
-        if (n <= 0) {
-            ::close(fd);
-            res.error = "Gagal kirim HTTP";
-            return res;
-        }
-        sent += static_cast<size_t>(n);
-    }
-
-    std::string raw;
-    char buf[8192];
-    while (true) {
-        ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
-        if (n <= 0) break;
-        raw.append(buf, static_cast<size_t>(n));
-    }
-    ::close(fd);
-
-    size_t hdr_end = raw.find("\r\n\r\n");
-    if (hdr_end == std::string::npos) {
-        res.error = "Respons HTTP tidak lengkap";
-        return res;
-    }
-
-    std::string hdrs = raw.substr(0, hdr_end);
-    std::string payload = raw.substr(hdr_end + 4);
-
-    size_t sp1 = hdrs.find(' ');
-    if (sp1 != std::string::npos) {
-        res.status = std::atoi(hdrs.c_str() + sp1 + 1);
-    }
-    if (hdrs.find("Transfer-Encoding: chunked") != std::string::npos ||
-        hdrs.find("transfer-encoding: chunked") != std::string::npos) {
-        payload = decode_chunked(payload);
-    }
-
-    res.body = std::move(payload);
+    res.status = static_cast<int>(status);
+    res.body.assign(raw);
+    isanc_free_string(raw);
     res.ok = (res.status >= 200 && res.status < 300);
-    if (!res.ok && res.error.empty()) {
+    if (!res.ok) {
         mini_json::Value j;
         if (mini_json::parse(res.body, j)) {
-            res.error = j.get("error").as_str("HTTP " + std::to_string(res.status));
+            res.error = j.get("error").as_str("Error " + std::to_string(res.status));
         } else {
-            res.error = "HTTP " + std::to_string(res.status);
+            res.error = "Error " + std::to_string(res.status);
         }
     }
     return res;
@@ -215,8 +108,7 @@ void BackendClient::op_loop() {
             op = std::move(op_queue_.front());
             op_queue_.pop();
         }
-        int tmo = (op.path.find("test") != std::string::npos || op.path.find("scan") != std::string::npos) ? 15000 : 4000;
-        HttpResponse r = request_sync(op.method, op.path, op.body, tmo);
+        HttpResponse r = request_sync(op.method, op.path, op.body, 0);
         if (op.cb) op.cb(r);
         refresh_now_.store(true);
     }
@@ -226,7 +118,7 @@ void BackendClient::poll_loop() {
     int tick = 0;
     while (running_.load()) {
         BackendSnapshot next = snapshot();
-        HttpResponse bots_r = request_sync("GET", "/api/bots", "", 1500);
+        HttpResponse bots_r = request_sync("GET", "/api/bots", "", 0);
         if (bots_r.ok) {
             next.backendOnline = true;
             next.lastError.clear();
@@ -263,14 +155,11 @@ void BackendClient::poll_loop() {
             if (need_ws && !fbot.empty()) {
                 std::string url = "/api/bot/" + fbot + "/worldslice?halfSize=" + std::to_string(whs) + "&yOffset=" + std::to_string(yoff);
                 if (lock_y) url += "&fixedY=" + std::to_string(locked_y);
-                HttpResponse ws_r = request_sync("GET", url, "", 2000);
+                HttpResponse ws_r = request_sync("GET", url, "", 0);
                 if (ws_r.ok) parse_worldslice_json(ws_r.body, fbot, next.worldSlice);
             }
             if (need_w3d && !fbot.empty()) {
-                std::string url = "/api/bot/" + fbot + "/world3d?radius=" + std::to_string(w3d_rad) + "&yBelow=64&yAbove=64";
-                if (w3d_cut_en) url += "&cutY=" + std::to_string(w3d_cut_y);
-                HttpResponse w3_r = request_sync("GET", url, "", 3500);
-                if (w3_r.ok && parse_world3d_json(w3_r.body, fbot, next.world3d)) {
+                if (fetch_world3d_direct(fbot, w3d_rad, w3d_cut_en, w3d_cut_y, next.world3d)) {
                     std::string bot_uname;
                     for (const auto& b : next.bots) {
                         if (b.id == fbot) { bot_uname = b.username; break; }
@@ -280,22 +169,22 @@ void BackendClient::poll_loop() {
             }
 
             if (tick % 4 == 0 || refresh_now_.exchange(false)) {
-                HttpResponse px_r = request_sync("GET", "/api/proxies", "", 1500);
+                HttpResponse px_r = request_sync("GET", "/api/proxies", "", 0);
                 if (px_r.ok) parse_proxies_json(px_r.body, next.proxies);
 
-                HttpResponse pr_r = request_sync("GET", "/api/profiles", "", 1500);
+                HttpResponse pr_r = request_sync("GET", "/api/profiles", "", 0);
                 if (pr_r.ok) parse_profiles_json(pr_r.body, next.profiles);
 
-                HttpResponse sc_r = request_sync("GET", "/api/scripts", "", 1500);
+                HttpResponse sc_r = request_sync("GET", "/api/scripts", "", 0);
                 if (sc_r.ok) parse_scripts_json(sc_r.body, next);
 
-                HttpResponse ec_r = request_sync("GET", "/api/economy?hours=24", "", 1500);
+                HttpResponse ec_r = request_sync("GET", "/api/economy?hours=24", "", 0);
                 if (ec_r.ok) parse_economy_json(ec_r.body, next.economy);
 
-                HttpResponse cfg_r = request_sync("GET", "/api/settings/app", "", 1500);
+                HttpResponse cfg_r = request_sync("GET", "/api/settings/app", "", 0);
                 if (cfg_r.ok) parse_app_config_json(cfg_r.body, next.appConfig);
 
-                HttpResponse sch_r = request_sync("GET", "/api/schematics", "", 1500);
+                HttpResponse sch_r = request_sync("GET", "/api/schematics", "", 0);
                 if (sch_r.ok) parse_schematics_json(sch_r.body, next.schematicFiles);
             }
         }
@@ -308,7 +197,7 @@ void BackendClient::poll_loop() {
         tick++;
         for (int i = 0; i < 4; ++i) {
             if (!running_.load() || refresh_now_.load()) break;
-            std::this_thread::sleep_for(std::chrono::milliseconds(60));
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
         }
     }
 }
@@ -363,22 +252,22 @@ bool BackendClient::parse_bots_json(const std::string& body, std::vector<BotSnap
         s.selectedHotbarSlot = b.get("selectedHotbarSlot").as_int(0);
 
         auto parse_slot = [](const mini_json::Value& sl) -> InvSlot {
-            InvSlot out;
+            InvSlot slot_out;
             if (sl.is_object()) {
-                out.empty = false;
-                out.name = sl.get("name").as_str();
-                out.displayName = sl.get("displayName").as_str();
-                out.displayColor = sl.get("displayColor").as_str();
+                slot_out.empty = false;
+                slot_out.name = sl.get("name").as_str();
+                slot_out.displayName = sl.get("displayName").as_str();
+                slot_out.displayColor = sl.get("displayColor").as_str();
                 for (const auto& l : sl.get("lore").arr) {
                     std::string ls = l.as_str();
-                    if (!ls.empty()) out.lore.push_back(std::move(ls));
+                    if (!ls.empty()) slot_out.lore.push_back(std::move(ls));
                 }
-                out.count = sl.get("count").as_int(1);
-                out.durability = sl.get("durability").is_number() ? sl.get("durability").as_int(-1) : -1;
-                out.max_durability = sl.get("maxDurability").is_number() ? sl.get("maxDurability").as_int(-1) : -1;
-                out.durability_pct = sl.get("durabilityPercent").is_number() ? sl.get("durabilityPercent").as_int(-1) : -1;
+                slot_out.count = sl.get("count").as_int(1);
+                slot_out.durability = sl.get("durability").is_number() ? sl.get("durability").as_int(-1) : -1;
+                slot_out.max_durability = sl.get("maxDurability").is_number() ? sl.get("maxDurability").as_int(-1) : -1;
+                slot_out.durability_pct = sl.get("durabilityPercent").is_number() ? sl.get("durabilityPercent").as_int(-1) : -1;
             }
-            return out;
+            return slot_out;
         };
 
         for (const auto& sl : b.get("inventory").arr) {
@@ -820,41 +709,29 @@ bool BackendClient::parse_worldslice_json(const std::string& body, const std::st
     return true;
 }
 
-static std::vector<uint8_t> decode_base64_fast(const std::string& in) {
-    static const int8_t T[256] = {
-        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,-1,-1,63,52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-1,-1,-1,
-        -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,-1,
-        -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1,
-        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1
-    };
-    std::vector<uint8_t> out;
-    out.reserve((in.size() * 3) / 4);
-    int val = 0, valb = -8;
-    for (unsigned char c : in) {
-        int8_t d = T[c];
-        if (d == -1) {
-            if (c == '=') break;
-            continue;
-        }
-        val = (val << 6) + d;
-        valb += 6;
-        if (valb >= 0) {
-            out.push_back(static_cast<uint8_t>((val >> valb) & 0xFF));
-            valb -= 8;
-        }
+bool BackendClient::fetch_world3d_direct(const std::string& bot_id, int radius, bool cut_enabled, int cut_y, World3DSnapshot& out) {
+    char* meta_raw = nullptr;
+    IsancBuffer buf = isanc_core_get_world3d_raw(
+        bot_id.c_str(),
+        radius,
+        64,
+        64,
+        cut_enabled ? 1 : 0,
+        cut_y,
+        &meta_raw
+    );
+    if (!meta_raw) {
+        if (buf.ptr) isanc_free_buffer(buf);
+        return false;
     }
-    return out;
-}
 
-bool BackendClient::parse_world3d_json(const std::string& body, const std::string& bot_id, World3DSnapshot& out) {
-    mini_json::Value root;
-    if (!mini_json::parse(body, root)) return false;
-    const auto& w = root.get("world3d");
-    if (!w.is_object()) return false;
+    mini_json::Value w;
+    bool parsed = mini_json::parse(meta_raw, w) && w.is_object();
+    isanc_free_string(meta_raw);
+    if (!parsed) {
+        if (buf.ptr) isanc_free_buffer(buf);
+        return false;
+    }
 
     out.valid = true;
     out.version = ++world3d_ver_counter_;
@@ -883,34 +760,19 @@ bool BackendClient::parse_world3d_json(const std::string& body, const std::strin
     out.statWater = st.get("water").as_int(0);
 
     out.voxels.clear();
-    const std::string& b64 = w.get("voxelsB64").as_str();
-    const std::string& fmt = w.get("format").as_str();
-    if (!b64.empty()) {
-        std::vector<uint8_t> raw = decode_base64_fast(b64);
-        if (fmt == "i16_v2") {
-            size_t n = raw.size() / 8;
-            out.voxels.resize(n);
-            for (size_t i = 0; i < n; ++i) {
-                size_t o = i * 8;
-                out.voxels[i].dx = static_cast<int16_t>(static_cast<uint16_t>(raw[o + 0]) | (static_cast<uint16_t>(raw[o + 1]) << 8));
-                out.voxels[i].dy = static_cast<int16_t>(static_cast<uint16_t>(raw[o + 2]) | (static_cast<uint16_t>(raw[o + 3]) << 8));
-                out.voxels[i].dz = static_cast<int16_t>(static_cast<uint16_t>(raw[o + 4]) | (static_cast<uint16_t>(raw[o + 5]) << 8));
-                out.voxels[i].matId = raw[o + 6];
-                out.voxels[i].faceMask = raw[o + 7];
-            }
-        } else {
-            size_t n = raw.size() / 5;
-            out.voxels.resize(n);
-            for (size_t i = 0; i < n; ++i) {
-                size_t o = i * 5;
-                out.voxels[i].dx = static_cast<int8_t>(raw[o + 0]);
-                out.voxels[i].dy = static_cast<int8_t>(raw[o + 1]);
-                out.voxels[i].dz = static_cast<int8_t>(raw[o + 2]);
-                out.voxels[i].matId = raw[o + 3];
-                out.voxels[i].faceMask = raw[o + 4];
-            }
+    if (buf.ptr && buf.len >= 8) {
+        size_t n = buf.len / 8;
+        out.voxels.resize(n);
+        for (size_t i = 0; i < n; ++i) {
+            const uint8_t* p = buf.ptr + i * 8;
+            out.voxels[i].dx = static_cast<int16_t>(static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8));
+            out.voxels[i].dy = static_cast<int16_t>(static_cast<uint16_t>(p[2]) | (static_cast<uint16_t>(p[3]) << 8));
+            out.voxels[i].dz = static_cast<int16_t>(static_cast<uint16_t>(p[4]) | (static_cast<uint16_t>(p[5]) << 8));
+            out.voxels[i].matId = p[6];
+            out.voxels[i].faceMask = p[7];
         }
     }
+    if (buf.ptr) isanc_free_buffer(buf);
 
     out.players.clear();
     for (const auto& p : w.get("players").arr) {
@@ -957,23 +819,6 @@ static std::string to_lower_ascii(const std::string& s) {
     return out;
 }
 
-static std::string url_encode_simple(const std::string& s) {
-    static const char* hex = "0123456789ABCDEF";
-    std::string out;
-    out.reserve(s.size() * 3);
-    for (unsigned char c : s) {
-        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-            (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~') {
-            out.push_back(static_cast<char>(c));
-        } else {
-            out.push_back('%');
-            out.push_back(hex[(c >> 4) & 0xF]);
-            out.push_back(hex[c & 0xF]);
-        }
-    }
-    return out;
-}
-
 void BackendClient::sync_world3d_skins(const std::string& bot_id, const std::string& bot_username, World3DSnapshot& w3d) {
     struct SkinReq {
         std::string name;
@@ -992,40 +837,33 @@ void BackendClient::sync_world3d_skins(const std::string& bot_id, const std::str
     }
 
     w3d.skins.clear();
-    int fetches = 0;
-    const int kMaxFetchesPerTick = 4;
-
     for (const auto& r : reqs) {
         std::string key = to_lower_ascii(r.name);
         auto it = skin_cache_.find(key);
         bool need_fetch = (it == skin_cache_.end() || !it->second || it->second->hash != r.hash);
-        if (need_fetch && fetches < kMaxFetchesPerTick) {
-            fetches++;
-            std::string path = "/api/bot/" + bot_id + "/skin/" + url_encode_simple(r.name);
-            if (!r.uuid.empty()) path += "?uuid=" + url_encode_simple(r.uuid);
-            HttpResponse sr = request_sync("GET", path, "", 1200);
-            if (sr.ok) {
-                mini_json::Value j;
-                if (mini_json::parse(sr.body, j) && j.get("ok").as_bool(false)) {
-                    int w = j.get("width").as_int(0);
-                    int h = j.get("height").as_int(0);
-                    std::string shash = j.get("hash").as_str();
-                    std::string b64 = j.get("rgbaB64").as_str();
-                    if (w > 0 && h > 0 && w <= 128 && h <= 128 && !b64.empty()) {
-                        std::vector<uint8_t> rgba = decode_base64_fast(b64);
-                        if (rgba.size() >= static_cast<size_t>(w) * static_cast<size_t>(h) * 4u) {
-                            auto sp = std::make_shared<PlayerSkinPixels>();
-                            sp->key = key;
-                            sp->hash = shash.empty() ? r.hash : shash;
-                            sp->width = w;
-                            sp->height = h;
-                            sp->rgba = std::move(rgba);
-                            skin_cache_[key] = sp;
-                            it = skin_cache_.find(key);
-                        }
-                    }
-                }
+        if (need_fetch) {
+            int32_t w = 0, h = 0;
+            char hash_buf[64] = {};
+            IsancBuffer sb = isanc_core_get_skin_rgba(
+                bot_id.c_str(),
+                r.name.c_str(),
+                r.uuid.c_str(),
+                &w,
+                &h,
+                hash_buf,
+                sizeof(hash_buf)
+            );
+            if (sb.ptr && w > 0 && h > 0 && sb.len >= static_cast<size_t>(w) * static_cast<size_t>(h) * 4u) {
+                auto sp = std::make_shared<PlayerSkinPixels>();
+                sp->key = key;
+                sp->hash = hash_buf[0] ? std::string(hash_buf) : r.hash;
+                sp->width = w;
+                sp->height = h;
+                sp->rgba.assign(sb.ptr, sb.ptr + sb.len);
+                skin_cache_[key] = sp;
+                it = skin_cache_.find(key);
             }
+            if (sb.ptr) isanc_free_buffer(sb);
         }
         if (it != skin_cache_.end() && it->second) {
             w3d.skins[key] = it->second;

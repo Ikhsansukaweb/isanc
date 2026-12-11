@@ -1,12 +1,27 @@
-// ISANC v2.0 — Pure Native Linux Desktop UI (Lucifer-Style C++17 / Dear ImGui / SDL2 / OpenGL3)
-// Architecture: Decoupled Native GUI <-> Node.js ISANC Bedrock Daemon (127.0.0.1:3003)
+// ISANC v3.0 — 100% Standalone Native Desktop App (Linux ELF + Windows PE32+ .exe)
+// Zero local IP/port, Zero Node.js runtime — Powered by embedded Rust Bedrock 1.26.60 Core
+// + Offline 30-Day Ed25519 HWID Licenser
 
 #include "app_state.h"
 #include "imgui.h"
 #include "imgui_impl_opengl3.h"
 #include "imgui_impl_sdl2.h"
+#include "isanc_core.h"
+#include "isanc_xorstr.hpp"
 #include "net_client.h"
 #include "theme.h"
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
 
 #include <GL/gl.h>
 #include <SDL.h>
@@ -16,35 +31,169 @@
 #include <filesystem>
 #include <iostream>
 #include <thread>
-#include <unistd.h>
 
 namespace fs = std::filesystem;
 
-static std::string detect_project_root(int argc, char** argv) {
-    for (int i = 1; i + 1 < argc; ++i) {
-        if (std::strcmp(argv[i], "--root") == 0 || std::strcmp(argv[i], "--repo") == 0) {
-            return argv[i + 1];
-        }
+static fs::path get_executable_dir() {
+#ifdef _WIN32
+    char buf[MAX_PATH] = {};
+    DWORD n = GetModuleFileNameA(nullptr, buf, MAX_PATH);
+    if (n > 0 && n < MAX_PATH) {
+        return fs::path(buf).parent_path();
     }
-    if (const char* env_r = std::getenv("ISANC_ROOT")) {
-        if (env_r[0]) return env_r;
-    }
-    char exe[1024] = {};
-    ssize_t n = ::readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+#else
+    char buf[1024] = {};
+    ssize_t n = ::readlink("/proc/self/exe", buf, sizeof(buf) - 1);
     if (n > 0) {
-        fs::path p(exe);
-        // Check if running from <root>/native-ui/build/isanc-desktop
-        fs::path cur = p.parent_path();
-        for (int k = 0; k < 4; ++k) {
-            if (fs::exists(cur / "server.js")) return cur.string();
-            if (!cur.has_parent_path()) break;
-            cur = cur.parent_path();
-        }
+        buf[n] = '\0';
+        return fs::path(buf).parent_path();
     }
-    return "/home/ikhsan/Documents/isanc";
+#endif
+    return fs::current_path();
 }
 
-static void render_top_navbar(UiState& ui, const BackendSnapshot& snap) {
+static std::string detect_data_dir(int argc, char** argv, std::string& out_project_root) {
+    for (int i = 1; i + 1 < argc; ++i) {
+        if (std::strcmp(argv[i], "--data") == 0 || std::strcmp(argv[i], "--data-dir") == 0) {
+            out_project_root = fs::path(argv[i + 1]).parent_path().string();
+            return argv[i + 1];
+        }
+        if (std::strcmp(argv[i], "--root") == 0 || std::strcmp(argv[i], "--repo") == 0) {
+            out_project_root = argv[i + 1];
+            return (fs::path(out_project_root) / "data").string();
+        }
+    }
+    if (const char* env_d = std::getenv("ISANC_DATA_DIR")) {
+        if (env_d[0]) {
+            out_project_root = fs::path(env_d).parent_path().string();
+            return env_d;
+        }
+    }
+    fs::path exe_dir = get_executable_dir();
+    std::error_code ec;
+    // Portable mode: check ./data next to executable or parent workspace
+    fs::path cur = exe_dir;
+    for (int k = 0; k < 4; ++k) {
+        if (fs::exists(cur / "data" / "app_config.json", ec) || fs::exists(cur / "data" / "license.dat", ec)) {
+            out_project_root = cur.string();
+            return (cur / "data").string();
+        }
+        if (!cur.has_parent_path() || cur == cur.parent_path()) break;
+        cur = cur.parent_path();
+    }
+
+    // Default user-writable app data folder (safe even if installed to /usr/local/bin or Program Files)
+#ifdef _WIN32
+    if (const char* appdata = std::getenv("LOCALAPPDATA")) {
+        if (appdata[0]) {
+            fs::path p = fs::path(appdata) / "isanc";
+            out_project_root = p.string();
+            return (p / "data").string();
+        }
+    }
+#else
+    if (const char* home = std::getenv("HOME")) {
+        if (home[0]) {
+            fs::path p = fs::path(home) / ".local" / "share" / "isanc";
+            out_project_root = p.string();
+            return (p / "data").string();
+        }
+    }
+#endif
+    out_project_root = exe_dir.string();
+    return (exe_dir / "data").string();
+}
+
+struct LicenseUiState {
+    IsancLicenseInfo info{};
+    char token_buf[2048] = {};
+    char feedback_msg[256] = {};
+    bool feedback_is_err = false;
+    bool show_popup = false;
+    double last_check_sec = -10.0;
+
+    void refresh() {
+        isanc_license_check(&info);
+    }
+};
+
+static void render_license_gate(UiState& ui, LicenseUiState& lic) {
+    const ImGuiViewport* vp = ImGui::GetMainViewport();
+    ImVec2 center(vp->WorkPos.x + vp->WorkSize.x * 0.5f, vp->WorkPos.y + vp->WorkSize.y * 0.5f);
+    ImVec2 card_sz(560.0f, 385.0f);
+    ImGui::SetCursorPos(ImVec2((vp->WorkSize.x - card_sz.x) * 0.5f, (vp->WorkSize.y - card_sz.y) * 0.5f));
+
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, g_theme.bg_card);
+    ImGui::PushStyleColor(ImGuiCol_Border, g_theme.accent);
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 14.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(26, 22));
+    if (ImGui::BeginChild("##LicenseGateCard", card_sz, ImGuiChildFlags_Borders)) {
+        if (ui.art.logo.gl_id != 0) {
+            ImVec2 lp = ImGui::GetCursorScreenPos();
+            ImDrawList* dl = ImGui::GetWindowDrawList();
+            dl->AddImageRounded(
+                ImTextureRef(static_cast<ImTextureID>(ui.art.logo.gl_id)),
+                lp, ImVec2(lp.x + 42.0f, lp.y + 42.0f),
+                ImVec2(0, 0), ImVec2(1, 1),
+                IM_COL32(255, 255, 255, 255), 10.0f
+            );
+            ImGui::Dummy(ImVec2(42.0f, 42.0f));
+            ImGui::SameLine(0, 14);
+        }
+        ImGui::BeginGroup();
+        if (g_fonts.title) ImGui::PushFont(g_fonts.title);
+        std::string title = ISANC_XORSTR("ISANC v3.0 — Offline Activation");
+        ImGui::TextColored(g_theme.accent, "%s", title.c_str());
+        if (g_fonts.title) ImGui::PopFont();
+        std::string sub = ISANC_XORSTR("Lisensi Offline 30 Hari • Hardware-Locked Ed25519");
+        ImGui::TextColored(g_theme.text_muted, "%s", sub.c_str());
+        ImGui::EndGroup();
+
+        ImGui::Spacing();
+        ImGui::Separator();
+        ImGui::Spacing();
+
+        ImGui::TextColored(g_theme.text_muted, "Hardware ID (Kirim ke admin untuk generate key 30 hari):");
+        ImGui::SetNextItemWidth(-122.0f);
+        ImGui::InputText("##hwid_ro", lic.info.hwid, sizeof(lic.info.hwid), ImGuiInputTextFlags_ReadOnly);
+        ImGui::SameLine(0, 8);
+        if (SubtleButton("Copy HWID", ImVec2(114.0f, 28.0f))) {
+            ImGui::SetClipboardText(lic.info.hwid);
+            ui.show_toast("HWID berhasil disalin!");
+        }
+
+        ImGui::Spacing();
+        ImGui::TextColored(g_theme.text_muted, "Masukkan License Key (ISANC.<payload>.<signature>):");
+        ImGui::InputTextMultiline("##lic_key", lic.token_buf, sizeof(lic.token_buf), ImVec2(-1, 86.0f));
+
+        ImGui::Spacing();
+        if (lic.feedback_msg[0]) {
+            ImGui::TextColored(lic.feedback_is_err ? g_theme.danger : g_theme.online, "%s", lic.feedback_msg);
+        } else if (lic.info.status_msg[0]) {
+            ImGui::TextColored(g_theme.warning, "%s", lic.info.status_msg);
+        }
+
+        ImGui::Spacing();
+        std::string btn_lbl = ISANC_XORSTR("Aktivasi Lisensi (30 Hari)");
+        if (AccentButton(btn_lbl.c_str(), ImVec2(-1, 36.0f))) {
+            char err[256] = {};
+            if (isanc_license_activate(lic.token_buf, err, sizeof(err)) == 1) {
+                lic.feedback_is_err = false;
+                std::snprintf(lic.feedback_msg, sizeof(lic.feedback_msg), "%s", err[0] ? err : "Lisensi aktif!");
+                lic.refresh();
+                ui.show_toast("Lisensi ISANC v3.0 berhasil diaktivasi!");
+            } else {
+                lic.feedback_is_err = true;
+                std::snprintf(lic.feedback_msg, sizeof(lic.feedback_msg), "%s", err[0] ? err : "Key tidak valid");
+            }
+        }
+    }
+    ImGui::EndChild();
+    ImGui::PopStyleVar(2);
+    ImGui::PopStyleColor(2);
+}
+
+static void render_top_navbar(UiState& ui, const BackendSnapshot& snap, LicenseUiState& lic) {
     ImGui::PushStyleColor(ImGuiCol_ChildBg, g_theme.bg_nav);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14, 0));
     if (ImGui::BeginChild("TopNavBar", ImVec2(-1, 54), ImGuiChildFlags_Borders)) {
@@ -104,13 +253,19 @@ static void render_top_navbar(UiState& ui, const BackendSnapshot& snap) {
             cur_x += bw + 6.0f;
         }
 
-        // Right-side Quick Theme Swatches + Daemon Status + Settings (strict uniform Y alignment!)
+        // Right-side Quick Theme Swatches + Native Core / License Badge + Settings
         float win_w = ImGui::GetWindowWidth();
         const ThemePresetInfo* presets = get_theme_presets();
         float settings_w = 108.0f;
-        float daemon_w = snap.backendOnline ? 118.0f : 122.0f;
+        char lic_badge[64];
+        if (lic.info.valid) {
+            std::snprintf(lic_badge, sizeof(lic_badge), "Native • %dd", lic.info.days_left);
+        } else {
+            std::snprintf(lic_badge, sizeof(lic_badge), "Unlicensed");
+        }
+        float badge_w = ImGui::CalcTextSize(lic_badge).x + 22.0f;
         float set_x = win_w - settings_w - 14.0f;
-        float dmn_x = set_x - daemon_w - 12.0f;
+        float dmn_x = set_x - badge_w - 12.0f;
         float sw_step = 22.0f;
         float sw_total_w = (kBuiltinThemeCount + 1) * sw_step - 4.0f;
         float sw_start_x = dmn_x - sw_total_w - 14.0f;
@@ -121,7 +276,6 @@ static void render_top_navbar(UiState& ui, const BackendSnapshot& snap) {
                     ? presets[k].color
                     : ImVec4(ui.custom_accent_rgb[0], ui.custom_accent_rgb[1], ui.custom_accent_rgb[2], 1.0f);
                 bool sel = (ui.app_cfg_edit.themePreset == k);
-                // Uniform X/Y positioning per dot so the red dot is level with every other dot
                 ImGui::SetCursorPos(ImVec2(sw_start_x + k * sw_step, 18.0f));
                 ImVec2 sp = ImGui::GetCursorScreenPos();
                 char sid[32];
@@ -137,7 +291,6 @@ static void render_top_navbar(UiState& ui, const BackendSnapshot& snap) {
                 }
                 ImVec2 c(sp.x + 9.0f, sp.y + 9.0f);
                 if (k == kCustomThemeId) {
-                    // Clean 6-hue color wheel ring + center dot
                     const ImU32 hues[6] = {
                         IM_COL32(239, 68, 68, 255), IM_COL32(245, 158, 11, 255), IM_COL32(16, 185, 129, 255),
                         IM_COL32(6, 182, 212, 255), IM_COL32(139, 92, 246, 255), IM_COL32(236, 72, 153, 255)
@@ -180,11 +333,38 @@ static void render_top_navbar(UiState& ui, const BackendSnapshot& snap) {
             ImGui::EndPopup();
         }
 
-        ImGui::SetCursorPos(ImVec2(dmn_x, 15.0f));
-        if (snap.backendOnline) {
-            StatusPill("Daemon Online", g_theme.online, ImVec4(0.08f, 0.22f, 0.16f, 1.0f));
+        ImGui::SetCursorPos(ImVec2(dmn_x, 14.0f));
+        if (lic.info.valid && snap.backendOnline) {
+            StatusPill(lic_badge, g_theme.online, ImVec4(0.08f, 0.22f, 0.16f, 1.0f));
         } else {
-            StatusPill("Daemon Offline", g_theme.danger, ImVec4(0.26f, 0.10f, 0.12f, 1.0f));
+            StatusPill(lic_badge, g_theme.danger, ImVec4(0.26f, 0.10f, 0.12f, 1.0f));
+        }
+        if (ImGui::IsItemClicked()) {
+            ImGui::OpenPopup("LicenseInfoPopup");
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Klik untuk detail Lisensi Offline 30 Hari");
+        }
+
+        if (ImGui::BeginPopup("LicenseInfoPopup")) {
+            ImGui::TextColored(g_theme.accent, "ISANC v3.0 Offline License");
+            ImGui::Separator();
+            ImGui::Text("Key ID: %s", lic.info.key_id[0] ? lic.info.key_id : "-");
+            ImGui::Text("HWID:   %s", lic.info.hwid);
+            ImGui::Text("Sisa:   %d hari", lic.info.days_left);
+            ImGui::Text("Status: %s", lic.info.status_msg);
+            ImGui::Spacing();
+            if (SubtleButton("Copy HWID", ImVec2(110, 26))) {
+                ImGui::SetClipboardText(lic.info.hwid);
+                ui.show_toast("HWID disalin!");
+            }
+            ImGui::SameLine(0, 8);
+            if (SubtleButton("Ganti Key", ImVec2(110, 26))) {
+                isanc_license_clear();
+                lic.refresh();
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::EndPopup();
         }
 
         ImGui::SetCursorPos(ImVec2(set_x, 11.0f));
@@ -207,7 +387,7 @@ static void render_top_navbar(UiState& ui, const BackendSnapshot& snap) {
 
 static void render_msa_banner_if_needed(UiState& ui, const BackendSnapshot& snap) {
     for (const auto& b : snap.bots) {
-        if (b.status == "awaiting_auth" && !b.msaCode.empty() && ui.dismissed_msa_code != b.msaCode) {
+        if (!b.msaCode.empty() && ui.dismissed_msa_code != b.msaCode) {
             ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.24f, 0.16f, 0.05f, 1.0f));
             ImGui::PushStyleColor(ImGuiCol_Border, g_theme.warning);
             if (ImGui::BeginChild("##msa_bar", ImVec2(-1, 42), ImGuiChildFlags_Borders)) {
@@ -255,17 +435,49 @@ static void render_toast_overlay(UiState& ui, float dt) {
 
 int main(int argc, char** argv) {
     UiState ui;
-    ui.project_root = detect_project_root(argc, argv);
+    std::string data_dir = detect_data_dir(argc, argv, ui.project_root);
     ui.asset_dir = ui.project_root + "/native-ui/assets";
 
+    // CLI utilities (works headless on Linux & Wine without needing X11/OpenGL!)
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--check") == 0) {
-            std::cout << "ISANC Native Desktop v2.0 check OK (root=" << ui.project_root << ")\n";
+            isanc_core_init(data_dir.c_str());
+            IsancLicenseInfo info{};
+            isanc_license_check(&info);
+            std::cout << "ISANC v3.0 Standalone Native Core OK (zero-port, zero-node)\n"
+                      << "  data_dir : " << data_dir << "\n"
+                      << "  hwid     : " << info.hwid << "\n"
+                      << "  licensed : " << (info.valid ? "YES" : "NO")
+                      << " (" << info.days_left << "d) - " << info.status_msg << "\n";
+            isanc_core_shutdown();
             return 0;
+        }
+        if (std::strcmp(argv[i], "--license-info") == 0) {
+            isanc_core_init(data_dir.c_str());
+            IsancLicenseInfo info{};
+            isanc_license_check(&info);
+            std::cout << "HWID=" << info.hwid << "\n"
+                      << "VALID=" << info.valid << "\n"
+                      << "DAYS_LEFT=" << info.days_left << "\n"
+                      << "KEY_ID=" << info.key_id << "\n"
+                      << "STATUS=" << info.status_msg << "\n";
+            isanc_core_shutdown();
+            return 0;
+        }
+        if (std::strcmp(argv[i], "--activate") == 0 && i + 1 < argc) {
+            isanc_core_init(data_dir.c_str());
+            char err[256] = {};
+            int32_t ok = isanc_license_activate(argv[i + 1], err, sizeof(err));
+            std::cout << (ok ? "ACTIVATED: " : "FAILED: ") << err << "\n";
+            isanc_core_shutdown();
+            return ok ? 0 : 1;
         }
     }
 
-    g_backend.start(ui.project_root);
+    g_backend.start(data_dir);
+
+    LicenseUiState lic;
+    lic.refresh();
 
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_TIMER) != 0) {
         std::cerr << "[ISANC] SDL_Init error: " << SDL_GetError() << "\n";
@@ -282,8 +494,9 @@ int main(int argc, char** argv) {
     SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
     SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, 8);
 
+    std::string win_title = ISANC_XORSTR("isanc v3.0");
     SDL_Window* window = SDL_CreateWindow(
-        "isanc",
+        win_title.c_str(),
         SDL_WINDOWPOS_CENTERED,
         SDL_WINDOWPOS_CENTERED,
         1280,
@@ -317,11 +530,19 @@ int main(int argc, char** argv) {
     bool running = true;
     bool initial_theme_applied = false;
     auto prev_frame = std::chrono::steady_clock::now();
+    auto app_start = prev_frame;
 
     while (running) {
         auto frame_start = std::chrono::steady_clock::now();
         float dt = std::chrono::duration<float>(frame_start - prev_frame).count();
         prev_frame = frame_start;
+        double now_sec = std::chrono::duration<double>(frame_start - app_start).count();
+
+        // Periodically re-check offline 30-day license (enforces expiry & anti-rollback live)
+        if (now_sec - lic.last_check_sec >= 15.0) {
+            lic.last_check_sec = now_sec;
+            lic.refresh();
+        }
 
         SDL_Event event;
         while (SDL_PollEvent(&event)) {
@@ -359,28 +580,32 @@ int main(int argc, char** argv) {
                      ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoNavFocus);
         ImGui::PopStyleVar();
 
-        render_top_navbar(ui, snap);
+        if (!lic.info.valid) {
+            render_license_gate(ui, lic);
+        } else {
+            render_top_navbar(ui, snap, lic);
 
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8, 8));
-        ImGui::PushStyleColor(ImGuiCol_ChildBg, g_theme.bg_root);
-        if (ImGui::BeginChild("PageHost", ImGui::GetContentRegionAvail(), 0)) {
-            render_msa_banner_if_needed(ui, snap);
-            switch (ui.active_top_page) {
-                case 0: render_page_bots(ui, snap); break;
-                case 1: render_page_list(ui, snap); break;
-                case 2: render_page_executor(ui, snap); break;
-                case 3: render_page_proxy(ui, snap); break;
-                case 4: render_page_economy(ui, snap); break;
-                case 5: render_page_tools(ui, snap); break;
-                case 6: render_page_settings(ui, snap); break;
-                default: render_page_bots(ui, snap); break;
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8, 8));
+            ImGui::PushStyleColor(ImGuiCol_ChildBg, g_theme.bg_root);
+            if (ImGui::BeginChild("PageHost", ImGui::GetContentRegionAvail(), 0)) {
+                render_msa_banner_if_needed(ui, snap);
+                switch (ui.active_top_page) {
+                    case 0: render_page_bots(ui, snap); break;
+                    case 1: render_page_list(ui, snap); break;
+                    case 2: render_page_executor(ui, snap); break;
+                    case 3: render_page_proxy(ui, snap); break;
+                    case 4: render_page_economy(ui, snap); break;
+                    case 5: render_page_tools(ui, snap); break;
+                    case 6: render_page_settings(ui, snap); break;
+                    default: render_page_bots(ui, snap); break;
+                }
             }
-        }
-        ImGui::EndChild();
-        ImGui::PopStyleColor();
-        ImGui::PopStyleVar();
+            ImGui::EndChild();
+            ImGui::PopStyleColor();
+            ImGui::PopStyleVar();
 
-        render_add_bot_modal(ui, snap);
+            render_add_bot_modal(ui, snap);
+        }
         render_toast_overlay(ui, dt);
         ImGui::End();
 

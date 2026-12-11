@@ -1,7 +1,21 @@
 #include "image_loader.h"
+#include "isanc_core.h"
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 #include <GL/gl.h>
-#include <png.h>
+
+#ifndef GL_CLAMP_TO_EDGE
+#define GL_CLAMP_TO_EDGE 0x812F
+#endif
+
 #include <cctype>
 #include <cstdio>
 #include <filesystem>
@@ -36,56 +50,33 @@ static unsigned int upload_rgba_linear(int w, int h, const uint8_t* rgba) {
     return static_cast<unsigned int>(tex);
 }
 
-bool load_png_texture(const std::string& path, UiTexture& out) {
-    FILE* fp = std::fopen(path.c_str(), "rb");
-    if (!fp) return false;
-
-    png_structp png = png_create_read_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
-    if (!png) {
-        std::fclose(fp);
+static bool load_embedded_png_texture(const char* name, UiTexture& out) {
+    int32_t w = 0, h = 0;
+    IsancBuffer buf = isanc_decode_embedded_png(name, &w, &h);
+    if (!buf.ptr || w <= 0 || h <= 0) {
+        if (buf.ptr) isanc_free_buffer(buf);
         return false;
     }
-    png_infop info = png_create_info_struct(png);
-    if (!info || setjmp(png_jmpbuf(png))) {
-        png_destroy_read_struct(&png, &info, nullptr);
-        std::fclose(fp);
-        return false;
-    }
-
-    png_init_io(png, fp);
-    png_read_info(png, info);
-
-    int w = static_cast<int>(png_get_image_width(png, info));
-    int h = static_cast<int>(png_get_image_height(png, info));
-    png_byte color_type = png_get_color_type(png, info);
-    png_byte bit_depth = png_get_bit_depth(png, info);
-
-    if (bit_depth == 16) png_set_strip_16(png);
-    if (color_type == PNG_COLOR_TYPE_PALETTE) png_set_palette_to_rgb(png);
-    if (color_type == PNG_COLOR_TYPE_GRAY && bit_depth < 8) png_set_expand_gray_1_2_4_to_8(png);
-    if (png_get_valid(png, info, PNG_INFO_tRNS)) png_set_tRNS_to_alpha(png);
-    if (color_type == PNG_COLOR_TYPE_RGB || color_type == PNG_COLOR_TYPE_GRAY ||
-        color_type == PNG_COLOR_TYPE_PALETTE) {
-        png_set_filler(png, 0xFF, PNG_FILLER_AFTER);
-    }
-    if (color_type == PNG_COLOR_TYPE_GRAY || color_type == PNG_COLOR_TYPE_GRAY_ALPHA) {
-        png_set_gray_to_rgb(png);
-    }
-    png_read_update_info(png, info);
-
-    std::vector<uint8_t> rgba(static_cast<size_t>(w) * static_cast<size_t>(h) * 4);
-    std::vector<png_bytep> rows(static_cast<size_t>(h));
-    for (int y = 0; y < h; ++y) {
-        rows[y] = rgba.data() + static_cast<size_t>(y) * static_cast<size_t>(w) * 4;
-    }
-    png_read_image(png, rows.data());
-    png_destroy_read_struct(&png, &info, nullptr);
-    std::fclose(fp);
-
     free_ui_texture(out);
     out.width = w;
     out.height = h;
-    out.gl_id = upload_rgba_linear(w, h, rgba.data());
+    out.gl_id = upload_rgba_linear(w, h, buf.ptr);
+    isanc_free_buffer(buf);
+    return out.gl_id != 0;
+}
+
+bool load_png_texture(const std::string& path, UiTexture& out) {
+    int32_t w = 0, h = 0;
+    IsancBuffer buf = isanc_decode_png_file(path.c_str(), &w, &h);
+    if (!buf.ptr || w <= 0 || h <= 0) {
+        if (buf.ptr) isanc_free_buffer(buf);
+        return false;
+    }
+    free_ui_texture(out);
+    out.width = w;
+    out.height = h;
+    out.gl_id = upload_rgba_linear(w, h, buf.ptr);
+    isanc_free_buffer(buf);
     return out.gl_id != 0;
 }
 
@@ -100,13 +91,19 @@ void free_ui_texture(UiTexture& tex) {
 }
 
 void UiArtAssets::load(const std::string& asset_dir, const std::string& project_root) {
-    load_png_texture(asset_dir + "/images/isanc_logo.png", logo);
-    load_png_texture(asset_dir + "/images/isanc_hero.png", hero_banner);
+    // Load from embedded Rust binary assets first (100% standalone, zero external assets folder needed!)
+    if (!load_embedded_png_texture("isanc_logo.png", logo)) {
+        load_png_texture(asset_dir + "/images/isanc_logo.png", logo);
+    }
+    if (!load_embedded_png_texture("isanc_hero.png", hero_banner)) {
+        load_png_texture(asset_dir + "/images/isanc_hero.png", hero_banner);
+    }
 
     namespace fs = std::filesystem;
-    if (!project_root.empty() && fs::exists(project_root + "/public/assets/mc-items")) {
+    std::error_code ec;
+    if (!project_root.empty() && fs::exists(project_root + "/public/assets/mc-items", ec)) {
         items_dir = project_root + "/public/assets/mc-items";
-    } else if (fs::exists(asset_dir + "/mc-items")) {
+    } else if (!asset_dir.empty() && fs::exists(asset_dir + "/mc-items", ec)) {
         items_dir = asset_dir + "/mc-items";
     }
 }
@@ -126,10 +123,11 @@ static std::string normalize_item_key(const std::string& raw) {
 
 static bool try_load_item_variants(const std::string& items_dir, const std::string& key, UiTexture& out) {
     namespace fs = std::filesystem;
+    std::error_code ec;
     auto try_key = [&](const std::string& k) -> bool {
         if (k.empty()) return false;
         std::string p = items_dir + "/" + k + ".png";
-        return fs::exists(p) && load_png_texture(p, out);
+        return fs::exists(p, ec) && load_png_texture(p, out);
     };
     if (try_key(key)) return true;
 

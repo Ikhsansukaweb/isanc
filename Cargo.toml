@@ -1,0 +1,15 @@
+[workspace]
+members = [
+    "rust-core/isanc-core",
+    "rust-core/isanc-license-cli",
+]
+resolver = "2"
+
+[profile.release]
+opt-level = 3
+strip = true
+lto = true
+codegen-units = 1
+panic = "abort"
+debug = false
+incremental = false
