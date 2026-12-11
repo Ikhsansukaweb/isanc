@@ -49,7 +49,7 @@ impl IsancCore {
             .read()
             .unwrap()
             .values()
-            .map(|b| b.state.lock().unwrap().config.username.clone())
+            .map(|b| b.username.clone())
             .collect()
     }
 
@@ -81,7 +81,7 @@ impl IsancCore {
                 .read()
                 .unwrap()
                 .values()
-                .map(|b| b.state.lock().unwrap().config.username.clone())
+                .map(|b| b.username.clone())
                 .collect()
         });
 

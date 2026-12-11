@@ -71,6 +71,17 @@ impl ClientKeypair {
         Ok(format!("{signing_input}.{s_b64}"))
     }
 
+    /// Detached compact ES384 JWS (`header..signature`) required by NetherNet SDP `a=identity`.
+    pub fn sign_detached_es384(&self, payload_bytes: &[u8]) -> Result<String> {
+        let h_b64 = URL_SAFE_NO_PAD.encode(br#"{"alg":"ES384"}"#);
+        let p_b64 = URL_SAFE_NO_PAD.encode(payload_bytes);
+        let signing_input = format!("{h_b64}.{p_b64}");
+        let sk = SigningKey::from(&self.secret);
+        let sig: Signature = sk.sign(signing_input.as_bytes());
+        let s_b64 = URL_SAFE_NO_PAD.encode(sig.to_bytes());
+        Ok(format!("{h_b64}..{s_b64}"))
+    }
+
     /// Derive Bedrock AES-256-CFB8 key from server's `server_to_client_handshake` JWT.
     pub fn derive_session_cipher(&self, server_handshake_jwt: &str) -> Result<BedrockCipher> {
         let parts: Vec<&str> = server_handshake_jwt.split('.').collect();

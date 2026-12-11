@@ -21,6 +21,7 @@ set(IMGUI_SOURCES
 
 add_executable(isanc-desktop
     ${IMGUI_SOURCES}
+    src/sfx_engine.cpp
     src/theme.cpp
     src/image_loader.cpp
     src/net_client.cpp
@@ -169,6 +170,7 @@ endif()
 if(EXISTS "${ISANC_KEYGEN_LIB}")
     add_executable(isanc-licenser
         ${IMGUI_SOURCES}
+        src/sfx_engine.cpp
         src/licenser_main.cpp
     )
     target_include_directories(isanc-licenser PRIVATE

@@ -1,6 +1,9 @@
+use crate::auth::crypto::ClientKeypair;
 use crate::transport::BedrockTransport;
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
 use bytes::Bytes;
 use rand::Rng;
 use serde::Deserialize;
@@ -10,11 +13,12 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, Mutex};
 use tokio::time::timeout;
+use webrtc::api::setting_engine::SettingEngine;
 use webrtc::api::APIBuilder;
+use webrtc::dtls::extension::extension_use_srtp::SrtpProtectionProfile;
 use webrtc::data_channel::data_channel_init::RTCDataChannelInit;
 use webrtc::data_channel::data_channel_message::DataChannelMessage;
 use webrtc::data_channel::RTCDataChannel;
-use webrtc::ice_transport::ice_candidate::RTCIceCandidateInit;
 use webrtc::ice_transport::ice_server::RTCIceServer;
 use webrtc::peer_connection::configuration::RTCConfiguration;
 use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
@@ -32,6 +36,8 @@ pub struct NetherNetJoinInfo {
     #[serde(default)]
     pub protocol: Option<i32>,
     #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
     pub motd: Option<String>,
     #[serde(default)]
     pub connection: Option<serde_json::Value>,
@@ -46,17 +52,32 @@ pub struct NetherNetProbeResult {
     pub info: Option<NetherNetJoinInfo>,
 }
 
+pub struct NetherNetIdentity<'a> {
+    pub keypair: &'a ClientKeypair,
+    pub multiplayer_token: &'a str,
+    pub domain: &'a str,
+}
+
 pub fn is_nethernet_join_metadata(info: &NetherNetJoinInfo) -> bool {
-    if info.transport_layer == Some(2) { return true; }
-    if info.nonce.as_deref().map(|s| !s.is_empty()).unwrap_or(false) { return true; }
-    if info.connection.is_some() && info.protocol.is_some() { return true; }
+    if info.transport_layer == Some(2) {
+        return true;
+    }
+    if info.nonce.as_deref().map(|s| !s.is_empty()).unwrap_or(false) {
+        return true;
+    }
+    if info.connection.is_some() && info.protocol.is_some() {
+        return true;
+    }
     false
 }
 
 pub fn derive_network_id(info: &NetherNetJoinInfo) -> String {
     if let Some(ref nonce) = info.nonce {
         let trimmed = nonce.trim();
-        if !trimmed.is_empty() && trimmed.len() <= 16 && trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
+        if !trimmed.is_empty()
+            && trimmed.len() <= 16
+            && trimmed.chars().all(|c| c.is_ascii_hexdigit())
+        {
             if let Ok(v) = u64::from_str_radix(trimmed, 16) {
                 if v > 0 {
                     return v.to_string();
@@ -76,7 +97,72 @@ pub fn strip_identity_from_sdp(sdp: &str) -> String {
         + "\r\n"
 }
 
-pub async fn probe_nethernet_http(host: &str, ip: Option<IpAddr>, port: u16, timeout_ms: u64) -> NetherNetProbeResult {
+/// Extract `a=fingerprint:<alg> <digest>` lines in order and build the canonical Mojang/go-nethernet
+/// `a=identity:<base64>` attribute signed with the client's P-384 private key + multiplayerToken.
+pub fn build_identity_attribute(sdp: &str, identity: &NetherNetIdentity<'_>) -> Result<String> {
+    let mut fps = Vec::new();
+    for line in sdp.lines() {
+        if let Some(rest) = line.strip_prefix("a=fingerprint:") {
+            let mut parts = rest.split_whitespace();
+            if let (Some(alg), Some(digest)) = (parts.next(), parts.next()) {
+                fps.push(serde_json::json!({
+                    "algorithm": alg,
+                    "digest": digest
+                }));
+            }
+        }
+    }
+    if fps.is_empty() {
+        bail!("NetherNet identity: offer SDP tidak memiliki a=fingerprint");
+    }
+    let fp_payload = serde_json::json!({ "fingerprint": fps }).to_string();
+    let jws = identity
+        .keypair
+        .sign_detached_es384(fp_payload.as_bytes())?;
+    let assertion = serde_json::json!({
+        "fingerprints": jws,
+        "token": identity.multiplayer_token
+    })
+    .to_string();
+    let identity_data = serde_json::json!({
+        "assertion": assertion,
+        "idp": {
+            "domain": identity.domain,
+            "protocol": "default"
+        }
+    })
+    .to_string();
+    Ok(STANDARD.encode(identity_data.as_bytes()))
+}
+
+/// Attach `a=identity:<value>` into the SDP session section right before the first `m=` line.
+pub fn attach_identity_to_sdp(sdp: &str, identity: &NetherNetIdentity<'_>) -> Result<String> {
+    let val = build_identity_attribute(sdp, identity)?;
+    let eol = if sdp.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut lines: Vec<String> = sdp
+        .lines()
+        .filter(|l| !l.starts_with("a=identity:"))
+        .map(String::from)
+        .collect();
+    let id_line = format!("a=identity:{val}");
+    if let Some(mi) = lines.iter().position(|l| l.starts_with("m=")) {
+        lines.insert(mi, id_line);
+    } else {
+        lines.push(id_line);
+    }
+    let mut out = lines.join(eol);
+    if !out.ends_with(eol) {
+        out.push_str(eol);
+    }
+    Ok(out)
+}
+
+pub async fn probe_nethernet_http(
+    host: &str,
+    ip: Option<IpAddr>,
+    port: u16,
+    timeout_ms: u64,
+) -> NetherNetProbeResult {
     let client = match reqwest::Client::builder()
         .timeout(Duration::from_millis(timeout_ms))
         .danger_accept_invalid_certs(true)
@@ -84,11 +170,17 @@ pub async fn probe_nethernet_http(host: &str, ip: Option<IpAddr>, port: u16, tim
     {
         Ok(c) => c,
         Err(_) => {
-            return NetherNetProbeResult { supported: false, base_url: String::new(), info: None };
+            return NetherNetProbeResult {
+                supported: false,
+                base_url: String::new(),
+                info: None,
+            };
         }
     };
 
-    let target = ip.map(|i| i.to_string()).unwrap_or_else(|| host.to_string());
+    let target = ip
+        .map(|i| i.to_string())
+        .unwrap_or_else(|| host.to_string());
     let bracketed = if target.contains(':') && !target.starts_with('[') {
         format!("[{target}]")
     } else {
@@ -98,10 +190,15 @@ pub async fn probe_nethernet_http(host: &str, ip: Option<IpAddr>, port: u16, tim
     let http_url = format!("{http_base}/v1/join");
 
     let mut try_https = false;
-    if let Ok(resp) = client.get(&http_url).header("accept", "application/json").send().await {
+    if let Ok(resp) = client
+        .get(&http_url)
+        .header("accept", "application/json")
+        .send()
+        .await
+    {
         let status = resp.status().as_u16();
         let text = resp.text().await.unwrap_or_default();
-        if status >= 200 && status < 300 {
+        if (200..300).contains(&status) {
             if let Ok(info) = serde_json::from_str::<NetherNetJoinInfo>(&text) {
                 if is_nethernet_join_metadata(&info) {
                     return NetherNetProbeResult {
@@ -121,7 +218,12 @@ pub async fn probe_nethernet_http(host: &str, ip: Option<IpAddr>, port: u16, tim
     if try_https && host.parse::<IpAddr>().is_err() {
         let https_base = format!("https://{host}:{port}");
         let https_url = format!("{https_base}/v1/join");
-        if let Ok(resp) = client.get(&https_url).header("accept", "application/json").send().await {
+        if let Ok(resp) = client
+            .get(&https_url)
+            .header("accept", "application/json")
+            .send()
+            .await
+        {
             if resp.status().is_success() {
                 if let Ok(info) = resp.json::<NetherNetJoinInfo>().await {
                     if is_nethernet_join_metadata(&info) {
@@ -136,7 +238,11 @@ pub async fn probe_nethernet_http(host: &str, ip: Option<IpAddr>, port: u16, tim
         }
     }
 
-    NetherNetProbeResult { supported: false, base_url: String::new(), info: None }
+    NetherNetProbeResult {
+        supported: false,
+        base_url: String::new(),
+        info: None,
+    }
 }
 
 pub struct NetherNetTransport {
@@ -148,20 +254,21 @@ pub struct NetherNetTransport {
 }
 
 impl NetherNetTransport {
-    pub async fn connect(base_url: &str, info: &NetherNetJoinInfo) -> Result<Self> {
+    pub async fn connect(
+        base_url: &str,
+        info: &NetherNetJoinInfo,
+        identity: Option<&NetherNetIdentity<'_>>,
+    ) -> Result<Self> {
         let network_id = derive_network_id(info);
-        let session_id: u64 = rand::thread_rng().gen();
 
         // Build ICE servers from /v1/join metadata + Google STUN fallback
-        let mut ice_servers = vec![
-            RTCIceServer {
-                urls: vec![
-                    "stun:stun.l.google.com:19302".to_string(),
-                    "stun:stun1.l.google.com:19302".to_string(),
-                ],
-                ..Default::default()
-            },
-        ];
+        let mut ice_servers = vec![RTCIceServer {
+            urls: vec![
+                "stun:stun.l.google.com:19302".to_string(),
+                "stun:stun1.l.google.com:19302".to_string(),
+            ],
+            ..Default::default()
+        }];
         if let Some(ref extra) = info.ice_servers {
             for srv in extra {
                 let mut urls = Vec::new();
@@ -169,21 +276,36 @@ impl NetherNetTransport {
                     urls.push(u.to_string());
                 } else if let Some(arr) = srv.get("urls").and_then(|v| v.as_array()) {
                     for u in arr {
-                        if let Some(s) = u.as_str() { urls.push(s.to_string()); }
+                        if let Some(s) = u.as_str() {
+                            urls.push(s.to_string());
+                        }
                     }
                 }
                 if !urls.is_empty() {
                     ice_servers.push(RTCIceServer {
                         urls,
-                        username: srv.get("username").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                        credential: srv.get("credential").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                        username: srv
+                            .get("username")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        credential: srv
+                            .get("credential")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
                         ..Default::default()
                     });
                 }
             }
         }
 
-        let api = APIBuilder::new().build();
+        let mut se = SettingEngine::default();
+        se.set_srtp_protection_profiles(vec![
+            SrtpProtectionProfile::Srtp_Aead_Aes_128_Gcm,
+            SrtpProtectionProfile::Srtp_Aes128_Cm_Hmac_Sha1_80,
+        ]);
+        let api = APIBuilder::new().with_setting_engine(se).build();
         let config = RTCConfiguration {
             ice_servers,
             ..Default::default()
@@ -195,14 +317,18 @@ impl NetherNetTransport {
             ordered: Some(true),
             ..Default::default()
         };
-        let reliable_dc = pc.create_data_channel("ReliableDataChannel", Some(rel_init)).await?;
+        let reliable_dc = pc
+            .create_data_channel("ReliableDataChannel", Some(rel_init))
+            .await?;
 
         let unrel_init = RTCDataChannelInit {
             ordered: Some(false),
             max_retransmits: Some(0),
             ..Default::default()
         };
-        let _unreliable_dc = pc.create_data_channel("UnreliableDataChannel", Some(unrel_init)).await?;
+        let _unreliable_dc = pc
+            .create_data_channel("UnreliableDataChannel", Some(unrel_init))
+            .await?;
 
         let (tx_in, rx_in) = mpsc::channel::<Vec<u8>>(512);
         let (tx_open, mut rx_open) = mpsc::channel::<()>(2);
@@ -225,14 +351,15 @@ impl NetherNetTransport {
             let sb = seg_buf.clone();
             Box::pin(async move {
                 let data = msg.data;
-                if data.is_empty() { return; }
+                if data.is_empty() {
+                    return;
+                }
                 let rem = data[0];
                 let mut acc = sb.lock().await;
                 acc.extend_from_slice(&data[1..]);
                 if rem == 0 {
                     let mut full = std::mem::take(&mut *acc);
                     if !full.is_empty() {
-                        // Bedrock over NetherNet sends raw batch (or 0xFE prefixed); normalize to 0xFE prefix
                         if full[0] != 0xfe {
                             let mut prefixed = Vec::with_capacity(full.len() + 1);
                             prefixed.push(0xfe);
@@ -251,97 +378,79 @@ impl NetherNetTransport {
             Box::pin(async {})
         }));
 
-        // Create SDP Offer & gather local ICE candidates
+        // Create SDP Offer & gather Full-ICE candidates (required by NetherNet HTTP /v1/join)
         let offer = pc.create_offer(None).await?;
         let mut gather_complete = pc.gathering_complete_promise().await;
         pc.set_local_description(offer).await?;
-        let _ = timeout(Duration::from_secs(4), gather_complete.recv()).await;
+        let _ = timeout(Duration::from_millis(3500), gather_complete.recv()).await;
 
         let local_sdp = pc
             .local_description()
             .await
             .context("NetherNet local SDP kosong")?
             .sdp;
-        let clean_sdp = strip_identity_from_sdp(&local_sdp);
 
-        // POST /v1/join/{networkId} with NetherNet CONNECTREQUEST signal
-        let signal_payload = format!("CONNECTREQUEST {session_id} {clean_sdp}");
-        let post_url = format!("{base_url}/v1/join/{network_id}");
+        // Attach signed `a=identity:<base64>` attribute (REQUIRED to avoid HTTP 401!)
+        let offer_sdp = if let Some(id) = identity {
+            if !id.multiplayer_token.is_empty() {
+                attach_identity_to_sdp(&strip_identity_from_sdp(&local_sdp), id)?
+            } else {
+                strip_identity_from_sdp(&local_sdp)
+            }
+        } else {
+            strip_identity_from_sdp(&local_sdp)
+        };
+
+        // Official NetherNet HTTP Full-ICE signaling:
+        // POST {base_url}/v1/join/{network_id} with Content-Type: application/sdp, Accept: application/sdp
+        let post_url = format!("{}/v1/join/{}", base_url.trim_end_matches('/'), network_id);
         let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(8))
+            .timeout(Duration::from_secs(10))
             .danger_accept_invalid_certs(true)
             .build()?;
         let resp = http
             .post(&post_url)
-            .header("content-type", "text/plain")
-            .body(signal_payload)
+            .header("content-type", "application/sdp")
+            .header("accept", "application/sdp")
+            .body(offer_sdp)
             .send()
             .await
             .context("NetherNet POST /v1/join gagal")?;
-        if !resp.status().is_success() {
-            bail!("NetherNet signaling ditolak (HTTP {})", resp.status());
-        }
-        let body = resp.text().await?;
-
-        // Parse CONNECTRESPONSE and CANDIDATEADD lines from server response
-        let mut answer_sdp = String::new();
-        let mut candidates: Vec<String> = Vec::new();
-        if let Ok(json_val) = serde_json::from_str::<serde_json::Value>(&body) {
-            if let Some(s) = json_val.get("sdp").and_then(|v| v.as_str()) {
-                answer_sdp = s.to_string();
-            } else if let Some(s) = json_val.get("data").and_then(|v| v.as_str()) {
-                if let Some(pos) = s.find("v=0") {
-                    answer_sdp = s[pos..].to_string();
-                }
-            }
-            if let Some(arr) = json_val.get("candidates").and_then(|v| v.as_array()) {
-                for c in arr {
-                    if let Some(cs) = c.as_str() { candidates.push(cs.to_string()); }
-                }
-            }
-        } else {
-            // Text signal format: "CONNECTRESPONSE <session> <sdp>" + optional "CANDIDATEADD <session> <cand>"
-            if let Some(pos) = body.find("v=0") {
-                let sdp_part = &body[pos..];
-                if let Some(cand_pos) = sdp_part.find("CANDIDATEADD") {
-                    answer_sdp = sdp_part[..cand_pos].trim().to_string();
-                    for line in sdp_part[cand_pos..].lines() {
-                        if let Some(rest) = line.strip_prefix("CANDIDATEADD") {
-                            let toks: Vec<&str> = rest.trim().splitn(2, ' ').collect();
-                            if toks.len() == 2 {
-                                candidates.push(toks[1].trim().to_string());
-                            }
-                        }
-                    }
-                } else {
-                    answer_sdp = sdp_part.trim().to_string();
-                }
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            let snippet: String = body
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(160)
+                .collect();
+            if snippet.is_empty() {
+                bail!("NetherNet HTTP {} ditolak", status);
+            } else {
+                bail!("NetherNet HTTP {}: {}", status, snippet);
             }
         }
 
-        if answer_sdp.is_empty() {
-            bail!("NetherNet server tidak mengembalikan SDP answer");
+        if !body.contains("v=0") {
+            bail!("NetherNet server tidak mengembalikan SDP answer yang valid");
         }
 
-        let answer = RTCSessionDescription::answer(answer_sdp)?;
+        let answer = RTCSessionDescription::answer(body)?;
         pc.set_remote_description(answer).await?;
 
-        for cand in candidates {
-            let _ = pc
-                .add_ice_candidate(RTCIceCandidateInit {
-                    candidate: cand,
-                    ..Default::default()
-                })
-                .await;
-        }
-
         // Wait for ReliableDataChannel to open
-        timeout(Duration::from_secs(10), rx_open.recv())
+        timeout(Duration::from_secs(12), rx_open.recv())
             .await
             .context("NetherNet DataChannel open timeout")?
             .context("NetherNet DataChannel gagal terbuka")?;
 
-        let motd = info.motd.as_deref().unwrap_or("NetherNet");
+        let motd = info
+            .motd
+            .as_deref()
+            .or(info.name.as_deref())
+            .unwrap_or("NetherNet");
         Ok(Self {
             pc,
             reliable_dc,
@@ -402,21 +511,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn nethernet_metadata_and_sdp_helpers() {
+    fn nethernet_metadata_and_sdp_identity_helpers() {
         let info = NetherNetJoinInfo {
             transport_layer: Some(2),
             nonce: Some("7e8a9b0c1d2e3f40".into()),
             version: Some("1.26.60".into()),
-            protocol: Some(924),
+            protocol: Some(2259),
+            name: Some("MineSive".into()),
             motd: Some("MineSive".into()),
             connection: None,
             ice_servers: None,
         };
         assert!(is_nethernet_join_metadata(&info));
         assert_eq!(derive_network_id(&info), 0x7e8a9b0c1d2e3f40u64.to_string());
-        let sdp = "v=0\r\na=identity:abc\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n";
-        let stripped = strip_identity_from_sdp(sdp);
-        assert!(!stripped.contains("a=identity:"));
-        assert!(stripped.contains("m=application"));
+
+        let kp = ClientKeypair::generate();
+        let sdp = "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\na=fingerprint:sha-256 AA:BB:CC:DD\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n";
+        let id = NetherNetIdentity {
+            keypair: &kp,
+            multiplayer_token: "eyJhbGciOiJFUzM4NCJ9.eyJzdWIiOiJ0ZXN0In0.sig",
+            domain: "",
+        };
+        let signed = attach_identity_to_sdp(sdp, &id).unwrap();
+        assert!(signed.contains("a=identity:"));
+        // Must appear before m=application
+        assert!(signed.find("a=identity:").unwrap() < signed.find("m=application").unwrap());
+
+        // Decode base64 value and verify JSON structure
+        let id_line = signed.lines().find(|l| l.starts_with("a=identity:")).unwrap();
+        let raw = STANDARD.decode(id_line.strip_prefix("a=identity:").unwrap()).unwrap();
+        let val: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(val["idp"]["protocol"], "default");
+        let assertion: serde_json::Value =
+            serde_json::from_str(val["assertion"].as_str().unwrap()).unwrap();
+        assert_eq!(assertion["token"], id.multiplayer_token);
+        assert!(assertion["fingerprints"].as_str().unwrap().contains(".."));
     }
 }

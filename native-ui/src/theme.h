@@ -31,6 +31,12 @@
 #define FA_COINS        "\xef\x94\x9e"
 #define FA_EYE          "\xef\x81\xae"
 #define FA_LAYER        "\xef\x97\xbd"
+#define FA_KEY          "\xef\x82\x84"
+#define FA_LOCK         "\xef\x80\xa3"
+#define FA_UNLOCK       "\xef\x82\x9c"
+#define FA_COPY         "\xef\x83\x85"
+#define FA_VOLUME_ON    "\xef\x80\xa8"
+#define FA_VOLUME_OFF   "\xef\x80\xa6"
 
 struct ThemeColors {
     ImVec4 bg_root;
@@ -71,8 +77,14 @@ const ThemePresetInfo* get_theme_presets();
 bool parse_hex_rgb(const std::string& hex, float out_rgb[3]);
 std::string format_rgb_hex(const float rgb[3]);
 
+// Smooth animation helpers
+float ease_out_cubic(float t);
+float ease_out_back(float t);
+float anim_damp(float current, float target, float speed, float dt);
+
 void load_isanc_fonts(const std::string& asset_dir, float ui_scale = 1.0f);
 void apply_lucifer_theme(int preset, float rounding = 11.0f, const float* custom_rgb = nullptr);
+void RenderAnimatedBackdrop(ImDrawList* dl, ImVec2 pos, ImVec2 size, float time_sec, float intensity = 1.0f);
 
 struct ChatLine;
 

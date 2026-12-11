@@ -12,7 +12,7 @@ use crate::features::notify::{is_friend_or_self, Notifier};
 use crate::features::quarry::{QuarryAction, QuarryEngine};
 use crate::features::schematic::SchematicEngine;
 use crate::storage::{BotAutomation, BotPacing, BotSafety, DataStore};
-use crate::transport::nethernet::{probe_nethernet_http, NetherNetTransport};
+use crate::transport::nethernet::{probe_nethernet_http, NetherNetIdentity, NetherNetTransport};
 use crate::transport::raknet::RakNetTransport;
 use crate::transport::socks5_udp::Socks5Config;
 use crate::transport::BedrockTransport;
@@ -490,6 +490,7 @@ impl BotState {
 
 pub struct BotInstance {
     pub id: String,
+    pub username: String,
     pub state: Arc<Mutex<BotState>>,
     pub cmd_tx: mpsc::UnboundedSender<BotCmd>,
 }
@@ -506,10 +507,12 @@ impl BotInstance {
         auth_cache_dir: PathBuf,
         own_bots_fn: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
     ) -> Arc<Self> {
+        let username = cfg.username.clone();
         let state = Arc::new(Mutex::new(BotState::new(id.clone(), cfg, proxy_label)));
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let inst = Arc::new(Self {
             id: id.clone(),
+            username,
             state: Arc::clone(&state),
             cmd_tx,
         });
@@ -806,7 +809,38 @@ async fn run_single_session(
         .ok_or_else(|| anyhow::anyhow!("DNS lookup gagal untuk {}:{}", cfg.host, cfg.port))?;
     let ip: IpAddr = addr.ip();
 
-    // 2. Auto-detect NetherNet HTTP WebRTC vs RakNet UDP
+    // 2. Authenticate FIRST (Offline or Microsoft Xbox Live MSA + PlayFab + MC Services Multiplayer Token)
+    // Required BEFORE NetherNet HTTP POST /v1/join/{networkId} because SDP `a=identity:` uses multiplayer_token + kp!
+    let kp = ClientKeypair::generate();
+    let identity = if cfg.offline {
+        build_offline_auth(&cfg.username, &kp)?
+    } else {
+        let st_cb = Arc::clone(state);
+        authenticate_xbox_live(&cfg.username, auth_cache_dir, &kp, move |dc| {
+            let mut st = st_cb.lock().unwrap();
+            st.status = "awaiting_auth".into();
+            st.msa_code = Some(dc.clone());
+            st.push_chat(
+                true,
+                "Xbox Auth",
+                &format!("Buka {} dan masukkan kode: {}", dc.verification_uri, dc.user_code),
+                vec![],
+            );
+        })
+        .await?
+    };
+
+    {
+        let mut st = state.lock().unwrap();
+        st.status = "connecting".into();
+        st.msa_code = None;
+        st.uuid = identity.uuid.clone();
+        st.xuid = identity.xuid.clone();
+        st.skins
+            .ensure_bot_default(&identity.display_name, Some(&identity.uuid));
+    }
+
+    // 3. Auto-detect NetherNet HTTP WebRTC vs RakNet UDP
     let nn_probe = probe_nethernet_http(&cfg.host, Some(ip), cfg.port, 3000).await;
     let mut proto_ver = PROTOCOL_1_26_60;
     let (transport, is_nethernet): (Arc<dyn BedrockTransport>, bool) =
@@ -824,11 +858,16 @@ async fn run_single_session(
                 st.push_chat(
                     true,
                     "System",
-                    &format!("Server NetherNet terdeteksi ({}) — membuka WebRTC ICE+DTLS+SCTP...", base_url),
+                    &format!("Server NetherNet terdeteksi ({}) — membuka WebRTC ICE+DTLS+SCTP (a=identity)...", base_url),
                     vec![],
                 );
             }
-            let t = NetherNetTransport::connect(base_url, info).await?;
+            let nn_id = NetherNetIdentity {
+                keypair: &kp,
+                multiplayer_token: &identity.multiplayer_token,
+                domain: "",
+            };
+            let t = NetherNetTransport::connect(base_url, info, Some(&nn_id)).await?;
             (Arc::new(t), true)
         } else {
             {
@@ -843,34 +882,6 @@ async fn run_single_session(
             (Arc::new(t), false)
         };
 
-    // 3. Authenticate (Offline or Microsoft Xbox Live MSA Device-Code)
-    let kp = ClientKeypair::generate();
-    let identity = if cfg.offline {
-        build_offline_auth(&cfg.username, &kp)?
-    } else {
-        let st_cb = Arc::clone(state);
-        authenticate_xbox_live(&cfg.username, auth_cache_dir, &kp, move |dc| {
-            let mut st = st_cb.lock().unwrap();
-            st.msa_code = Some(dc.clone());
-            st.push_chat(
-                true,
-                "Xbox Auth",
-                &format!("Buka {} dan masukkan kode: {}", dc.verification_uri, dc.user_code),
-                vec![],
-            );
-        })
-        .await?
-    };
-
-    {
-        let mut st = state.lock().unwrap();
-        st.msa_code = None;
-        st.uuid = identity.uuid.clone();
-        st.xuid = identity.xuid.clone();
-        st.skins
-            .ensure_bot_default(&identity.display_name, Some(&identity.uuid));
-    }
-
     let client_jwt = build_client_data_jwt(
         &kp,
         &identity.display_name,
@@ -878,7 +889,21 @@ async fn run_single_session(
         cfg.port,
         if cfg.version.is_empty() { "1.26.60" } else { &cfg.version },
     )?;
-    let chain_json = serde_json::json!({ "chain": identity.chain }).to_string();
+
+    // Bedrock 1.21.90+ / 1.26.60 Login Identity Envelope:
+    // { Certificate: "{\"chain\":[clientIdentityJwt, ...mojangChain]}", AuthenticationType: 0|2, Token: multiplayerToken }
+    let mut full_chain = Vec::with_capacity(identity.chain.len() + 1);
+    if !identity.offline && !identity.client_identity_jwt.is_empty() {
+        full_chain.push(identity.client_identity_jwt.clone());
+    }
+    full_chain.extend(identity.chain.iter().cloned());
+    let cert_str = serde_json::json!({ "chain": full_chain }).to_string();
+    let chain_json = serde_json::json!({
+        "Certificate": cert_str,
+        "AuthenticationType": if identity.offline { 2 } else { 0 },
+        "Token": identity.multiplayer_token
+    })
+    .to_string();
 
     let mut codec = SessionCodec {
         compression_enabled: false,
@@ -967,22 +992,27 @@ async fn run_single_session(
                         }
                         id::START_GAME => {
                             if let Ok(sg) = packets::decode_start_game(body) {
-                                let mut st = state.lock().unwrap();
-                                st.runtime_entity_id = sg.runtime_entity_id;
-                                st.pos_x = sg.position[0] as f64;
-                                st.pos_y = sg.position[1] as f64;
-                                st.pos_z = sg.position[2] as f64;
-                                st.pitch = sg.pitch;
-                                st.yaw = sg.yaw;
-                                st.world.dimension = sg.dimension;
-                                st.status = "spawned".into();
-                                st.connected_at_ms = Utc::now().timestamp_millis();
-                                let spawn_msg = format!(
-                                    "Spawned di ({:.1}, {:.1}, {:.1}) dim={}",
-                                    st.pos_x, st.pos_y, st.pos_z, sg.dimension
-                                );
-                                st.push_chat(true, "System", &spawn_msg, vec![]);
-                                st.push_packet("in", "start_game", format!("eid={} dim={}", sg.runtime_entity_id, sg.dimension));
+                                let target_rd = store.read().unwrap().app_config.render_distance_target.clamp(4, 96);
+                                {
+                                    let mut st = state.lock().unwrap();
+                                    st.runtime_entity_id = sg.runtime_entity_id;
+                                    st.pos_x = sg.position[0] as f64;
+                                    st.pos_y = sg.position[1] as f64;
+                                    st.pos_z = sg.position[2] as f64;
+                                    st.pitch = sg.pitch;
+                                    st.yaw = sg.yaw;
+                                    st.world.dimension = sg.dimension;
+                                    st.status = "spawned".into();
+                                    st.connected_at_ms = Utc::now().timestamp_millis();
+                                    let spawn_msg = format!(
+                                        "Spawned di ({:.1}, {:.1}, {:.1}) dim={}",
+                                        st.pos_x, st.pos_y, st.pos_z, sg.dimension
+                                    );
+                                    st.push_chat(true, "System", &spawn_msg, vec![]);
+                                    st.push_packet("in", "start_game", format!("eid={} dim={}", sg.runtime_entity_id, sg.dimension));
+                                }
+                                replies.push(packets::encode_client_cache_status(false));
+                                replies.push(packets::encode_request_chunk_radius(target_rd));
                                 replies.push(packets::encode_set_local_player_initialized(sg.runtime_entity_id));
                             }
                         }
@@ -1435,6 +1465,15 @@ async fn run_single_session(
                 let now_ms = Utc::now().timestamp_millis();
                 let mut outgoing: Vec<Vec<u8>> = Vec::new();
                 let mut alert_msg: Option<(String, String, String)> = None;
+                let do_auto_tick = now_ms - last_auto_tick_ms >= 250;
+                let (global_friends, own_bots) = if do_auto_tick {
+                    (
+                        store.read().unwrap().app_config.friends.clone(),
+                        own_bots_fn(),
+                    )
+                } else {
+                    (Vec::new(), Vec::new())
+                };
 
                 {
                     let mut st = state.lock().unwrap();
@@ -1496,12 +1535,10 @@ async fn run_single_session(
                         ));
 
                         // Periodic 250ms automation & safety tick
-                        if now_ms - last_auto_tick_ms >= 250 {
+                        if do_auto_tick {
                             last_auto_tick_ms = now_ms;
 
                             // 1) Safety Shield stranger check (respects Global Friends + .Geyser prefix + own bots)
-                            let global_friends = store.read().unwrap().app_config.friends.clone();
-                            let own_bots = own_bots_fn();
                             let rad = st.safety.stranger_radius.max(4) as f64;
                             for pl in st.players.values() {
                                 if is_friend_or_self(&pl.name, &global_friends, &st.safety.whitelist, &own_bots) {
@@ -1691,4 +1728,307 @@ fn swap_local_slots(st: &mut BotState, z1: &str, s1: u8, z2: &str, s2: u8) {
     let b = take_slot(st, z2, s2);
     set_slot(st, z1, s1, b);
     set_slot(st, z2, s2, a);
+}
+
+#[cfg(test)]
+mod live_tests {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore]
+    async fn live_minesive_nethernet_smoke() {
+        let data_dir = PathBuf::from("/home/ikhsan/Documents/isanc/data");
+        let auth_cache = data_dir.join("auth_cache");
+        let kp = ClientKeypair::generate();
+        let ident = authenticate_xbox_live("isan8", &auth_cache, &kp, |dc| {
+            println!("MSA DEVICE CODE: {} ({})", dc.user_code, dc.verification_uri);
+        })
+        .await
+        .expect("Xbox Live + PlayFab + MC Services auth failed");
+        println!(
+            "AUTH OK: name={} uuid={} xuid={} chain_len={} mp_tok_len={}",
+            ident.display_name,
+            ident.uuid,
+            ident.xuid,
+            ident.chain.len(),
+            ident.multiplayer_token.len()
+        );
+        assert!(
+            !ident.multiplayer_token.is_empty(),
+            "multiplayer_token MUST NOT be empty for NetherNet!"
+        );
+
+        let addr: SocketAddr = lookup_host(("minesive.com", 19132))
+            .await
+            .expect("dns")
+            .next()
+            .expect("ip");
+        let probe = probe_nethernet_http("minesive.com", Some(addr.ip()), 19132, 4000).await;
+        println!("PROBE: supported={} base={} info={:?}", probe.supported, probe.base_url, probe.info);
+        assert!(probe.supported, "minesive.com should support NetherNet");
+
+        let info = probe.info.as_ref().unwrap();
+        let nn_id = NetherNetIdentity {
+            keypair: &kp,
+            multiplayer_token: &ident.multiplayer_token,
+            domain: "",
+        };
+        let t = NetherNetTransport::connect(&probe.base_url, info, Some(&nn_id))
+            .await
+            .expect("NetherNetTransport::connect failed");
+        println!("NETHERNET CONNECTED!! label={}", t.label());
+
+        let proto = info.protocol.unwrap_or(PROTOCOL_1_26_60);
+        let mut codec = SessionCodec {
+            compression_enabled: false,
+            compression_alg: CompressionAlg::Flate,
+            compression_threshold: 256,
+            cipher: None,
+            is_nethernet: true,
+        };
+        let req_ns = packets::encode_request_network_settings(proto);
+        let framed = codec.encode_packets(&[req_ns]).unwrap();
+        t.send_game_packet(framed).await.expect("send req_ns");
+        let resp = tokio::time::timeout(std::time::Duration::from_secs(6), t.recv_game_packet())
+            .await
+            .expect("timeout waiting for network_settings")
+            .expect("recv err")
+            .expect("closed");
+        let pkts = codec.decode_frame(&resp).expect("decode network_settings");
+        println!("RECEIVED {} PACKETS FROM MINESIVE! first pid={:?}", pkts.len(), pkts.first().map(|p| p.0));
+        assert_eq!(pkts.first().map(|p| p.0), Some(id::NETWORK_SETTINGS));
+
+        let ns = packets::decode_network_settings(&pkts[0].1).expect("decode ns");
+        println!("NETWORK_SETTINGS: alg={} thresh={}", ns.compression_algorithm, ns.compression_threshold);
+        codec.compression_enabled = true;
+        codec.compression_alg = CompressionAlg::from_u16(ns.compression_algorithm);
+        codec.compression_threshold = ns.compression_threshold as usize;
+
+        let mut full_chain = Vec::new();
+        full_chain.push(ident.client_identity_jwt.clone());
+        full_chain.extend(ident.chain.iter().cloned());
+        let cert_str = serde_json::json!({ "chain": full_chain }).to_string();
+        let chain_json = serde_json::json!({
+            "Certificate": cert_str,
+            "AuthenticationType": 0,
+            "Token": ident.multiplayer_token
+        })
+        .to_string();
+        let client_jwt = build_client_data_jwt(&kp, &ident.display_name, "minesive.com", 19132, "1.26.60").unwrap();
+        let login_pkt = packets::encode_login(proto, &chain_json, &client_jwt);
+        t.send_game_packet(codec.encode_packets(&[login_pkt]).unwrap()).await.expect("send login");
+
+        let mut got_spawn = false;
+        for _ in 0..40 {
+            let Ok(Ok(Some(fr))) = tokio::time::timeout(std::time::Duration::from_secs(5), t.recv_game_packet()).await else {
+                break;
+            };
+            let decoded = match codec.decode_frame(&fr) {
+                Ok(v) => v,
+                Err(e) => {
+                    println!("DECODE ERR: {e}");
+                    break;
+                }
+            };
+            for (pid, body) in decoded {
+                println!("RX pid={pid} len={}", body.len());
+                match pid {
+                    id::SERVER_TO_CLIENT_HANDSHAKE => {
+                        let mut br = Reader::new(&body);
+                        let jwt = br.read_string().unwrap();
+                        codec.cipher = Some(kp.derive_session_cipher(&jwt).expect("ecdh"));
+                        let out = codec.encode_packets(&[packets::encode_client_to_server_handshake()]).unwrap();
+                        t.send_game_packet(out).await.unwrap();
+                        println!("SENT C2S HANDSHAKE (AES-256-CFB8 ACTIVE!)");
+                    }
+                    id::RESOURCE_PACKS_INFO => {
+                        let out = codec.encode_packets(&[packets::encode_resource_pack_client_response(3)]).unwrap();
+                        t.send_game_packet(out).await.unwrap();
+                    }
+                    id::RESOURCE_PACK_STACK => {
+                        let out = codec.encode_packets(&[
+                            packets::encode_resource_pack_client_response(4),
+                            packets::encode_client_cache_status(false),
+                            packets::encode_request_chunk_radius(16),
+                        ]).unwrap();
+                        t.send_game_packet(out).await.unwrap();
+                    }
+                    id::START_GAME => {
+                        let sg = packets::decode_start_game(&body).expect("start_game");
+                        println!("SPAWNED ON MINESIVE!! pos={:?} dim={}", sg.position, sg.dimension);
+                        got_spawn = true;
+                        break;
+                    }
+                    id::DISCONNECT => {
+                        let mut br = Reader::new(&body);
+                        let rc = br.read_zigzag32().unwrap_or(0);
+                        let hide = br.read_bool().unwrap_or(false);
+                        let msg = if !hide { br.read_string().unwrap_or_default() } else { String::new() };
+                        println!("DISCONNECT reason={rc} msg={msg}");
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            if got_spawn { break; }
+        }
+        t.close().await;
+        assert!(got_spawn, "Expected START_GAME from minesive.com");
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn live_donutsmp_smoke() {
+        let data_dir = PathBuf::from("/home/ikhsan/Documents/isanc/data");
+        let auth_cache = data_dir.join("auth_cache");
+        let kp = ClientKeypair::generate();
+        let ident = authenticate_xbox_live("isan8", &auth_cache, &kp, |dc| {
+            println!("MSA DEVICE CODE: {} ({})", dc.user_code, dc.verification_uri);
+        })
+        .await
+        .expect("auth failed");
+        println!("AUTH OK: {} (mp_tok_len={})", ident.display_name, ident.multiplayer_token.len());
+
+        let addr: SocketAddr = lookup_host(("Donutsmp.net", 19132)).await.unwrap().next().unwrap();
+        let probe = probe_nethernet_http("Donutsmp.net", Some(addr.ip()), 19132, 4000).await;
+        println!("DONUTSMP PROBE: supported={} base={} info={:?}", probe.supported, probe.base_url, probe.info);
+        let info = probe.info.as_ref().expect("donut info");
+        let proto = info.protocol.unwrap_or(PROTOCOL_1_26_60);
+
+        let nn_id = NetherNetIdentity {
+            keypair: &kp,
+            multiplayer_token: &ident.multiplayer_token,
+            domain: "",
+        };
+        let t = NetherNetTransport::connect(&probe.base_url, info, Some(&nn_id))
+            .await
+            .expect("DonutSMP NetherNet connect failed");
+        println!("DONUTSMP NETHERNET CONNECTED! label={}", t.label());
+
+        let mut codec = SessionCodec {
+            compression_enabled: false,
+            compression_alg: CompressionAlg::Flate,
+            compression_threshold: 256,
+            cipher: None,
+            is_nethernet: true,
+        };
+        let req_ns = packets::encode_request_network_settings(proto);
+        t.send_game_packet(codec.encode_packets(&[req_ns]).unwrap()).await.unwrap();
+        let resp = tokio::time::timeout(std::time::Duration::from_secs(6), t.recv_game_packet())
+            .await.expect("ns timeout").expect("recv").expect("closed");
+        let pkts = codec.decode_frame(&resp).expect("decode ns");
+        let ns = packets::decode_network_settings(&pkts[0].1).expect("ns");
+        println!("DONUTSMP NETWORK_SETTINGS: alg={} thresh={}", ns.compression_algorithm, ns.compression_threshold);
+        codec.compression_enabled = true;
+        codec.compression_alg = CompressionAlg::from_u16(ns.compression_algorithm);
+        codec.compression_threshold = ns.compression_threshold as usize;
+
+        let mut full_chain = vec![ident.client_identity_jwt.clone()];
+        full_chain.extend(ident.chain.iter().cloned());
+        let cert_str = serde_json::json!({ "chain": full_chain }).to_string();
+        let chain_json = serde_json::json!({
+            "Certificate": cert_str,
+            "AuthenticationType": 0,
+            "Token": ident.multiplayer_token
+        }).to_string();
+        let client_jwt = build_client_data_jwt(&kp, &ident.display_name, "Donutsmp.net", 19132, "1.26.60").unwrap();
+        t.send_game_packet(codec.encode_packets(&[packets::encode_login(proto, &chain_json, &client_jwt)]).unwrap()).await.unwrap();
+
+        for _ in 0..40 {
+            let Ok(Ok(Some(fr))) = tokio::time::timeout(std::time::Duration::from_secs(5), t.recv_game_packet()).await else {
+                println!("RECV TIMEOUT");
+                break;
+            };
+            let decoded = match codec.decode_frame(&fr) {
+                Ok(v) => v,
+                Err(e) => { println!("DECODE ERR: {e}"); break; }
+            };
+            let mut done = false;
+            for (pid, body) in decoded {
+                println!("DONUT RX pid={pid} len={}", body.len());
+                match pid {
+                    id::SERVER_TO_CLIENT_HANDSHAKE => {
+                        let mut br = Reader::new(&body);
+                        let jwt = br.read_string().unwrap();
+                        codec.cipher = Some(kp.derive_session_cipher(&jwt).expect("ecdh"));
+                        t.send_game_packet(codec.encode_packets(&[packets::encode_client_to_server_handshake()]).unwrap()).await.unwrap();
+                        println!("DONUT C2S HANDSHAKE SENT (AES-256-CFB8)");
+                    }
+                    id::RESOURCE_PACKS_INFO => {
+                        t.send_game_packet(codec.encode_packets(&[packets::encode_resource_pack_client_response(3)]).unwrap()).await.unwrap();
+                    }
+                    id::RESOURCE_PACK_STACK => {
+                        t.send_game_packet(codec.encode_packets(&[
+                            packets::encode_resource_pack_client_response(4),
+                            packets::encode_client_cache_status(false),
+                            packets::encode_request_chunk_radius(16),
+                        ]).unwrap()).await.unwrap();
+                    }
+                    id::START_GAME => {
+                        let sg = packets::decode_start_game(&body).expect("sg");
+                        println!("SPAWNED ON DONUTSMP!! pos={:?} dim={}", sg.position, sg.dimension);
+                        done = true;
+                        break;
+                    }
+                    id::DISCONNECT => {
+                        let mut br = Reader::new(&body);
+                        let rc = br.read_zigzag32().unwrap_or(0);
+                        let hide = br.read_bool().unwrap_or(false);
+                        let msg = if !hide { br.read_string().unwrap_or_default() } else { String::new() };
+                        println!("DONUT DISCONNECT reason={rc} msg={msg}");
+                        done = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            if done { break; }
+        }
+        t.close().await;
+    }
+
+    #[test]
+    #[ignore]
+    fn live_full_core_connect_minesive() {
+        let core = crate::manager::IsancCore::new(PathBuf::from("/home/ikhsan/Documents/isanc/data"))
+            .expect("core init");
+        let body = serde_json::json!({
+            "host": "minesive.com",
+            "port": 19132,
+            "username": "Isan8",
+            "version": "1.26.60",
+            "offline": false
+        })
+        .to_string();
+        let (st, resp) = crate::api::dispatch(&core, "POST", "/api/bot/connect", &body);
+        println!("CONNECT RPC: status={} resp={}", st, resp);
+        assert_eq!(st, 200);
+
+        for sec in 1..=12 {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            let (_, bots_raw) = crate::api::dispatch(&core, "GET", "/api/bots", "");
+            let v: serde_json::Value = serde_json::from_str(&bots_raw).unwrap();
+            if let Some(b) = v.as_array().and_then(|a| a.first()) {
+                println!(
+                    "[t={}s] status={} err={} kick={} transport={} pos={:?} chunks={} pkts={} chat_last={:?}",
+                    sec,
+                    b["status"],
+                    b["error"],
+                    b["kickReason"],
+                    b["transport"],
+                    b["position"],
+                    b["renderDistance"],
+                    b["packetLogs"].as_array().map(|a| a.len()).unwrap_or(0),
+                    b["chat"].as_array().and_then(|a| a.last()).map(|c| c["message"].as_str().unwrap_or(""))
+                );
+                if b["status"] == "spawned" {
+                    println!("FULL CORE SPAWNED SUCCESSFULLY!");
+                    core.shutdown();
+                    return;
+                }
+            }
+        }
+        core.shutdown();
+        panic!("Bot did not reach spawned within 12s!");
+    }
 }
