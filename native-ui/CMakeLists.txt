@@ -153,3 +153,50 @@ if(ISANC_OLLVM)
         -mllvm -bcf
     )
 endif()
+
+# === Owner Offline Licenser GUI (Linux + Windows .exe) ===
+set(ISANC_KEYGEN_LIB "" CACHE FILEPATH "Path to Rust static library libisanc_keygen.a")
+set(ISANC_KEYGEN_INCLUDE "${CMAKE_CURRENT_SOURCE_DIR}/../rust-core/isanc-license-cli/include")
+
+if(NOT ISANC_KEYGEN_LIB)
+    if(WIN32)
+        set(ISANC_KEYGEN_LIB "${CMAKE_CURRENT_SOURCE_DIR}/../target/x86_64-pc-windows-gnullvm/release/libisanc_keygen.a")
+    else()
+        set(ISANC_KEYGEN_LIB "${CMAKE_CURRENT_SOURCE_DIR}/../target/release/libisanc_keygen.a")
+    endif()
+endif()
+
+if(EXISTS "${ISANC_KEYGEN_LIB}")
+    add_executable(isanc-licenser
+        ${IMGUI_SOURCES}
+        src/licenser_main.cpp
+    )
+    target_include_directories(isanc-licenser PRIVATE
+        imgui
+        "${ISANC_KEYGEN_INCLUDE}"
+        ${SDL2_INC}
+    )
+    if(WIN32)
+        target_include_directories(isanc-licenser PRIVATE
+            "${SDL2_MINGW_DIR}/include"
+            "${SDL2_MINGW_DIR}/include/SDL2"
+        )
+        target_compile_definitions(isanc-licenser PRIVATE SDL_MAIN_HANDLED WIN32_LEAN_AND_MEAN NOMINMAX)
+        target_link_libraries(isanc-licenser PRIVATE
+            "${ISANC_KEYGEN_LIB}"
+            "${SDL2_MINGW_DIR}/lib/libSDL2.a"
+            opengl32 ws2_32 bcrypt userenv ntdll synchronization ole32 oleaut32 uuid imm32 setupapi version winmm gdi32 user32 shell32 advapi32 cfgmgr32
+            -static-libgcc -static-libstdc++
+        )
+    else()
+        target_include_directories(isanc-licenser PRIVATE /usr/include)
+        target_link_libraries(isanc-licenser PRIVATE
+            "${ISANC_KEYGEN_LIB}"
+            ${SDL2_LIB}
+            ${GL_LIB}
+            -lpthread -ldl -lm
+        )
+    endif()
+    target_compile_options(isanc-licenser PRIVATE -O3 -Wall -Wno-unused-parameter)
+    target_link_options(isanc-licenser PRIVATE -Wl,--gc-sections -s)
+endif()

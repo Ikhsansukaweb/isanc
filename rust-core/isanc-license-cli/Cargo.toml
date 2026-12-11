@@ -3,6 +3,15 @@ name = "isanc-license-cli"
 version = "3.0.0"
 edition = "2021"
 
+[lib]
+name = "isanc_keygen"
+path = "src/lib.rs"
+crate-type = ["staticlib", "rlib"]
+
+[[bin]]
+name = "isanc-license-cli"
+path = "src/main.rs"
+
 [dependencies]
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 rand = "0.8"
