@@ -36,6 +36,8 @@ struct CachedMsaToken {
     refresh_token: String,
     access_token: String,
     expires_at: i64,
+    #[serde(default)]
+    client_id: String,
 }
 
 /// Build an offline Bedrock login chain + self-signed OIDC multiplayerToken (no Microsoft account needed).
@@ -148,10 +150,17 @@ pub fn import_account_token(username: &str, cache_dir: &Path, raw_input: &str) -
         if rt.is_empty() && at.is_empty() {
             bail!("JSON tidak mengandung refresh_token atau access_token");
         }
+        let cid = tok
+            .get("client_id")
+            .or_else(|| tok.get("clientId"))
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
         CachedMsaToken {
             refresh_token: rt,
             access_token: at,
             expires_at: exp_at,
+            client_id: cid,
         }
     } else {
         // Treat raw single-line string as Microsoft refresh_token
@@ -162,6 +171,7 @@ pub fn import_account_token(username: &str, cache_dir: &Path, raw_input: &str) -
             refresh_token: trimmed.to_string(),
             access_token: String::new(),
             expires_at: 0,
+            client_id: String::new(),
         }
     };
 
@@ -233,6 +243,8 @@ fn load_cached_msa_token(username: &str, cache_dir: &Path) -> Option<CachedMsaTo
                                     refresh_token: rt.to_string(),
                                     access_token: at.to_string(),
                                     expires_at,
+                                    // prismarine-auth legacy tokens use Nintendo Switch client ID 00000000441cc96b
+                                    client_id: "00000000441cc96b".to_string(),
                                 });
                             }
                         }
@@ -345,7 +357,9 @@ where
         .collect();
     let cache_path = cache_dir.join(format!("msa_{safe_name}.json"));
 
-    let client_id = "0000000048183522"; // Official Minecraft Nintendo/Bedrock Live OAuth client ID
+    const CLIENT_ID_SWITCH: &str = "00000000441cc96b"; // Official Minecraft Nintendo Switch (prismarine-auth compatible!)
+    const CLIENT_ID_BEDROCK: &str = "0000000048183522"; // Official Minecraft Bedrock Live OAuth
+    let client_id = CLIENT_ID_SWITCH;
     let scope = "service::user.auth.xboxlive.com::MBI_SSL";
 
     let mut msa_access = String::new();
@@ -356,35 +370,50 @@ where
         if !cached.access_token.is_empty() && cached.expires_at > now + 120 {
             msa_access = cached.access_token;
         } else if !cached.refresh_token.is_empty() {
-            let res = http
-                .post("https://login.live.com/oauth20_token.srf")
-                .form(&[
-                    ("client_id", client_id),
-                    ("grant_type", "refresh_token"),
-                    ("refresh_token", cached.refresh_token.as_str()),
-                    ("scope", scope),
-                ])
-                .send()
-                .await;
-            if let Ok(r) = res {
-                if let Ok(j) = r.json::<serde_json::Value>().await {
-                    if let Some(at) = j.get("access_token").and_then(|v| v.as_str()) {
-                        let rt = j
-                            .get("refresh_token")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or(&cached.refresh_token);
-                        let exp_in = j.get("expires_in").and_then(|v| v.as_i64()).unwrap_or(3600);
-                        let _ = fs::create_dir_all(cache_dir);
-                        let _ = fs::write(
-                            &cache_path,
-                            serde_json::to_string(&CachedMsaToken {
-                                refresh_token: rt.to_string(),
-                                access_token: at.to_string(),
-                                expires_at: Utc::now().timestamp() + exp_in,
-                            })
-                            .unwrap_or_default(),
-                        );
-                        msa_access = at.to_string();
+            // Try saved client_id first, then Nintendo Switch (legacy prismarine-auth) and Bedrock client IDs
+            let mut candidates: Vec<&str> = Vec::with_capacity(3);
+            if !cached.client_id.is_empty() {
+                candidates.push(cached.client_id.as_str());
+            }
+            if !candidates.contains(&CLIENT_ID_SWITCH) {
+                candidates.push(CLIENT_ID_SWITCH);
+            }
+            if !candidates.contains(&CLIENT_ID_BEDROCK) {
+                candidates.push(CLIENT_ID_BEDROCK);
+            }
+            for cid in candidates {
+                let res = http
+                    .post("https://login.live.com/oauth20_token.srf")
+                    .form(&[
+                        ("client_id", cid),
+                        ("grant_type", "refresh_token"),
+                        ("refresh_token", cached.refresh_token.as_str()),
+                        ("scope", scope),
+                    ])
+                    .send()
+                    .await;
+                if let Ok(r) = res {
+                    if let Ok(j) = r.json::<serde_json::Value>().await {
+                        if let Some(at) = j.get("access_token").and_then(|v| v.as_str()) {
+                            let rt = j
+                                .get("refresh_token")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or(&cached.refresh_token);
+                            let exp_in = j.get("expires_in").and_then(|v| v.as_i64()).unwrap_or(3600);
+                            let _ = fs::create_dir_all(cache_dir);
+                            let _ = fs::write(
+                                &cache_path,
+                                serde_json::to_string(&CachedMsaToken {
+                                    refresh_token: rt.to_string(),
+                                    access_token: at.to_string(),
+                                    expires_at: Utc::now().timestamp() + exp_in,
+                                    client_id: cid.to_string(),
+                                })
+                                .unwrap_or_default(),
+                            );
+                            msa_access = at.to_string();
+                            break;
+                        }
                     }
                 }
             }
@@ -458,6 +487,7 @@ where
                         refresh_token: rt.to_string(),
                         access_token: at.to_string(),
                         expires_at: Utc::now().timestamp() + exp_in,
+                        client_id: client_id.to_string(),
                     })
                     .unwrap_or_default(),
                 );

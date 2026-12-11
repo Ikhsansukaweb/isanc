@@ -722,12 +722,45 @@ pub fn dispatch(core: &IsancCore, method: &str, raw_path: &str, body_str: &str) 
                     bot.state.lock().unwrap().afk = body.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
                 }
                 "autosell" => {
-                    bot.state.lock().unwrap().auto_sell = body.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let en = body.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let mut st = bot.state.lock().unwrap();
+                    st.auto_sell = en;
+                    st.sell_next_ms = 0;
+                    if !en {
+                        st.sell_phase = 0;
+                        st.sell_session_open = false;
+                        st.sell_placed_count = 0;
+                        st.sell_next_cont_slot = 0;
+                    }
+                    st.push_chat(
+                        true,
+                        "AutoSell",
+                        if en { "Auto-Sell enabled (continuous /sell container)." } else { "Auto-Sell disabled." },
+                        vec![],
+                    );
                 }
                 "autopay" => {
                     let mut st = bot.state.lock().unwrap();
-                    if let Some(en) = body.get("enabled").and_then(|v| v.as_bool()) { st.auto_pay = en; }
-                    if let Some(t) = body.get("target").and_then(|v| v.as_str()) { st.auto_pay_target = t.to_string(); }
+                    let was_on = st.auto_pay;
+                    if let Some(en) = body.get("enabled").and_then(|v| v.as_bool()) {
+                        st.auto_pay = en;
+                    }
+                    if let Some(t) = body.get("target").and_then(|v| v.as_str()) {
+                        st.auto_pay_target = t.trim().to_string();
+                    }
+                    if st.auto_pay && !st.auto_pay_target.is_empty() && (!was_on || st.auto_pay_next_ms == 0) {
+                        st.auto_pay_next_ms = chrono::Utc::now().timestamp_millis() + 1500;
+                    }
+                    let msg = if st.auto_pay {
+                        if st.auto_pay_target.is_empty() {
+                            "Auto-Pay enabled (set target username first).".to_string()
+                        } else {
+                            format!("Auto-Pay enabled -> {} (every 10m).", st.auto_pay_target)
+                        }
+                    } else {
+                        "Auto-Pay disabled.".to_string()
+                    };
+                    st.push_chat(true, "AutoPay", &msg, vec![]);
                 }
                 "proxy" => {
                     let pid = body.get("proxyId").and_then(|v| v.as_str()).filter(|s| !s.is_empty());

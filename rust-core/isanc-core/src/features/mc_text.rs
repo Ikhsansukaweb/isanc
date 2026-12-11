@@ -168,6 +168,10 @@ pub fn parse_money_token(text: &str) -> Option<i64> {
     for i in 0..bytes.len() {
         if bytes[i] == b'$' {
             let mut j = i + 1;
+            // Skip spaces after `$` (e.g. DonutSMP `/bal` returns `"You have $ 128,166"`)
+            while j < bytes.len() && (bytes[j] as char).is_whitespace() {
+                j += 1;
+            }
             let mut num_s = String::new();
             while j < bytes.len() {
                 let c = bytes[j] as char;

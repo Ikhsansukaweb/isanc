@@ -21,6 +21,7 @@ use crate::world::tracker::{PathPoint2D, PathPoint3D, Player2D, Player3D, Slice2
 use crate::world::WorldTracker;
 use anyhow::{bail, Result};
 use chrono::Utc;
+use rand::Rng;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
@@ -205,6 +206,20 @@ pub struct BotState {
     pub auto_sell: bool,
     pub auto_pay: bool,
     pub auto_pay_target: String,
+    // Native Auto-Sell (/sell stay-in-container) & Auto-Pay (/bal -> 2% tax -> /pay) state machines
+    pub sell_phase: u8,            // 0=idle, 1=waiting_open, 2=moving_items, 3=confirm_pending, 4=post_confirm_wait
+    pub sell_session_open: bool,
+    pub sell_once_requested: bool,
+    pub sell_placed_count: i32,
+    pub sell_next_cont_slot: u8,
+    pub sell_last_moved_ms: i64,
+    pub sell_phase_since_ms: i64,
+    pub sell_next_ms: i64,
+    pub pay_phase: u8,             // 0=idle, 1=waiting_bal
+    pub pay_now_requested: bool,
+    pub auto_pay_next_ms: i64,
+    pub pay_bal_sent_ms: i64,
+    pub detected_balance: Option<(i64, i64)>, // (amount, received_at_ms)
     pub auto_reconnect: bool,
     pub selected_hotbar_slot: u8,
 
@@ -320,6 +335,19 @@ impl BotState {
             auto_sell: false,
             auto_pay: false,
             auto_pay_target: String::new(),
+            sell_phase: 0,
+            sell_session_open: false,
+            sell_once_requested: false,
+            sell_placed_count: 0,
+            sell_next_cont_slot: 0,
+            sell_last_moved_ms: 0,
+            sell_phase_since_ms: 0,
+            sell_next_ms: 0,
+            pay_phase: 0,
+            pay_now_requested: false,
+            auto_pay_next_ms: 0,
+            pay_bal_sent_ms: 0,
+            detected_balance: None,
             auto_reconnect: true,
             selected_hotbar_slot: 0,
             inventory: vec![InvSlot { empty: true, ..Default::default() }; 36],
@@ -1143,6 +1171,15 @@ async fn run_single_session(
                                     );
                                     st.status = "spawned".into();
                                     st.connected_at_ms = Utc::now().timestamp_millis();
+                                    st.sell_phase = 0;
+                                    st.sell_session_open = false;
+                                    st.sell_placed_count = 0;
+                                    st.sell_next_cont_slot = 0;
+                                    st.sell_next_ms = st.connected_at_ms + 3000;
+                                    st.pay_phase = 0;
+                                    if st.auto_pay && !st.auto_pay_target.is_empty() && st.auto_pay_next_ms == 0 {
+                                        st.auto_pay_next_ms = st.connected_at_ms + 4500;
+                                    }
                                     let spawn_msg = format!(
                                         "Spawned at ({:.1}, {:.1}, {:.1}) dim={} customBlocks={} hashes={}",
                                         st.pos_x, st.pos_y, st.pos_z, sg.dimension,
@@ -1195,8 +1232,9 @@ async fn run_single_session(
                                     // All TEXT packets from the Minecraft server go into Server Chat (system=false)!
                                     st.push_chat(false, &txt.source_name, &plain, parsed.segments);
                                     if let Some(amt) = parse_money_token(&plain) {
-                                        if low.contains("balance") || low.contains("saldo") {
+                                        if low.contains("you have") || low.contains("balance") || low.contains("saldo") {
                                             st.autolava.on_balance_detected(amt);
+                                            st.detected_balance = Some((amt, Utc::now().timestamp_millis()));
                                         } else if low.contains("sold") || low.contains("terjual") {
                                             st.stats.sold_money += amt;
                                             st.stats.sell_runs += 1;
@@ -1576,6 +1614,12 @@ async fn run_single_session(
                             let mut st = state.lock().unwrap();
                             st.container_open = false;
                             st.container_slots.clear();
+                            st.sell_session_open = false;
+                            if st.sell_phase >= 2 {
+                                st.sell_phase = 0;
+                                st.sell_placed_count = 0;
+                                st.sell_next_cont_slot = 0;
+                            }
                         }
                         id::BLOCK_ENTITY_DATA => {
                             if let Ok(Some((pos, front, back))) = packets::decode_sign_block_entity_data(body) {
@@ -1944,12 +1988,19 @@ async fn run_single_session(
                         outgoing.push(packets::encode_modal_form_response(fid, data.as_deref()));
                     }
                     BotCmd::SellOnce => {
-                        outgoing.push(packets::encode_command_request("/sell"));
+                        let mut st = state.lock().unwrap();
+                        st.sell_once_requested = true;
+                        st.sell_next_ms = 0;
+                        st.push_chat(true, "AutoSell", "Manual /sell requested...", vec![]);
                     }
                     BotCmd::PayOnce => {
-                        let target = state.lock().unwrap().auto_pay_target.clone();
-                        if !target.is_empty() {
-                            outgoing.push(packets::encode_command_request(&format!("/pay {} 1000", target)));
+                        let mut st = state.lock().unwrap();
+                        if st.auto_pay_target.trim().is_empty() {
+                            st.push_chat(true, "AutoPay", "Cannot pay: set Auto-Pay target username first.", vec![]);
+                        } else {
+                            st.pay_now_requested = true;
+                            let msg = format!("Checking balance to pay {}...", st.auto_pay_target);
+                            st.push_chat(true, "AutoPay", &msg, vec![]);
                         }
                     }
                     BotCmd::BreakBlock(x, y, z) => {
@@ -2084,6 +2135,7 @@ async fn run_single_session(
                 let now_ms = Utc::now().timestamp_millis();
                 let mut outgoing: Vec<Vec<u8>> = Vec::new();
                 let mut alert_msg: Option<(String, String, String)> = None;
+                let mut record_pay_econ: Option<(String, i64)> = None;
                 let do_auto_tick = now_ms - last_auto_tick_ms >= 250;
                 let (global_friends, own_bots) = if do_auto_tick {
                     (
@@ -2475,6 +2527,265 @@ async fn run_single_session(
                             st.pitch = rpitch;
                         }
 
+                        // Native Auto-Pay (/bal -> DonutSMP 2% tax -> /pay) & Auto-Sell (/sell container move + accept)
+                        // Runs on 50ms physics tick so Action Pacing delays (e.g. 65..115ms) execute crisply!
+                        {
+                            let rand_range = |mn: i32, mx: i32| -> i64 {
+                                let lo = mn.max(30) as i64;
+                                let hi = mx.max(mn).max(30) as i64;
+                                if hi <= lo {
+                                    lo
+                                } else {
+                                    let mut rng = rand::thread_rng();
+                                    rng.gen_range(lo..=hi)
+                                }
+                            };
+                            let busy_other = st.quarry.state == "running"
+                                || st.autolava.running
+                                || st.eat_finish_at_ms > 0;
+                            let pay_scheduled = st.auto_pay
+                                && !st.auto_pay_target.trim().is_empty()
+                                && !(st.autolava.running && st.autolava.config.profit_pay_pct > 0.0)
+                                && st.auto_pay_next_ms > 0
+                                && now_ms >= st.auto_pay_next_ms;
+                            let pay_due = (st.pay_now_requested || pay_scheduled) && !st.auto_pay_target.trim().is_empty();
+
+                            // A) Auto-Pay state machine
+                            if st.pay_phase == 1 {
+                                // Waiting for /bal chat response
+                                if let Some((bal, bal_at)) = st.detected_balance {
+                                    if bal_at >= st.pay_bal_sent_ms {
+                                        st.detected_balance = None;
+                                        st.pay_phase = 0;
+                                        st.pay_now_requested = false;
+                                        st.auto_pay_next_ms = now_ms + 10 * 60 * 1000;
+                                        // DonutSMP 2% pay tax: pay * 1.02 <= bal -> floor((bal - 1) / 1.02)
+                                        let pay_amt = (((bal - 1) as f64) / 1.02).floor() as i64;
+                                        let tgt = st.auto_pay_target.trim().to_string();
+                                        if pay_amt > 0 && !tgt.is_empty() {
+                                            outgoing.push(packets::encode_command_request(&format!("/pay {} {}", tgt, pay_amt)));
+                                            st.stats.paid_money += pay_amt;
+                                            st.stats.pay_count += 1;
+                                            st.push_chat(
+                                                true,
+                                                "AutoPay",
+                                                &format!("Paid ${} to {} (balance ${}, 2% tax).", pay_amt, tgt, bal),
+                                                vec![],
+                                            );
+                                            record_pay_econ = Some((tgt, pay_amt));
+                                        } else {
+                                            st.push_chat(
+                                                true,
+                                                "AutoPay",
+                                                &format!("Balance ${} is too small to pay after 2% tax.", bal),
+                                                vec![],
+                                            );
+                                        }
+                                    }
+                                }
+                                if st.pay_phase == 1 && now_ms - st.pay_bal_sent_ms > 9000 {
+                                    st.pay_phase = 0;
+                                    st.pay_now_requested = false;
+                                    st.auto_pay_next_ms = now_ms + 60_000;
+                                    st.push_chat(true, "AutoPay", "Timed out waiting for /bal response from server.", vec![]);
+                                }
+                            } else if pay_due && st.sell_phase == 0 && !st.sell_session_open {
+                                if st.container_open {
+                                    let wid = st.container_window_id;
+                                    st.container_open = false;
+                                    st.container_slots.clear();
+                                    outgoing.push(packets::encode_container_close(wid));
+                                }
+                                st.pay_phase = 1;
+                                st.pay_bal_sent_ms = now_ms;
+                                st.detected_balance = None;
+                                outgoing.push(packets::encode_command_request("/bal"));
+                            }
+
+                            // B) Auto-Sell state machine (/sell stay-in-container loop)
+                            if st.pay_phase == 0 && !busy_other && (st.auto_sell || st.sell_once_requested || st.sell_phase > 0) {
+                                // If Auto-Pay is due while inside /sell, confirm any placed items & close container first!
+                                if pay_due && st.sell_session_open && st.sell_phase == 2 && st.sell_placed_count == 0 {
+                                    if st.container_open {
+                                        let wid = st.container_window_id;
+                                        st.container_open = false;
+                                        st.container_slots.clear();
+                                        outgoing.push(packets::encode_container_close(wid));
+                                    }
+                                    st.sell_session_open = false;
+                                    st.sell_phase = 0;
+                                    st.sell_next_cont_slot = 0;
+                                } else if now_ms >= st.sell_next_ms {
+                                    match st.sell_phase {
+                                        0 => {
+                                            let has_sellable = st.inventory.iter().take(36).any(|s| !s.empty && !is_protected_sell_item(&s.name));
+                                            if has_sellable || st.sell_once_requested {
+                                                if st.container_open && st.sell_session_open && st.container_slots.len() >= 27 {
+                                                    st.sell_phase = 2;
+                                                    st.sell_phase_since_ms = now_ms;
+                                                    st.sell_next_cont_slot = 0;
+                                                    st.sell_placed_count = 0;
+                                                } else {
+                                                    if st.container_open {
+                                                        let wid = st.container_window_id;
+                                                        st.container_open = false;
+                                                        st.container_slots.clear();
+                                                        outgoing.push(packets::encode_container_close(wid));
+                                                    }
+                                                    st.sell_session_open = false;
+                                                    st.sell_phase = 1;
+                                                    st.sell_phase_since_ms = now_ms;
+                                                    st.sell_next_ms = now_ms + 250;
+                                                    outgoing.push(packets::encode_command_request("/sell"));
+                                                }
+                                            }
+                                        }
+                                        1 => {
+                                            // Waiting for /sell container to open and populate slots
+                                            if st.container_open && st.container_slots.len() >= 27 {
+                                                st.sell_session_open = true;
+                                                st.sell_phase = 2;
+                                                st.sell_phase_since_ms = now_ms;
+                                                st.sell_placed_count = 0;
+                                                st.sell_next_cont_slot = 0;
+                                                st.sell_last_moved_ms = now_ms;
+                                                st.sell_next_ms = now_ms + 180;
+                                            } else if now_ms - st.sell_phase_since_ms > 8000 {
+                                                st.sell_phase = 0;
+                                                st.sell_once_requested = false;
+                                                st.sell_next_ms = now_ms + 2500;
+                                            }
+                                        }
+                                        2 => {
+                                            // Moving sellable items from inventory (0..36) into /sell container (0..confirm_slot-1)
+                                            if !st.container_open || st.container_slots.len() < 27 {
+                                                st.sell_phase = 0;
+                                                st.sell_session_open = false;
+                                                st.sell_placed_count = 0;
+                                                st.sell_next_cont_slot = 0;
+                                            } else {
+                                                let confirm_slot = (st.container_slots.len().saturating_sub(1)).min(53) as u8;
+                                                while (st.sell_next_cont_slot as usize) < (confirm_slot as usize)
+                                                    && !st.container_slots[st.sell_next_cont_slot as usize].empty
+                                                {
+                                                    st.sell_next_cont_slot += 1;
+                                                }
+                                                let next_inv = if st.sell_next_cont_slot < confirm_slot && !pay_due {
+                                                    st.inventory
+                                                        .iter()
+                                                        .take(36)
+                                                        .enumerate()
+                                                        .find(|(_, s)| !s.empty && !is_protected_sell_item(&s.name))
+                                                        .map(|(i, _)| i as u8)
+                                                } else {
+                                                    None
+                                                };
+                                                if let Some(isl) = next_inv {
+                                                    let tsl = st.sell_next_cont_slot;
+                                                    let src_sid = st.inventory[isl as usize].stack_id;
+                                                    let src_cnt = st.inventory[isl as usize].count.clamp(1, 64) as u8;
+                                                    let req_id = st.next_stack_req_id;
+                                                    st.next_stack_req_id += 2;
+                                                    outgoing.push(packets::encode_item_stack_move(
+                                                        req_id, false, src_cnt, 12, isl, src_sid, 7, tsl, 0,
+                                                    ));
+                                                    let moved = st.inventory[isl as usize].clone();
+                                                    st.inventory[isl as usize] = InvSlot { empty: true, ..Default::default() };
+                                                    if (tsl as usize) < st.container_slots.len() {
+                                                        st.container_slots[tsl as usize] = moved;
+                                                    }
+                                                    st.sell_next_cont_slot += 1;
+                                                    st.sell_placed_count += 1;
+                                                    st.sell_last_moved_ms = now_ms;
+                                                    st.sell_next_ms = now_ms
+                                                        + rand_range(st.pacing.sell_move_min_ms, st.pacing.sell_move_max_ms);
+                                                } else {
+                                                    let full = st.sell_next_cont_slot >= confirm_slot;
+                                                    let idle_flush = st.sell_placed_count > 0
+                                                        && (now_ms - st.sell_last_moved_ms >= 1500 || pay_due || !st.auto_sell);
+                                                    if st.sell_placed_count > 0 && (full || idle_flush) {
+                                                        st.sell_phase = 3;
+                                                        st.sell_phase_since_ms = now_ms;
+                                                        st.sell_next_ms = now_ms
+                                                            + rand_range(st.pacing.sell_pre_confirm_min_ms, st.pacing.sell_pre_confirm_max_ms);
+                                                    } else if !st.auto_sell {
+                                                        // Manual SellOnce finished with nothing left
+                                                        let wid = st.container_window_id;
+                                                        st.container_open = false;
+                                                        st.container_slots.clear();
+                                                        outgoing.push(packets::encode_container_close(wid));
+                                                        st.sell_session_open = false;
+                                                        st.sell_once_requested = false;
+                                                        st.sell_phase = 0;
+                                                        st.sell_next_cont_slot = 0;
+                                                    } else {
+                                                        st.sell_next_ms = now_ms + 300;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        3 => {
+                                            // Click bottom-right confirm/accept slot in /sell container!
+                                            if st.container_open && st.container_slots.len() >= 27 {
+                                                let confirm_slot = (st.container_slots.len().saturating_sub(1)).min(53) as u8;
+                                                let (sid, cnt) = st
+                                                    .container_slots
+                                                    .get(confirm_slot as usize)
+                                                    .map(|s| (s.stack_id, if s.empty { 1u8 } else { s.count.clamp(1, 64) as u8 }))
+                                                    .unwrap_or((0, 1));
+                                                let dst_slot = (0..36)
+                                                    .find(|&i| st.inventory.get(i).map(|s| s.empty).unwrap_or(false))
+                                                    .unwrap_or(35) as u8;
+                                                let dst_sid = st.inventory.get(dst_slot as usize).map(|s| s.stack_id).unwrap_or(0);
+                                                let req_id = st.next_stack_req_id;
+                                                st.next_stack_req_id += 2;
+                                                outgoing.push(packets::encode_item_stack_move(
+                                                    req_id, false, cnt, 7, confirm_slot, sid, 12, dst_slot, dst_sid,
+                                                ));
+                                                let sold_n = st.sell_placed_count.max(1);
+                                                st.stats.sold_stacks += sold_n;
+                                                for s in 0..(confirm_slot as usize).min(st.container_slots.len()) {
+                                                    st.container_slots[s] = InvSlot { empty: true, ..Default::default() };
+                                                }
+                                                st.push_chat(
+                                                    true,
+                                                    "AutoSell",
+                                                    &format!("Confirmed sell batch ({} stacks).", sold_n),
+                                                    vec![],
+                                                );
+                                                st.sell_placed_count = 0;
+                                                st.sell_next_cont_slot = 0;
+                                                st.sell_phase = 4;
+                                                st.sell_phase_since_ms = now_ms;
+                                                st.sell_next_ms = now_ms
+                                                    + rand_range(st.pacing.sell_post_confirm_min_ms, st.pacing.sell_post_confirm_max_ms);
+                                            } else {
+                                                st.sell_phase = 0;
+                                                st.sell_session_open = false;
+                                            }
+                                        }
+                                        _ => {
+                                            // Post-confirm cooldown: stay in /sell if AutoSell ON and no Pay due, else close cleanly
+                                            if st.auto_sell && !pay_due && st.container_open && st.container_slots.len() >= 27 {
+                                                st.sell_phase = 2;
+                                                st.sell_last_moved_ms = now_ms;
+                                            } else {
+                                                if st.container_open {
+                                                    let wid = st.container_window_id;
+                                                    st.container_open = false;
+                                                    st.container_slots.clear();
+                                                    outgoing.push(packets::encode_container_close(wid));
+                                                }
+                                                st.sell_session_open = false;
+                                                st.sell_once_requested = false;
+                                                st.sell_phase = 0;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
                         // Periodic 250ms automation & safety tick
                         if do_auto_tick {
                             last_auto_tick_ms = now_ms;
@@ -2664,6 +2975,11 @@ async fn run_single_session(
                     }
                 }
 
+                if let Some((tgt, amt)) = record_pay_econ {
+                    let bot_name = cfg.username.clone();
+                    store.write().unwrap().record_economy("pay", &bot_name, &tgt, amt, 0, "Auto-Pay");
+                }
+
                 if let Some((title, body, key)) = alert_msg {
                     let app_cfg = store.read().unwrap().app_config.clone();
                     let n = Arc::clone(notifier);
@@ -2790,6 +3106,34 @@ fn is_food_item(name: &str) -> bool {
             | "suspicious_stew"
             | "honey_bottle"
     )
+}
+
+fn is_protected_sell_item(raw_name: &str) -> bool {
+    let n = raw_name.to_ascii_lowercase();
+    n.contains("pickaxe")
+        || n.contains("axe")
+        || n.contains("shovel")
+        || n.contains("hoe")
+        || n.contains("sword")
+        || n.contains("bow")
+        || n.contains("trident")
+        || n.contains("mace")
+        || n.contains("fishing_rod")
+        || n.contains("flint_and_steel")
+        || n.contains("shears")
+        || n.contains("shield")
+        || n.contains("elytra")
+        || n.contains("totem")
+        || n.contains("helmet")
+        || n.contains("chestplate")
+        || n.contains("leggings")
+        || n.contains("boots")
+        || n.contains("shulker_box")
+        || n.contains("bucket")
+        || n.contains("compass")
+        || n.contains("clock")
+        || n.contains("spyglass")
+        || is_food_item(&n)
 }
 
 fn find_best_food_slot(inv: &[InvSlot]) -> Option<usize> {
