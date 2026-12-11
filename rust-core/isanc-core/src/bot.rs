@@ -215,10 +215,13 @@ pub struct BotState {
     pub sell_last_moved_ms: i64,
     pub sell_phase_since_ms: i64,
     pub sell_next_ms: i64,
-    pub pay_phase: u8,             // 0=idle, 1=waiting_bal
+    pub pay_phase: u8,             // 0=idle, 1=waiting_bal, 2=waiting_pay_cooldown
     pub pay_now_requested: bool,
     pub auto_pay_next_ms: i64,
     pub pay_bal_sent_ms: i64,
+    pub last_cmd_sent_ms: i64,
+    pub pay_pending: Option<(String, i64, i64, i64)>, // (target, pay_amt, bal, send_at_ms)
+    pub last_pay_sent: Option<(String, i64, i64, bool)>, // (target, pay_amt, sent_at_ms, retried)
     pub detected_balance: Option<(i64, i64)>, // (amount, received_at_ms)
     pub auto_reconnect: bool,
     pub selected_hotbar_slot: u8,
@@ -347,6 +350,9 @@ impl BotState {
             pay_now_requested: false,
             auto_pay_next_ms: 0,
             pay_bal_sent_ms: 0,
+            last_cmd_sent_ms: 0,
+            pay_pending: None,
+            last_pay_sent: None,
             detected_balance: None,
             auto_reconnect: true,
             selected_hotbar_slot: 0,
@@ -1239,6 +1245,18 @@ async fn run_single_session(
                                             st.stats.sold_money += amt;
                                             st.stats.sell_runs += 1;
                                             record_sell = Some(amt);
+                                        }
+                                    }
+                                    if low.contains("need to wait") || (low.contains("wait") && low.contains("command")) {
+                                        // Server command cooldown hit right after /pay -> auto-retry once after 1.6s!
+                                        let now_c = Utc::now().timestamp_millis();
+                                        if let Some((tgt, amt, sent_at, retried)) = st.last_pay_sent.clone() {
+                                            if !retried && now_c - sent_at <= 3000 && st.pay_phase == 0 {
+                                                st.last_pay_sent = Some((tgt.clone(), amt, now_c, true));
+                                                st.pay_pending = Some((tgt, amt, amt, now_c + 1600));
+                                                st.pay_phase = 2;
+                                                st.push_chat(true, "AutoPay", "Command cooldown detected — retrying /pay in 1.6s...", vec![]);
+                                            }
                                         }
                                     }
                                     if low.contains("delivered you") {
@@ -2550,30 +2568,50 @@ async fn run_single_session(
                                 && now_ms >= st.auto_pay_next_ms;
                             let pay_due = (st.pay_now_requested || pay_scheduled) && !st.auto_pay_target.trim().is_empty();
 
-                            // A) Auto-Pay state machine
-                            if st.pay_phase == 1 {
+                            // A) Auto-Pay state machine (enforces >=1750ms command cooldown between /bal and /pay!)
+                            if st.pay_phase == 2 {
+                                if let Some((tgt, pay_amt, bal, send_at)) = st.pay_pending.clone() {
+                                    if now_ms >= send_at && now_ms - st.last_cmd_sent_ms >= 1650 {
+                                        st.pay_pending = None;
+                                        st.pay_phase = 0;
+                                        st.pay_now_requested = false;
+                                        st.auto_pay_next_ms = now_ms + 10 * 60 * 1000;
+                                        st.last_cmd_sent_ms = now_ms;
+                                        let already_retried = st.last_pay_sent.as_ref().map(|x| x.3).unwrap_or(false);
+                                        st.last_pay_sent = Some((tgt.clone(), pay_amt, now_ms, already_retried));
+                                        outgoing.push(packets::encode_command_request(&format!("/pay {} {}", tgt, pay_amt)));
+                                        if !already_retried {
+                                            st.stats.paid_money += pay_amt;
+                                            st.stats.pay_count += 1;
+                                            record_pay_econ = Some((tgt.clone(), pay_amt));
+                                        }
+                                        st.push_chat(
+                                            true,
+                                            "AutoPay",
+                                            &format!("Paid ${} to {} (balance ${}, 2% tax).", pay_amt, tgt, bal),
+                                            vec![],
+                                        );
+                                    }
+                                } else {
+                                    st.pay_phase = 0;
+                                }
+                            } else if st.pay_phase == 1 {
                                 // Waiting for /bal chat response
                                 if let Some((bal, bal_at)) = st.detected_balance {
                                     if bal_at >= st.pay_bal_sent_ms {
                                         st.detected_balance = None;
-                                        st.pay_phase = 0;
-                                        st.pay_now_requested = false;
-                                        st.auto_pay_next_ms = now_ms + 10 * 60 * 1000;
                                         // DonutSMP 2% pay tax: pay * 1.02 <= bal -> floor((bal - 1) / 1.02)
                                         let pay_amt = (((bal - 1) as f64) / 1.02).floor() as i64;
                                         let tgt = st.auto_pay_target.trim().to_string();
                                         if pay_amt > 0 && !tgt.is_empty() {
-                                            outgoing.push(packets::encode_command_request(&format!("/pay {} {}", tgt, pay_amt)));
-                                            st.stats.paid_money += pay_amt;
-                                            st.stats.pay_count += 1;
-                                            st.push_chat(
-                                                true,
-                                                "AutoPay",
-                                                &format!("Paid ${} to {} (balance ${}, 2% tax).", pay_amt, tgt, bal),
-                                                vec![],
-                                            );
-                                            record_pay_econ = Some((tgt, pay_amt));
+                                            let send_at = (st.last_cmd_sent_ms + 1750).max(now_ms + 450);
+                                            st.last_pay_sent = None;
+                                            st.pay_pending = Some((tgt, pay_amt, bal, send_at));
+                                            st.pay_phase = 2;
                                         } else {
+                                            st.pay_phase = 0;
+                                            st.pay_now_requested = false;
+                                            st.auto_pay_next_ms = now_ms + 10 * 60 * 1000;
                                             st.push_chat(
                                                 true,
                                                 "AutoPay",
@@ -2589,7 +2627,11 @@ async fn run_single_session(
                                     st.auto_pay_next_ms = now_ms + 60_000;
                                     st.push_chat(true, "AutoPay", "Timed out waiting for /bal response from server.", vec![]);
                                 }
-                            } else if pay_due && st.sell_phase == 0 && !st.sell_session_open {
+                            } else if pay_due
+                                && st.sell_phase == 0
+                                && !st.sell_session_open
+                                && now_ms - st.last_cmd_sent_ms >= 1750
+                            {
                                 if st.container_open {
                                     let wid = st.container_window_id;
                                     st.container_open = false;
@@ -2598,6 +2640,7 @@ async fn run_single_session(
                                 }
                                 st.pay_phase = 1;
                                 st.pay_bal_sent_ms = now_ms;
+                                st.last_cmd_sent_ms = now_ms;
                                 st.detected_balance = None;
                                 outgoing.push(packets::encode_command_request("/bal"));
                             }
@@ -2625,7 +2668,7 @@ async fn run_single_session(
                                                     st.sell_phase_since_ms = now_ms;
                                                     st.sell_next_cont_slot = 0;
                                                     st.sell_placed_count = 0;
-                                                } else {
+                                                } else if now_ms - st.last_cmd_sent_ms >= 1750 {
                                                     if st.container_open {
                                                         let wid = st.container_window_id;
                                                         st.container_open = false;
@@ -2635,6 +2678,7 @@ async fn run_single_session(
                                                     st.sell_session_open = false;
                                                     st.sell_phase = 1;
                                                     st.sell_phase_since_ms = now_ms;
+                                                    st.last_cmd_sent_ms = now_ms;
                                                     st.sell_next_ms = now_ms + 250;
                                                     outgoing.push(packets::encode_command_request("/sell"));
                                                 }
