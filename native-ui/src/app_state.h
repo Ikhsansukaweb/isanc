@@ -118,9 +118,14 @@ struct QuarryInfo {
     std::string state = "idle";
     std::string mode = "tunnel";
     std::string pauseReason;
+    std::string statusText;
     int brokenCount = 0;
     int totalBlocks = 0;
     int currentSliceY = 0;
+    int laneCurrent = 0;
+    int laneTotal = 0;
+    int layerCurrent = 0;
+    int layerTotal = 0;
     std::string tunnelDir;
     int tunnelStep = 0;
     int tunnelLength = 0;
@@ -462,6 +467,7 @@ struct UiState {
     bool add_autosell = true;
     bool add_autopay = true;
     char add_autopay_target[48] = "Sannbets";
+    char add_token_buf[4096] = "";
     char bulk_accounts_buf[4096] = "";
 
     // Edit buffers synced from selected bot

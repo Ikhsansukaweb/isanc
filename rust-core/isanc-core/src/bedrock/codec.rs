@@ -184,6 +184,7 @@ impl Writer {
     pub fn write_bool(&mut self, v: bool) { self.buf.push(if v { 1 } else { 0 }); }
     pub fn write_bytes(&mut self, b: &[u8]) { self.buf.extend_from_slice(b); }
     pub fn write_u16_le(&mut self, v: u16) { self.buf.extend_from_slice(&v.to_le_bytes()); }
+    pub fn write_i16_le(&mut self, v: i16) { self.buf.extend_from_slice(&v.to_le_bytes()); }
     pub fn write_i32_le(&mut self, v: i32) { self.buf.extend_from_slice(&v.to_le_bytes()); }
     pub fn write_i32_be(&mut self, v: i32) { self.buf.extend_from_slice(&v.to_be_bytes()); }
     pub fn write_u32_le(&mut self, v: u32) { self.buf.extend_from_slice(&v.to_le_bytes()); }

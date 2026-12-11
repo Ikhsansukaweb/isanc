@@ -1,5 +1,6 @@
 #include "app_state.h"
 #include "net_client.h"
+#include "sfx_engine.h"
 #include "theme.h"
 #include "imgui.h"
 #include <algorithm>
@@ -48,7 +49,7 @@ void render_add_bot_modal(UiState& ui, const BackendSnapshot& snap) {
 
     ImVec2 center = ImGui::GetMainViewport()->GetCenter();
     ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
-    ImGui::SetNextWindowSize(ImVec2(500, 460), ImGuiCond_Appearing);
+    ImGui::SetNextWindowSize(ImVec2(540, 565), ImGuiCond_Appearing);
 
     if (ImGui::BeginPopupModal("Add bot##isanc_add_modal", nullptr, ImGuiWindowFlags_NoResize)) {
         if (ImGui::BeginTabBar("##add_tabs")) {
@@ -57,9 +58,29 @@ void render_add_bot_modal(UiState& ui, const BackendSnapshot& snap) {
                 ImGui::InputText("Label / Server##ab_lbl", ui.add_label, sizeof(ui.add_label));
                 ImGui::InputText("Host##ab_h", ui.add_host, sizeof(ui.add_host));
                 ImGui::InputInt("Port##ab_p", &ui.add_port, 0, 0);
-                ImGui::InputTextWithHint("Username (Xbox/Offline)##ab_u", "mis. Isan3", ui.add_user, sizeof(ui.add_user));
+                ImGui::InputTextWithHint("Username (Xbox/Offline)##ab_u", "mis. Isan5", ui.add_user, sizeof(ui.add_user));
                 ImGui::InputText("Version##ab_v", ui.add_version, sizeof(ui.add_version));
                 ImGui::Checkbox("Offline Mode (tanpa login Microsoft)##ab_off", &ui.add_offline);
+
+                if (!ui.add_offline) {
+                    ImGui::Spacing();
+                    ImGui::TextColored(g_theme.accent_hover, FA_KEY "  Account Token / Cache JSON (Opsional — skip login kode)");
+                    if (g_fonts.mono) ImGui::PushFont(g_fonts.mono);
+                    ImGui::InputTextMultiline("##ab_tok", ui.add_token_buf, sizeof(ui.add_token_buf), ImVec2(-1, 64.0f));
+                    if (g_fonts.mono) ImGui::PopFont();
+                    if (SubtleButton("Tempel Token##ab_pt", ImVec2(126, 24))) {
+                        if (const char* clip = ImGui::GetClipboardText()) {
+                            std::snprintf(ui.add_token_buf, sizeof(ui.add_token_buf), "%s", clip);
+                            g_sfx.play(SfxKind::Click);
+                        }
+                    }
+                    ImGui::SameLine(0, 6);
+                    if (SubtleButton("Clear##ab_ct", ImVec2(72, 24))) {
+                        ui.add_token_buf[0] = '\0';
+                    }
+                    ImGui::SameLine(0, 8);
+                    ImGui::TextColored(g_theme.text_muted, "Support JSON live-cache / msa / refresh_token");
+                }
 
                 ImGui::Separator();
                 std::string px_preview = "Direct (Host IP)";
@@ -96,10 +117,18 @@ void render_add_bot_modal(UiState& ui, const BackendSnapshot& snap) {
                         p.obj["autoSell"] = mini_json::Value::make_bool(ui.add_autosell);
                         p.obj["autoPay"] = mini_json::Value::make_bool(ui.add_autopay);
                         p.obj["autoPayTarget"] = mini_json::Value::make_str(ui.add_autopay_target);
+                        if (!ui.add_offline && ui.add_token_buf[0]) {
+                            p.obj["accountToken"] = mini_json::Value::make_str(ui.add_token_buf);
+                        }
                         if (ui.add_proxy_combo > 0 && ui.add_proxy_combo <= static_cast<int>(snap.proxies.size())) {
                             p.obj["proxyId"] = mini_json::Value::make_str(snap.proxies[ui.add_proxy_combo - 1].id);
                         }
-                        g_backend.post_async("/api/bot/connect", p);
+                        g_backend.post_async("/api/bot/connect", p, [&ui](const HttpResponse& r) {
+                            if (!r.ok) {
+                                ui.show_toast(r.error.empty() ? "Gagal menambah bot" : r.error.c_str());
+                            }
+                        });
+                        ui.add_token_buf[0] = '\0';
                         ui.show_toast("Menghubungkan bot...");
                         ImGui::CloseCurrentPopup();
                     } else {
@@ -806,18 +835,24 @@ void render_page_settings(UiState& ui, const BackendSnapshot& snap) {
         ui.app_cfg_synced = true;
     }
 
-    float col_w = (ImGui::GetContentRegionAvail().x - 10.0f) * 0.5f;
+    if (!ImGui::BeginChild("##settings_scroll", ImGui::GetContentRegionAvail(), 0)) {
+        ImGui::EndChild();
+        return;
+    }
+
+    float col_w = (ImGui::GetContentRegionAvail().x - 12.0f) * 0.5f;
     bool changed = false;
 
     ImGui::BeginGroup();
 
-    if (BeginCard("set_perf", "Performance", ImVec2(col_w, 0))) {
-        if (ImGui::SliderInt("FPS limit", &ui.app_cfg_edit.frameLimit, 24, 144, "%d FPS")) changed = true;
+    if (BeginCard("set_perf", FA_BOLT "  Performance & Privacy", ImVec2(col_w, 0))) {
+        ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - 110.0f);
+        if (ImGui::SliderInt("FPS Limit", &ui.app_cfg_edit.frameLimit, 24, 144, "%d FPS")) changed = true;
         ImGui::TextColored(g_theme.text_muted, "Frame rate aktual: %.0f FPS", ImGui::GetIO().Framerate);
         ImGui::Spacing();
         ImGui::AlignTextToFramePadding();
         ImGui::Text("Sembunyikan Koordinat Non-Schematic");
-        ImGui::SameLine(col_w - 64.0f);
+        ImGui::SameLine(ImGui::GetWindowContentRegionMax().x - 42.0f);
         if (ToggleSwitch("##hide_coords", &ui.app_cfg_edit.hideNonSchematicCoords)) {
             ui.coords_hidden_runtime = ui.app_cfg_edit.hideNonSchematicCoords;
             changed = true;
@@ -827,11 +862,12 @@ void render_page_settings(UiState& ui, const BackendSnapshot& snap) {
 
     ImGui::Spacing();
 
-    if (BeginCard("set_appear", "Tema", ImVec2(col_w, 0))) {
+    if (BeginCard("set_appear", FA_GEM "  Tema & Tampilan", ImVec2(col_w, 0))) {
         const ThemePresetInfo* presets = get_theme_presets();
         const char* names[kBuiltinThemeCount + 1];
         for (int i = 0; i <= kBuiltinThemeCount; ++i) names[i] = presets[i].name;
 
+        ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - 120.0f);
         if (ImGui::Combo("Theme Preset", &ui.app_cfg_edit.themePreset, names, kBuiltinThemeCount + 1)) {
             changed = true;
             ui.theme_dirty = true;
@@ -848,6 +884,7 @@ void render_page_settings(UiState& ui, const BackendSnapshot& snap) {
                 ui.app_cfg_edit.themePreset = k;
                 changed = true;
                 ui.theme_dirty = true;
+                g_sfx.play(SfxKind::Click);
             }
             ImVec2 c(sp.x + 13.0f, sp.y + 13.0f);
             dl->AddCircleFilled(c, 11.0f, ImGui::GetColorU32(presets[k].color));
@@ -858,12 +895,14 @@ void render_page_settings(UiState& ui, const BackendSnapshot& snap) {
         }
 
         ImGui::Spacing();
-        if (ImGui::ColorEdit3("Custom Accent Color", ui.custom_accent_rgb)) {
+        ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - 140.0f);
+        if (ImGui::ColorEdit3("Custom Accent", ui.custom_accent_rgb)) {
             ui.app_cfg_edit.themePreset = kCustomThemeId;
             ui.app_cfg_edit.customAccent = format_rgb_hex(ui.custom_accent_rgb);
             changed = true;
             ui.theme_dirty = true;
         }
+        ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - 140.0f);
         if (ImGui::SliderFloat("Corner Rounding", &ui.app_cfg_edit.rounding, 0.0f, 16.0f, "%.0f px")) {
             changed = true;
             ui.theme_dirty = true;
@@ -872,60 +911,90 @@ void render_page_settings(UiState& ui, const BackendSnapshot& snap) {
     EndCard();
 
     ImGui::EndGroup();
-    ImGui::SameLine(0, 10.0f);
+    ImGui::SameLine(0, 12.0f);
     ImGui::BeginGroup();
 
-    if (BeginCard("set_fleet", "Defaults", ImVec2(col_w, 0))) {
-        ImGui::AlignTextToFramePadding(); ImGui::Text("Auto-Start Fleet");
-        ImGui::SameLine(col_w - 64.0f);
-        if (ToggleSwitch("##auto_start_fl", &ui.app_cfg_edit.autoStartFleet)) changed = true;
-
-        ImGui::SetNextItemWidth(160);
-        if (ImGui::InputInt("Max Bots per Proxy IP", &ui.app_cfg_edit.maxBotsPerProxy, 0, 0)) {
-            ui.app_cfg_edit.maxBotsPerProxy = std::clamp(ui.app_cfg_edit.maxBotsPerProxy, 1, 20);
-            changed = true;
-        }
-        ImGui::SetNextItemWidth(160);
-        if (ImGui::InputInt("Target Render Distance (chunk)", &ui.app_cfg_edit.renderDistanceTarget, 0, 0)) {
-            ui.app_cfg_edit.renderDistanceTarget = std::clamp(ui.app_cfg_edit.renderDistanceTarget, 4, 96);
-            changed = true;
-        }
-
+    if (BeginCard("set_discord", FA_SHIELD "  Discord Webhook Alerts", ImVec2(col_w, 0))) {
+        bool has_wh = ui.discord_url_buf[0] != '\0';
+        StatusPill(has_wh ? "Webhook Aktif" : "Belum Diatur",
+                   has_wh ? g_theme.online : g_theme.text_muted,
+                   has_wh ? ImVec4(0.06f, 0.20f, 0.15f, 1.0f) : g_theme.bg_nav);
         ImGui::Spacing();
-        ImGui::SetNextItemWidth(col_w - 158.0f);
-        ImGui::InputTextWithHint("##dc_url", "Discord Webhook URL...", ui.discord_url_buf, sizeof(ui.discord_url_buf));
-        ImGui::SameLine(0, 6);
-        if (AccentButton("Save Webhook", ImVec2(124, 0))) {
+        ImGui::TextWrapped("Semua notifikasi (Stranger terdeteksi, Durability kritis, dll) dikirim penuh melalui Discord Webhook.");
+        ImGui::Spacing();
+        ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x);
+        ImGui::InputTextWithHint("##dc_url", "https://discord.com/api/webhooks/...", ui.discord_url_buf, sizeof(ui.discord_url_buf));
+        ImGui::Spacing();
+        float bw = (ImGui::GetContentRegionAvail().x - 8.0f) * 0.5f;
+        if (AccentButton(FA_CHECK "  Simpan Webhook", ImVec2(bw, 30))) {
             ui.app_cfg_edit.discordWebhookUrl = ui.discord_url_buf;
             changed = true;
-            ui.show_toast("Webhook disimpan");
+            ui.show_toast("Discord Webhook disimpan!");
+        }
+        ImGui::SameLine(0, 8);
+        if (SubtleButton(FA_BOLT "  Test Discord", ImVec2(bw, 30))) {
+            ui.app_cfg_edit.discordWebhookUrl = ui.discord_url_buf;
+            push_app_config_save(ui);
+            auto p = mini_json::Value::make_obj();
+            p.obj["discordWebhookUrl"] = mini_json::Value::make_str(ui.discord_url_buf);
+            g_backend.post_async("/api/settings/discord/test", p, [&ui](const HttpResponse& r) {
+                if (r.ok) {
+                    ui.show_toast("Test Discord Webhook berhasil terkirim!");
+                } else {
+                    ui.show_toast(r.error.empty() ? "Gagal kirim test Discord" : r.error.c_str());
+                }
+            });
         }
     }
     EndCard();
 
     ImGui::Spacing();
 
-    if (BeginCard("set_about", "About", ImVec2(col_w, 0))) {
+    if (BeginCard("set_fleet", FA_GEAR "  Fleet Defaults", ImVec2(col_w, 0))) {
+        ImGui::AlignTextToFramePadding(); ImGui::Text("Auto-Start Fleet saat dibuka");
+        ImGui::SameLine(ImGui::GetWindowContentRegionMax().x - 42.0f);
+        if (ToggleSwitch("##auto_start_fl", &ui.app_cfg_edit.autoStartFleet)) changed = true;
+
+        ImGui::Spacing();
+        ImGui::SetNextItemWidth(140);
+        if (ImGui::InputInt("Max Bots per Proxy IP", &ui.app_cfg_edit.maxBotsPerProxy, 1, 2)) {
+            ui.app_cfg_edit.maxBotsPerProxy = std::clamp(ui.app_cfg_edit.maxBotsPerProxy, 1, 20);
+            changed = true;
+        }
+        ImGui::SetNextItemWidth(140);
+        if (ImGui::InputInt("Target Render Distance (chunk)", &ui.app_cfg_edit.renderDistanceTarget, 4, 8)) {
+            ui.app_cfg_edit.renderDistanceTarget = std::clamp(ui.app_cfg_edit.renderDistanceTarget, 4, 96);
+            changed = true;
+        }
+    }
+    EndCard();
+
+    ImGui::Spacing();
+
+    if (BeginCard("set_about", FA_ROBOT "  About ISANC v3.0", ImVec2(col_w, 0))) {
         if (ui.art.hero_banner.gl_id != 0) {
             float bw = ImGui::GetContentRegionAvail().x;
-            float bh = std::min(96.0f, bw * 0.28f);
+            float bh = std::min(88.0f, bw * 0.25f);
             ImVec2 bp = ImGui::GetCursorScreenPos();
             ImDrawList* dl = ImGui::GetWindowDrawList();
             dl->AddImageRounded(
                 ImTextureRef(static_cast<ImTextureID>(ui.art.hero_banner.gl_id)),
                 bp, ImVec2(bp.x + bw, bp.y + bh),
                 ImVec2(0, 0), ImVec2(1, 1),
-                IM_COL32(255, 255, 255, 235), 10.0f
+                IM_COL32(255, 255, 255, 225), 10.0f
             );
             dl->AddRect(bp, ImVec2(bp.x + bw, bp.y + bh), ImGui::GetColorU32(g_theme.border), 10.0f);
             ImGui::Dummy(ImVec2(bw, bh + 6.0f));
         }
-        ImGui::Text("isanc");
-        ImGui::TextColored(g_theme.text_muted, "127.0.0.1:3003");
+        if (g_fonts.semibold) ImGui::PushFont(g_fonts.semibold);
+        ImGui::TextColored(g_theme.text_primary, "ISANC v3.0 — Native Bedrock Suite");
+        if (g_fonts.semibold) ImGui::PopFont();
+        ImGui::TextColored(g_theme.text_muted, "100%% Standalone Native (Rust Core + SDL2/OpenGL • Zero-Port • NetherNet + RakNet)");
     }
     EndCard();
 
     ImGui::EndGroup();
+    ImGui::EndChild();
 
     if (changed) {
         push_app_config_save(ui);

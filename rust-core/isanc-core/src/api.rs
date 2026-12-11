@@ -112,8 +112,6 @@ pub fn dispatch(core: &IsancCore, method: &str, raw_path: &str, body_str: &str) 
             if let Some(v) = body.get("maxBotsPerProxy").and_then(|x| x.as_i64()) { c.max_bots_per_proxy = v as i32; }
             if let Some(v) = body.get("renderDistanceTarget").and_then(|x| x.as_i64()) { c.render_distance_target = v as i32; }
             if let Some(v) = body.get("discordWebhookUrl").and_then(|x| x.as_str()) { c.discord_webhook_url = v.to_string(); }
-            if let Some(v) = body.get("telegramToken").and_then(|x| x.as_str()) { c.telegram_token = v.to_string(); }
-            if let Some(v) = body.get("telegramChatId").and_then(|x| x.as_str()) { c.telegram_chat_id = v.to_string(); }
             if let Some(arr) = body.get("friends").and_then(|x| x.as_array()) {
                 let list: Vec<String> = arr.iter().filter_map(|x| x.as_str().map(String::from)).collect();
                 c.friends = normalize_friends(&list);
@@ -121,6 +119,20 @@ pub fn dispatch(core: &IsancCore, method: &str, raw_path: &str, body_str: &str) 
             st.save_app_config();
             return ok_json(json!({ "ok": true, "config": st.app_config }));
         }
+    }
+    if path == "/api/settings/discord/test" && method == "POST" {
+        let url = body
+            .get("discordWebhookUrl")
+            .and_then(|x| x.as_str())
+            .map(|s| s.to_string())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| core.store.read().unwrap().app_config.discord_webhook_url.clone());
+        let notifier = std::sync::Arc::clone(&core.notifier);
+        let res = core.rt.block_on(async move { notifier.send_test_discord(&url).await });
+        return match res {
+            Ok(()) => ok_json(json!({ "ok": true })),
+            Err(e) => err_json(400, e),
+        };
     }
 
     // === Global Friends ===
@@ -163,12 +175,40 @@ pub fn dispatch(core: &IsancCore, method: &str, raw_path: &str, body_str: &str) 
         return ok_json(Value::Array(arr));
     }
 
+    // === Account Token Import / Export ===
+    if path == "/api/auth/import-token" && method == "POST" {
+        let username = body.get("username").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let token = body.get("token").or_else(|| body.get("accountToken")).and_then(|v| v.as_str()).unwrap_or("").trim();
+        if username.is_empty() || token.is_empty() {
+            return err_json(400, "Username dan Account Token wajib diisi");
+        }
+        return match crate::auth::msa::import_account_token(username, &core.data_dir.join("auth_cache"), token) {
+            Ok(()) => ok_json(json!({ "ok": true })),
+            Err(e) => err_json(400, e.to_string()),
+        };
+    }
+    if let Some(uname) = path.strip_prefix("/api/auth/export-token/") {
+        if method == "GET" {
+            let dec = url_decode(uname);
+            return match crate::auth::msa::export_account_token(&dec, &core.data_dir.join("auth_cache")) {
+                Some(tok) => ok_json(json!({ "ok": true, "token": tok })),
+                None => err_json(404, format!("Belum ada cache token tersimpan untuk '{}'", dec)),
+            };
+        }
+    }
+
     // === Connect New Bot ===
     if path == "/api/bot/connect" && method == "POST" {
         let host = body.get("host").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
         let username = body.get("username").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
         if host.is_empty() || username.is_empty() {
             return err_json(400, "Host dan username wajib diisi");
+        }
+        // Optional pasted account token / live-cache JSON -> import before connecting!
+        if let Some(tok) = body.get("accountToken").and_then(|v| v.as_str()).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            if let Err(e) = crate::auth::msa::import_account_token(&username, &core.data_dir.join("auth_cache"), tok) {
+                return err_json(400, format!("Token akun tidak valid: {}", e));
+            }
         }
         let cfg = BotConfig {
             username,
@@ -454,9 +494,13 @@ pub fn dispatch(core: &IsancCore, method: &str, raw_path: &str, body_str: &str) 
             None => (rest, ""),
         };
 
-        // Disconnect / remove bot
+        // Disconnect (stays in list as "offline") vs Remove (deletes from list)
         if sub == "disconnect" && method == "POST" {
             core.disconnect_bot(bot_id);
+            return ok_json(json!({ "ok": true }));
+        }
+        if (sub == "remove" && method == "POST") || (sub.is_empty() && method == "DELETE") {
+            core.remove_bot(bot_id);
             return ok_json(json!({ "ok": true }));
         }
 
@@ -539,19 +583,31 @@ pub fn dispatch(core: &IsancCore, method: &str, raw_path: &str, body_str: &str) 
                     if !msg.is_empty() { bot.send(BotCmd::Chat(msg)); }
                 }
                 "move" => {
-                    let x = body.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                    let z = body.get("z").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                    let dur = body.get("durationMs").and_then(|v| v.as_u64()).unwrap_or(350);
-                    bot.send(BotCmd::Move { x, z, duration_ms: dur });
+                    if let Some(dir) = body.get("direction").and_then(|v| v.as_str()) {
+                        let active = body.get("active").and_then(|v| v.as_bool()).unwrap_or(true);
+                        bot.send(BotCmd::MoveHold { direction: dir.to_string(), active });
+                    } else {
+                        let x = body.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                        let z = body.get("z").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                        let dur = body.get("durationMs").and_then(|v| v.as_u64()).unwrap_or(350);
+                        bot.send(BotCmd::Move { x, z, duration_ms: dur });
+                    }
                 }
                 "jump" => bot.send(BotCmd::Jump),
                 "look" => {
-                    bot.send(BotCmd::Look {
-                        yaw: body.get("yaw").and_then(|v| v.as_f64()).map(|x| x as f32),
-                        pitch: body.get("pitch").and_then(|v| v.as_f64()).map(|x| x as f32),
-                        dyaw: body.get("dyaw").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
-                        dpitch: body.get("dpitch").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
-                    });
+                    let abs = body.get("absolute").and_then(|v| v.as_bool()).unwrap_or(false);
+                    if abs {
+                        bot.send(BotCmd::Look {
+                            yaw: body.get("yaw").and_then(|v| v.as_f64()).map(|x| x as f32),
+                            pitch: body.get("pitch").and_then(|v| v.as_f64()).map(|x| x as f32),
+                            dyaw: 0.0,
+                            dpitch: 0.0,
+                        });
+                    } else {
+                        let dy = body.get("dyaw").or_else(|| body.get("yaw")).and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                        let dp = body.get("dpitch").or_else(|| body.get("pitch")).and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                        bot.send(BotCmd::Look { yaw: None, pitch: None, dyaw: dy, dpitch: dp });
+                    }
                 }
                 "goto" => {
                     let x = body.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
@@ -573,10 +629,28 @@ pub fn dispatch(core: &IsancCore, method: &str, raw_path: &str, body_str: &str) 
                     bot.send(BotCmd::SelectHotbar(sl));
                 }
                 "swap" => {
-                    let sz = body.get("srcZone").or_else(|| body.get("fromZone")).and_then(|v| v.as_str()).unwrap_or("inventory").to_string();
-                    let ss = body.get("srcSlot").or_else(|| body.get("fromSlot")).and_then(|v| v.as_u64()).unwrap_or(0) as u8;
-                    let dz = body.get("dstZone").or_else(|| body.get("toZone")).and_then(|v| v.as_str()).unwrap_or("inventory").to_string();
-                    let ds = body.get("dstSlot").or_else(|| body.get("toSlot")).and_then(|v| v.as_u64()).unwrap_or(0) as u8;
+                    let sz = body.get("sourceContainer")
+                        .or_else(|| body.get("srcZone"))
+                        .or_else(|| body.get("fromZone"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("inventory")
+                        .to_string();
+                    let ss = body.get("sourceSlot")
+                        .or_else(|| body.get("srcSlot"))
+                        .or_else(|| body.get("fromSlot"))
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0) as u8;
+                    let dz = body.get("destContainer")
+                        .or_else(|| body.get("dstZone"))
+                        .or_else(|| body.get("toZone"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("inventory")
+                        .to_string();
+                    let ds = body.get("destSlot")
+                        .or_else(|| body.get("dstSlot"))
+                        .or_else(|| body.get("toSlot"))
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0) as u8;
                     bot.send(BotCmd::SwapSlots { src_zone: sz, src_slot: ss, dst_zone: dz, dst_slot: ds });
                 }
                 "container/click" => {
@@ -587,8 +661,14 @@ pub fn dispatch(core: &IsancCore, method: &str, raw_path: &str, body_str: &str) 
                     let cmd = body.get("command").and_then(|v| v.as_str()).unwrap_or("");
                     if !cmd.is_empty() {
                         bot.send(BotCmd::Chat(cmd.to_string()));
+                    } else if let (Some(x), Some(y), Some(z)) = (
+                        body.get("x").and_then(|v| v.as_i64()),
+                        body.get("y").and_then(|v| v.as_i64()),
+                        body.get("z").and_then(|v| v.as_i64()),
+                    ) {
+                        bot.send(BotCmd::OpenContainer(Some((x as i32, y as i32, z as i32))));
                     } else {
-                        bot.send(BotCmd::Interact);
+                        bot.send(BotCmd::OpenContainer(None));
                     }
                 }
                 "container/close" => bot.send(BotCmd::ContainerClose),

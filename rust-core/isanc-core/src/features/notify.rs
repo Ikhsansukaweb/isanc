@@ -73,35 +73,49 @@ impl Notifier {
         if !dedupe_key.is_empty() && !self.should_fire(dedupe_key, 45_000) {
             return;
         }
-        if !cfg.discord_webhook_url.trim().is_empty() {
-            let payload = serde_json::json!({
-                "embeds": [{
-                    "title": title,
-                    "description": body,
-                    "color": 0x06B6D4
-                }]
-            });
-            let _ = self
-                .http
-                .post(cfg.discord_webhook_url.trim())
-                .json(&payload)
-                .send()
-                .await;
+        let url = cfg.discord_webhook_url.trim();
+        if url.is_empty() {
+            return;
         }
-        if !cfg.telegram_token.trim().is_empty()
-            && !cfg.telegram_chat_id.trim().is_empty()
-        {
-            let url = format!(
-                "https://api.telegram.org/bot{}/sendMessage",
-                cfg.telegram_token.trim()
-            );
-            let text = format!("*{}*\n{}", title, body);
-            let payload = serde_json::json!({
-                "chat_id": cfg.telegram_chat_id.trim(),
-                "text": text,
-                "parse_mode": "Markdown"
-            });
-            let _ = self.http.post(&url).json(&payload).send().await;
+        let payload = serde_json::json!({
+            "username": "ISANC Alert",
+            "embeds": [{
+                "title": title,
+                "description": body,
+                "color": 0x06B6D4,
+                "timestamp": chrono::Utc::now().to_rfc3339(),
+                "footer": { "text": "ISANC v3.0 · Native Bedrock Suite" }
+            }]
+        });
+        let _ = self.http.post(url).json(&payload).send().await;
+    }
+
+    pub async fn send_test_discord(&self, url: &str) -> Result<(), String> {
+        let u = url.trim();
+        if u.is_empty() || (!u.starts_with("https://discord.com/api/webhooks/") && !u.starts_with("https://discordapp.com/api/webhooks/") && !u.starts_with("https://ptb.discord.com/api/webhooks/") && !u.starts_with("https://canary.discord.com/api/webhooks/")) {
+            return Err("URL Discord Webhook tidak valid".to_string());
+        }
+        let payload = serde_json::json!({
+            "username": "ISANC Alert",
+            "embeds": [{
+                "title": "ISANC v3.0 Webhook Terhubung",
+                "description": "Semua notifikasi alert (Stranger, Durability Kritis, dll) aktif melalui Discord Webhook ini.",
+                "color": 0x10B981,
+                "timestamp": chrono::Utc::now().to_rfc3339(),
+                "footer": { "text": "ISANC v3.0 · Native Bedrock Suite" }
+            }]
+        });
+        let resp = self
+            .http
+            .post(u)
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|e| format!("Gagal konek Discord: {}", e))?;
+        if resp.status().is_success() {
+            Ok(())
+        } else {
+            Err(format!("Discord HTTP {}", resp.status().as_u16()))
         }
     }
 }

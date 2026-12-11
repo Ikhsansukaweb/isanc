@@ -87,10 +87,8 @@ pub fn build_offline_auth(username: &str, kp: &ClientKeypair) -> Result<AuthIden
     })
 }
 
-/// Try reading a cached refresh/access token from either native `auth_cache/msa_<user>.json`
-/// OR legacy prismarine-auth `data/auth/<user>/*_live-cache.json` (case-insensitive folder match!).
-fn load_cached_msa_token(username: &str, cache_dir: &Path) -> Option<CachedMsaToken> {
-    let safe_name: String = username
+fn safe_cache_username(username: &str) -> String {
+    username
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
@@ -99,7 +97,91 @@ fn load_cached_msa_token(username: &str, cache_dir: &Path) -> Option<CachedMsaTo
                 '_'
             }
         })
-        .collect();
+        .collect()
+}
+
+/// Import an account token pasted by the user into `cache_dir/msa_<user>.json`.
+/// Accepts:
+/// 1) Native `msa_<user>.json` JSON (`{"refresh_token":"...","access_token":"...","expires_at":...}`)
+/// 2) Legacy prismarine-auth `*_live-cache.json` JSON (`{"token":{"refresh_token":"...",...}}`)
+/// 3) Raw Microsoft Live `refresh_token` string (e.g. `M.C5...` / `M.R3...`)
+/// 4) Base64-encoded JSON of (1) or (2)
+pub fn import_account_token(username: &str, cache_dir: &Path, raw_input: &str) -> Result<()> {
+    let trimmed = raw_input.trim();
+    if trimmed.is_empty() {
+        bail!("Account token kosong");
+    }
+
+    // Try JSON directly, or base64-decoded JSON
+    let parsed_json: Option<serde_json::Value> = serde_json::from_str::<serde_json::Value>(trimmed)
+        .ok()
+        .or_else(|| {
+            STANDARD
+                .decode(trimmed.as_bytes())
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        });
+
+    let cached = if let Some(v) = parsed_json {
+        let tok = v.get("token").unwrap_or(&v);
+        let rt = tok
+            .get("refresh_token")
+            .or_else(|| tok.get("refreshToken"))
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let at = tok
+            .get("access_token")
+            .or_else(|| tok.get("accessToken"))
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let exp_at = if let Some(ea) = tok.get("expires_at").or_else(|| tok.get("expiresAt")).and_then(|x| x.as_i64()) {
+            ea
+        } else {
+            let exp_in = tok.get("expires_in").and_then(|x| x.as_i64()).unwrap_or(0);
+            let obtained_ms = tok.get("obtainedOn").and_then(|x| x.as_i64()).unwrap_or(0);
+            if obtained_ms > 0 { obtained_ms / 1000 + exp_in } else { 0 }
+        };
+        if rt.is_empty() && at.is_empty() {
+            bail!("JSON tidak mengandung refresh_token atau access_token");
+        }
+        CachedMsaToken {
+            refresh_token: rt,
+            access_token: at,
+            expires_at: exp_at,
+        }
+    } else {
+        // Treat raw single-line string as Microsoft refresh_token
+        if trimmed.len() < 16 || trimmed.contains(char::is_whitespace) {
+            bail!("Format token tidak dikenal (paste isi JSON live-cache/msa atau refresh_token)");
+        }
+        CachedMsaToken {
+            refresh_token: trimmed.to_string(),
+            access_token: String::new(),
+            expires_at: 0,
+        }
+    };
+
+    let safe = safe_cache_username(username);
+    fs::create_dir_all(cache_dir)?;
+    let path = cache_dir.join(format!("msa_{safe}.json"));
+    fs::write(&path, serde_json::to_string(&cached)?)?;
+    Ok(())
+}
+
+/// Export cached Microsoft account token JSON so user can copy/paste it onto another PC.
+pub fn export_account_token(username: &str, cache_dir: &Path) -> Option<String> {
+    let c = load_cached_msa_token(username, cache_dir)?;
+    serde_json::to_string(&c).ok()
+}
+
+/// Try reading a cached refresh/access token from either native `auth_cache/msa_<user>.json`
+/// OR legacy prismarine-auth `data/auth/<user>/*_live-cache.json` (case-insensitive folder match!).
+fn load_cached_msa_token(username: &str, cache_dir: &Path) -> Option<CachedMsaToken> {
+    let safe_name = safe_cache_username(username);
     let native_path = cache_dir.join(format!("msa_{safe_name}.json"));
     if let Ok(raw) = fs::read_to_string(&native_path) {
         if let Ok(c) = serde_json::from_str::<CachedMsaToken>(&raw) {
@@ -610,4 +692,31 @@ pub fn build_client_data_jwt(
         "UIProfile": 0
     });
     kp.sign_jwt(&hdr, &pay)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn account_token_import_and_export_all_formats() {
+        let dir = std::env::temp_dir().join(format!("isanc_tok_test_{}", Uuid::new_v4()));
+        // 1. Legacy prismarine live-cache JSON
+        let prism = r#"{"token":{"refresh_token":"M.C511_TEST_REFRESH_1","access_token":"EY_ACC_1","expires_in":3600,"obtainedOn":1700000000000}}"#;
+        import_account_token("TestUser1", &dir, prism).expect("import prismarine json");
+        let exp1 = export_account_token("testuser1", &dir).expect("export 1");
+        assert!(exp1.contains("M.C511_TEST_REFRESH_1"));
+
+        // 2. Native JSON roundtrip
+        import_account_token("TestUser2", &dir, &exp1).expect("import native json");
+        let exp2 = export_account_token("TestUser2", &dir).expect("export 2");
+        assert!(exp2.contains("M.C511_TEST_REFRESH_1"));
+
+        // 3. Raw refresh_token string
+        import_account_token("TestUser3", &dir, "M.R3_RAW_TOKEN_1234567890").expect("import raw");
+        let exp3 = export_account_token("testuser3", &dir).expect("export 3");
+        assert!(exp3.contains("M.R3_RAW_TOKEN_1234567890"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

@@ -1023,9 +1023,9 @@ int main(int argc, char** argv) {
             float page_slide = (1.0f - pe) * 10.0f;
 
             ImGui::PushStyleVar(ImGuiStyleVar_Alpha, std::max(0.15f, pe));
-            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10, 10));
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14, 12));
             ImGui::PushStyleColor(ImGuiCol_ChildBg, g_theme.bg_root);
-            if (ImGui::BeginChild("PageHost", ImGui::GetContentRegionAvail(), 0)) {
+            if (ImGui::BeginChild("PageHost", ImGui::GetContentRegionAvail(), ImGuiChildFlags_AlwaysUseWindowPadding)) {
                 if (page_slide > 0.25f) ImGui::SetCursorPosY(ImGui::GetCursorPosY() + page_slide);
                 render_msa_banner_if_needed(ui, snap);
                 switch (ui.active_top_page) {

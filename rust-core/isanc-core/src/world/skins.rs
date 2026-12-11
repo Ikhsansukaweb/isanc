@@ -88,7 +88,11 @@ impl SkinStore {
         if let Some(nm) = username {
             let key = nm.trim().to_ascii_lowercase();
             if !key.is_empty() {
-                self.by_name.insert(key, entry.clone());
+                self.by_name.insert(key.clone(), entry.clone());
+                let stripped = key.trim_start_matches('.').to_string();
+                if !stripped.is_empty() && stripped != key {
+                    self.by_name.insert(stripped, entry.clone());
+                }
             }
         }
         if let Some(u) = uuid {
@@ -139,6 +143,12 @@ impl SkinStore {
             if !nk.is_empty() {
                 if let Some(e) = self.by_name.get(&nk) {
                     return Some(e);
+                }
+                let stripped = nk.trim_start_matches('.');
+                if !stripped.is_empty() {
+                    if let Some(e) = self.by_name.get(stripped) {
+                        return Some(e);
+                    }
                 }
             }
         }

@@ -21,9 +21,13 @@ pub mod id {
     pub const MOVE_PLAYER: u32 = 19;
     pub const UPDATE_BLOCK: u32 = 21;
     pub const UPDATE_ATTRIBUTES: u32 = 29;
+    pub const INVENTORY_TRANSACTION: u32 = 30;
     pub const MOB_EQUIPMENT: u32 = 31;
+    pub const INTERACT: u32 = 33;
+    pub const PLAYER_ACTION: u32 = 36;
     pub const SET_ENTITY_MOTION: u32 = 40;
     pub const SET_HEALTH: u32 = 42;
+    pub const ANIMATE: u32 = 44;
     pub const RESPAWN: u32 = 45;
     pub const CONTAINER_OPEN: u32 = 46;
     pub const CONTAINER_CLOSE: u32 = 47;
@@ -184,7 +188,7 @@ pub fn encode_subchunk_request(dimension: i32, origin: [i32; 3], offsets: &[[i8;
     wrap_packet(id::SUBCHUNK_REQUEST, w.as_slice())
 }
 
-/// 20Hz `player_auth_input` packet (1.26.60 wire format) for GrimAC-clean physics & movement.
+/// 20Hz `player_auth_input` packet (1.26.60 wire format) for GrimAC/GeyserMC-clean physics, movement, survival breaking & player-inventory item_stack_request.
 pub fn encode_player_auth_input(
     pitch: f32,
     yaw: f32,
@@ -195,25 +199,31 @@ pub fn encode_player_auth_input(
     jumping: bool,
     sneaking: bool,
     vertical_collision: bool,
+    handled_teleport: bool,
+    item_stack_req_body: Option<&[u8]>,
+    block_actions: &[(i32, [i32; 3], i32)],
 ) -> Vec<u8> {
-    let mut w = Writer::with_capacity(128);
+    let mut w = Writer::with_capacity(192);
     w.write_f32_le(pitch);
     w.write_f32_le(yaw);
     w.write_vec3f(position);
     w.write_vec2f(move_vec);
     w.write_f32_le(yaw); // head_yaw
 
-    // input_data bitset encoded as varint array in 1.26.60
-    let mut flags = Vec::new();
-    if move_vec[1] > 0.1 { flags.push(1u32); } // up
-    if move_vec[1] < -0.1 { flags.push(2u32); } // down
-    if move_vec[0] < -0.1 { flags.push(3u32); } // left
-    if move_vec[0] > 0.1 { flags.push(4u32); } // right
-    if jumping { flags.push(6u32); flags.push(13u32); } // jumping + start_jumping
-    if sneaking { flags.push(5u32); flags.push(11u32); } // sneaking
-    if vertical_collision { flags.push(60u32); } // vertical_collision
+    // input_data bitset encoded as zigzag32 array in 1.26.60 (protocol.json InputData)
+    let mut flags: Vec<i32> = Vec::new();
+    if move_vec[1] > 0.1 { flags.push(10); } // up
+    if move_vec[1] < -0.1 { flags.push(11); } // down
+    if move_vec[0] < -0.1 { flags.push(12); } // left
+    if move_vec[0] > 0.1 { flags.push(13); } // right
+    if jumping { flags.push(6); flags.push(31); } // jumping + start_jumping
+    if sneaking { flags.push(8); flags.push(27); } // sneaking + start_sneaking
+    if !block_actions.is_empty() { flags.push(35); } // block_action
+    if item_stack_req_body.is_some() { flags.push(36); } // item_stack_request
+    if handled_teleport { flags.push(37); } // handled_teleport
+    if vertical_collision { flags.push(50); } // vertical_collision
     w.write_var_u32(flags.len() as u32);
-    for f in flags { w.write_var_u32(f); }
+    for f in flags { w.write_zigzag32(f); }
 
     w.write_var_u32(1); // input_mode = mouse
     w.write_var_u32(0); // play_mode = normal
@@ -222,8 +232,25 @@ pub fn encode_player_auth_input(
     w.write_var_u64(tick);
     w.write_vec3f(delta);
     w.write_bool(false); // transaction = None
-    w.write_bool(false); // item_stack_request = None
-    w.write_bool(false); // block_action = None
+    if let Some(isr) = item_stack_req_body {
+        w.write_bool(true);
+        w.write_bytes(isr);
+    } else {
+        w.write_bool(false); // item_stack_request = None
+    }
+    if !block_actions.is_empty() {
+        w.write_bool(true);
+        w.write_var_u32(block_actions.len() as u32);
+        for &(act, pos, face) in block_actions {
+            w.write_zigzag32(act);
+            w.write_zigzag32(pos[0]);
+            w.write_zigzag32(pos[1]);
+            w.write_zigzag32(pos[2]);
+            w.write_zigzag32(face);
+        }
+    } else {
+        w.write_bool(false); // block_action = None
+    }
     w.write_bool(false); // vehicle_rotation = None
     w.write_bool(false); // predicted_vehicle = None
     w.write_vec2f(move_vec); // analogue_move_vector
@@ -235,9 +262,241 @@ pub fn encode_player_auth_input(
     wrap_packet(id::PLAYER_AUTH_INPUT, w.as_slice())
 }
 
-/// Encode `item_stack_request` for swap or take between any of:
-/// `container_id`: 12=hotbar_and_inventory, 6=armor, 34=offhand, 7=container, 30=shulker, 59=cursor
-pub fn encode_item_stack_move(
+/// Write Bedrock 1.26.60 `ItemV4` wire representation for client->server packets.
+/// NOTE: Bedrock & GeyserMC require `has_stack_id: false` in `mob_equipment` and `inventory_transaction`!
+fn write_item_v4(w: &mut Writer, network_id: i32, count: u16, _stack_id: i32) {
+    let nid = network_id as i16;
+    w.write_i16_le(nid);
+    if nid == 0 {
+        w.write_u16_le(0); // count
+        w.write_var_u32(0); // metadata
+        w.write_bool(false); // has_stack_id
+        w.write_var_u32(0); // block_runtime_id
+        w.write_byte_array(&[0u8; 10]); // extra (has_nbt=0, can_place_on=0, can_destroy=0)
+        return;
+    }
+    w.write_u16_le(count.max(1));
+    w.write_var_u32(0); // metadata
+    w.write_bool(false); // has_stack_id MUST be false in client->server transactions/mob_equipment
+    w.write_var_u32(0); // block_runtime_id
+    w.write_byte_array(&[0u8; 10]);
+}
+
+/// Encode `mob_equipment` (packet 31) so server updates held item when hotbar changes.
+pub fn encode_mob_equipment(
+    runtime_entity_id: u64,
+    slot: u8,
+    network_id: i32,
+    count: u16,
+    stack_id: i32,
+) -> Vec<u8> {
+    let mut w = Writer::with_capacity(48);
+    w.write_var_u64(runtime_entity_id);
+    write_item_v4(&mut w, network_id, count, stack_id);
+    w.write_u8(slot);
+    w.write_u8(slot);
+    w.write_u8(0); // WindowID = inventory
+    wrap_packet(id::MOB_EQUIPMENT, w.as_slice())
+}
+
+/// Encode `animate` (packet 44) swing_arm (1.26.60).
+pub fn encode_animate_swing(runtime_entity_id: u64) -> Vec<u8> {
+    let mut w = Writer::with_capacity(24);
+    w.write_u8(1); // action_id = swing_arm
+    w.write_var_u64(runtime_entity_id);
+    w.write_f32_le(0.0); // data
+    w.write_bool(false); // has_swing_source
+    w.write_u8(0); // hand = main_hand
+    wrap_packet(id::ANIMATE, w.as_slice())
+}
+
+/// Encode `player_action` (packet 36, 1.26.60):
+/// action: 0=start_break, 1=abort_break, 2=stop_break, 13=creative_destroy, 26=predict_break, 27=continue_break
+pub fn encode_player_action(
+    runtime_entity_id: u64,
+    action: i32,
+    pos: [i32; 3],
+    face: i32,
+) -> Vec<u8> {
+    let mut w = Writer::with_capacity(48);
+    w.write_var_u64(runtime_entity_id);
+    w.write_zigzag32(action);
+    // position (BlockCoordinates)
+    w.write_zigzag32(pos[0]);
+    w.write_zigzag32(pos[1]);
+    w.write_zigzag32(pos[2]);
+    // result_position (BlockCoordinates)
+    w.write_zigzag32(pos[0]);
+    w.write_zigzag32(pos[1]);
+    w.write_zigzag32(pos[2]);
+    w.write_zigzag32(face);
+    wrap_packet(id::PLAYER_ACTION, w.as_slice())
+}
+
+/// Encode `inventory_transaction` (packet 30) with `transaction_type = 2 (item_use)` for 1.26.60.
+/// `action_type`: 0=click_block, 1=click_air, 2=break_block, 3=attack
+pub fn encode_inventory_transaction_use_item(
+    action_type: i32,
+    block_pos: [i32; 3],
+    face: u8,
+    hotbar_slot: i32,
+    held_network_id: i32,
+    held_count: u16,
+    held_stack_id: i32,
+    player_pos: [f32; 3],
+    click_pos: [f32; 3],
+    block_runtime_id: u32,
+) -> Vec<u8> {
+    let mut w = Writer::with_capacity(96);
+    // TransactionLegacy
+    w.write_zigzag32(0); // legacy_request_id
+    w.write_bool(false); // legacy_transactions = None
+    // transaction_type = item_use (2)
+    w.write_var_u32(2);
+    // actions = empty
+    w.write_var_u32(0);
+    // TransactionUseItem
+    w.write_zigzag32(action_type);
+    w.write_u8(1); // trigger_type = player_input
+    w.write_zigzag32(block_pos[0]);
+    w.write_zigzag32(block_pos[1]);
+    w.write_zigzag32(block_pos[2]);
+    w.write_u8(face);
+    w.write_zigzag32(hotbar_slot);
+    w.write_u8(0); // hand = main_hand
+    write_item_v4(&mut w, held_network_id, held_count, held_stack_id);
+    w.write_vec3f(player_pos);
+    w.write_vec3f(click_pos);
+    w.write_var_u32(block_runtime_id);
+    w.write_u8(0); // client_prediction = failure (GeyserMC/Bedrock standard)
+    w.write_u8(0); // client_cooldown_state = off
+    wrap_packet(id::INVENTORY_TRANSACTION, w.as_slice())
+}
+
+/// Encode `inventory_transaction` (packet 30) with `transaction_type = 4 (item_release)` for eating/bow release.
+/// `action_type`: 0=release, 1=consume
+pub fn encode_inventory_transaction_item_release(
+    action_type: i32,
+    hotbar_slot: i32,
+    held_network_id: i32,
+    held_count: u16,
+    head_pos: [f32; 3],
+) -> Vec<u8> {
+    let mut w = Writer::with_capacity(64);
+    w.write_zigzag32(0); // legacy_request_id
+    w.write_bool(false); // legacy_transactions = None
+    w.write_var_u32(4); // item_release
+    w.write_var_u32(0); // actions = empty
+    w.write_zigzag32(action_type); // 0=release, 1=consume
+    w.write_zigzag32(hotbar_slot);
+    write_item_v4(&mut w, held_network_id, held_count, 0);
+    w.write_vec3f(head_pos);
+    w.write_u8(0); // hand = main_hand
+    wrap_packet(id::INVENTORY_TRANSACTION, w.as_slice())
+}
+
+/// Encode `inventory_transaction` (packet 30) with `transaction_type = 3 (item_use_on_entity)`.
+/// `action_type`: 0=interact, 1=attack
+pub fn encode_inventory_transaction_use_item_on_entity(
+    entity_runtime_id: u64,
+    action_type: i32,
+    hotbar_slot: i32,
+    held_network_id: i32,
+    held_count: u16,
+    held_stack_id: i32,
+    player_pos: [f32; 3],
+    click_pos: [f32; 3],
+) -> Vec<u8> {
+    let mut w = Writer::with_capacity(96);
+    w.write_zigzag32(0); // legacy_request_id
+    w.write_bool(false); // legacy_transactions = None
+    w.write_var_u32(3); // item_use_on_entity
+    w.write_var_u32(0); // actions = empty
+    w.write_var_u64(entity_runtime_id);
+    w.write_zigzag32(action_type);
+    w.write_zigzag32(hotbar_slot);
+    w.write_u8(0); // hand = main_hand
+    write_item_v4(&mut w, held_network_id, held_count, held_stack_id);
+    w.write_vec3f(player_pos);
+    w.write_vec3f(click_pos);
+    wrap_packet(id::INVENTORY_TRANSACTION, w.as_slice())
+}
+
+/// Encode `respawn` (packet 45) with `state = 2` (client_ready_to_spawn).
+pub fn encode_respawn(position: [f32; 3], runtime_entity_id: u64) -> Vec<u8> {
+    let mut w = Writer::with_capacity(24);
+    w.write_vec3f(position);
+    w.write_u8(2); // client_ready_to_spawn
+    w.write_var_u64(runtime_entity_id);
+    wrap_packet(id::RESPAWN, w.as_slice())
+}
+
+fn nbt_net_str(w: &mut Writer, key: &str, val: &str) {
+    w.write_u8(8); // TAG_String
+    w.write_string(key);
+    w.write_string(val);
+}
+
+fn nbt_net_byte(w: &mut Writer, key: &str, val: u8) {
+    w.write_u8(1); // TAG_Byte
+    w.write_string(key);
+    w.write_u8(val);
+}
+
+fn nbt_net_int(w: &mut Writer, key: &str, val: i32) {
+    w.write_u8(3); // TAG_Int
+    w.write_string(key);
+    w.write_zigzag32(val);
+}
+
+fn write_sign_side_nbt(w: &mut Writer, side_name: &str, text: &str) {
+    w.write_u8(10); // TAG_Compound
+    w.write_string(side_name);
+    nbt_net_byte(w, "HideGlowOutline", 0);
+    nbt_net_byte(w, "IgnoreLighting", 0);
+    nbt_net_byte(w, "PersistFormatting", 1);
+    nbt_net_int(w, "SignTextColor", -16_777_216);
+    nbt_net_str(w, "Text", text);
+    nbt_net_str(w, "TextOwner", "");
+    w.write_u8(0); // TAG_End
+}
+
+/// Encode `block_entity_data` (packet 56) for Bedrock 1.26.60 Sign editing.
+pub fn encode_sign_block_entity_data(
+    x: i32,
+    y: i32,
+    z: i32,
+    lines: &[String; 4],
+    is_front: bool,
+) -> Vec<u8> {
+    let mut w = Writer::with_capacity(256);
+    w.write_zigzag32(x);
+    w.write_zigzag32(y);
+    w.write_zigzag32(z);
+    // Network NBT root compound
+    w.write_u8(10); // TAG_Compound
+    w.write_string("");
+    nbt_net_str(&mut w, "id", "Sign");
+    nbt_net_int(&mut w, "x", x);
+    nbt_net_int(&mut w, "y", y);
+    nbt_net_int(&mut w, "z", z);
+    nbt_net_byte(&mut w, "IsWaxed", 0);
+    let joined = lines.join("\n");
+    if is_front {
+        write_sign_side_nbt(&mut w, "FrontText", &joined);
+        write_sign_side_nbt(&mut w, "BackText", "");
+    } else {
+        write_sign_side_nbt(&mut w, "FrontText", "");
+        write_sign_side_nbt(&mut w, "BackText", &joined);
+    }
+    w.write_u8(0); // TAG_End root
+    wrap_packet(id::BLOCK_ENTITY_DATA, w.as_slice())
+}
+
+/// Encode a single `ItemStackRequest` body (without packet ID or requests array count),
+/// used BOTH inside `player_auth_input.item_stack_request` (when no container is open!)
+/// and wrapped inside `packet_item_stack_request` (when a container IS open).
+pub fn encode_single_item_stack_request(
     request_id: i32,
     is_swap: bool,
     count: u8,
@@ -249,27 +508,49 @@ pub fn encode_item_stack_move(
     dst_stack_id: i32,
 ) -> Vec<u8> {
     let mut w = Writer::with_capacity(64);
-    w.write_var_u32(1); // 1 request
     w.write_zigzag32(request_id);
     w.write_var_u32(1); // 1 action
     if is_swap {
-        w.write_u8(2); // type_id = swap
+        w.write_var_u32(2); // type_id = swap
+        w.write_u8(0); // legacy_type_id (1.26.60!)
     } else {
-        w.write_u8(0); // type_id = take
+        w.write_var_u32(0); // type_id = take
+        w.write_u8(0); // legacy_type_id (1.26.60!)
         w.write_u8(count.max(1));
     }
-    // source FullContainerName + slot + stack_id
+    // source StackRequestSlotInfo: FullContainerName + slot(u8) + stack_id(li32)
     w.write_u8(src_container_id);
     w.write_bool(false); // dynamic_container_id = None
     w.write_u8(src_slot);
-    w.write_zigzag32(src_stack_id);
-    // destination FullContainerName + slot + stack_id
+    w.write_i32_le(src_stack_id);
+    // destination StackRequestSlotInfo: FullContainerName + slot(u8) + stack_id(li32)
     w.write_u8(dst_container_id);
     w.write_bool(false);
     w.write_u8(dst_slot);
-    w.write_zigzag32(dst_stack_id);
+    w.write_i32_le(dst_stack_id);
     w.write_var_u32(0); // custom_names
     w.write_i32_le(0); // cause
+    w.into_bytes()
+}
+
+/// Encode `item_stack_request` packet (147) wrapping one `ItemStackRequest`.
+pub fn encode_item_stack_move(
+    request_id: i32,
+    is_swap: bool,
+    count: u8,
+    src_container_id: u8,
+    src_slot: u8,
+    src_stack_id: i32,
+    dst_container_id: u8,
+    dst_slot: u8,
+    dst_stack_id: i32,
+) -> Vec<u8> {
+    let single = encode_single_item_stack_request(
+        request_id, is_swap, count, src_container_id, src_slot, src_stack_id, dst_container_id, dst_slot, dst_stack_id,
+    );
+    let mut w = Writer::with_capacity(single.len() + 4);
+    w.write_var_u32(1); // 1 request
+    w.write_bytes(&single);
     wrap_packet(id::ITEM_STACK_REQUEST, w.as_slice())
 }
 
@@ -500,5 +781,424 @@ pub fn decode_player_skin(body: &[u8]) -> Option<DecodedSkinRecord> {
         height: h.max(0) as u32,
         rgba: data.to_vec(),
         is_persona,
+    })
+}
+
+// ========================================================================= //
+// Bedrock 1.26.60 World (LevelChunk / SubChunk), Inventory (ItemV4), Registry & Attributes
+// ========================================================================= //
+
+#[derive(Debug)]
+pub struct DecodedLevelChunk {
+    pub x: i32,
+    pub z: i32,
+    pub dimension: i32,
+    pub sub_chunk_count: u32,
+    pub highest_subchunk_count: Option<i32>,
+    pub cache_enabled: bool,
+    pub payload: Vec<u8>,
+}
+
+pub fn decode_level_chunk(body: &[u8]) -> Result<DecodedLevelChunk> {
+    let mut r = Reader::new(body);
+    let x = r.read_zigzag32()?;
+    let z = r.read_zigzag32()?;
+    let dimension = r.read_zigzag32()?;
+    let sub_chunk_count = r.read_var_u32()?;
+    let highest_subchunk_count = if r.read_bool()? {
+        Some(r.read_zigzag32()?)
+    } else {
+        None
+    };
+    let cache_enabled = r.read_bool()?;
+    let blob_cnt = r.read_var_u32()?.min(256);
+    for _ in 0..blob_cnt {
+        r.skip(8)?;
+    }
+    let payload = r.read_byte_array()?.to_vec();
+    Ok(DecodedLevelChunk {
+        x,
+        z,
+        dimension,
+        sub_chunk_count,
+        highest_subchunk_count,
+        cache_enabled,
+        payload,
+    })
+}
+
+#[derive(Debug)]
+pub struct DecodedSubChunkItem {
+    pub dx: i8,
+    pub dy: i8,
+    pub dz: i8,
+    pub result: u8,
+    pub payload: Vec<u8>,
+}
+
+#[derive(Debug)]
+pub struct DecodedSubChunkBatch {
+    pub dimension: i32,
+    pub origin: [i32; 3],
+    pub entries: Vec<DecodedSubChunkItem>,
+}
+
+fn skip_heightmap_option(r: &mut Reader<'_>) -> Result<()> {
+    let has_hm = r.read_bool()?;
+    if has_hm {
+        for _ in 0..16 {
+            let n = r.read_var_u32()?.min(64) as usize;
+            r.skip(n)?;
+        }
+    }
+    Ok(())
+}
+
+pub fn decode_subchunk(body: &[u8]) -> Result<DecodedSubChunkBatch> {
+    let mut r = Reader::new(body);
+    let _cache_enabled = r.read_bool()?;
+    let dimension = r.read_zigzag32()?;
+    let ox = r.read_i32_le()?;
+    let oy = r.read_i32_le()?;
+    let oz = r.read_i32_le()?;
+    let count = r.read_var_u32()?.min(128);
+    let mut entries = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        let dx = r.read_u8()? as i8;
+        let dy = r.read_u8()? as i8;
+        let dz = r.read_u8()? as i8;
+        let result = r.read_u8()?;
+        let payload = if r.read_bool()? {
+            r.read_byte_array()?.to_vec()
+        } else {
+            Vec::new()
+        };
+        let _hm_type = r.read_u8()?;
+        skip_heightmap_option(&mut r)?;
+        let _rhm_type = r.read_u8()?;
+        skip_heightmap_option(&mut r)?;
+        if r.read_bool()? {
+            r.skip(8)?; // optional blob_id
+        }
+        entries.push(DecodedSubChunkItem {
+            dx,
+            dy,
+            dz,
+            result,
+            payload,
+        });
+    }
+    Ok(DecodedSubChunkBatch {
+        dimension,
+        origin: [ox, oy, oz],
+        entries,
+    })
+}
+
+/// Skip a Bedrock Network-NBT value (varint string lengths, zigzag32 ints, zigzag64 longs).
+fn skip_network_nbt_payload(r: &mut Reader<'_>, tag: u8, depth: u8) -> Result<()> {
+    if depth > 32 {
+        anyhow::bail!("NBT depth limit");
+    }
+    match tag {
+        0 => Ok(()),
+        1 => r.skip(1),
+        2 => r.skip(2),
+        3 => {
+            let _ = r.read_zigzag32()?;
+            Ok(())
+        }
+        4 => {
+            let _ = r.read_zigzag64()?;
+            Ok(())
+        }
+        5 => r.skip(4),
+        6 => r.skip(8),
+        7 => {
+            let n = r.read_zigzag32()?.max(0) as usize;
+            r.skip(n)
+        }
+        8 => {
+            let n = r.read_var_u32()? as usize;
+            r.skip(n)
+        }
+        9 => {
+            let elem = r.read_u8()?;
+            let n = r.read_zigzag32()?.max(0) as usize;
+            for _ in 0..n {
+                skip_network_nbt_payload(r, elem, depth + 1)?;
+            }
+            Ok(())
+        }
+        10 => {
+            loop {
+                let t = r.read_u8()?;
+                if t == 0 {
+                    break;
+                }
+                let klen = r.read_var_u32()? as usize;
+                r.skip(klen)?;
+                skip_network_nbt_payload(r, t, depth + 1)?;
+            }
+            Ok(())
+        }
+        11 => {
+            let n = r.read_zigzag32()?.max(0) as usize;
+            for _ in 0..n {
+                let _ = r.read_zigzag32()?;
+            }
+            Ok(())
+        }
+        12 => {
+            let n = r.read_zigzag32()?.max(0) as usize;
+            for _ in 0..n {
+                let _ = r.read_zigzag64()?;
+            }
+            Ok(())
+        }
+        _ => anyhow::bail!("Unknown network NBT tag {}", tag),
+    }
+}
+
+fn skip_network_nbt_root(r: &mut Reader<'_>) -> Result<()> {
+    let tag = r.read_u8()?;
+    if tag == 0 {
+        return Ok(());
+    }
+    let nlen = r.read_var_u32()? as usize;
+    r.skip(nlen)?;
+    skip_network_nbt_payload(r, tag, 0)
+}
+
+pub fn decode_item_registry(body: &[u8]) -> std::collections::HashMap<i32, String> {
+    let mut map = std::collections::HashMap::new();
+    let mut r = Reader::new(body);
+    let Ok(count) = r.read_var_u32() else { return map };
+    for _ in 0..count.min(16_384) {
+        let Ok(name) = r.read_string() else { break };
+        let Ok(rid) = r.read_i16_le() else { break };
+        let Ok(_comp) = r.read_bool() else { break };
+        let Ok(_ver) = r.read_zigzag32() else { break };
+        if skip_network_nbt_root(&mut r).is_err() {
+            break;
+        }
+        let clean = name.strip_prefix("minecraft:").unwrap_or(&name).to_string();
+        map.insert(rid as i32, clean);
+    }
+    map
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DecodedItem {
+    pub network_id: i32,
+    pub count: i32,
+    pub metadata: u32,
+    pub stack_id: i32,
+    pub display_name: String,
+    pub lore: Vec<String>,
+    pub damage: i32,
+}
+
+#[derive(Default)]
+struct LnbtMeta {
+    display_name: String,
+    lore: Vec<String>,
+    damage: i32,
+}
+
+fn read_lnbt_str(r: &mut Reader<'_>) -> Result<String> {
+    let len = r.read_u16_le()? as usize;
+    let b = r.read_bytes(len)?;
+    Ok(String::from_utf8_lossy(b).to_string())
+}
+
+fn walk_lnbt_payload(r: &mut Reader<'_>, tag: u8, key: &str, in_display: bool, out: &mut LnbtMeta, depth: u8) -> Result<()> {
+    if depth > 24 {
+        anyhow::bail!("lnbt depth");
+    }
+    match tag {
+        0 => Ok(()),
+        1 => r.skip(1),
+        2 => r.skip(2),
+        3 => {
+            let v = r.read_i32_le()?;
+            if key == "Damage" && out.damage == 0 {
+                out.damage = v;
+            }
+            Ok(())
+        }
+        4 => r.skip(8),
+        5 => r.skip(4),
+        6 => r.skip(8),
+        7 => {
+            let n = r.read_i32_le()?.max(0) as usize;
+            r.skip(n)
+        }
+        8 => {
+            let s = read_lnbt_str(r)?;
+            if in_display && key == "Name" {
+                out.display_name = s;
+            }
+            Ok(())
+        }
+        9 => {
+            let elem = r.read_u8()?;
+            let n = r.read_i32_le()?.max(0) as usize;
+            for _ in 0..n {
+                if in_display && key == "Lore" && elem == 8 {
+                    if let Ok(line) = read_lnbt_str(r) {
+                        out.lore.push(line);
+                    }
+                } else {
+                    walk_lnbt_payload(r, elem, "", in_display, out, depth + 1)?;
+                }
+            }
+            Ok(())
+        }
+        10 => {
+            let child_disp = in_display || key == "display";
+            loop {
+                let t = r.read_u8()?;
+                if t == 0 {
+                    break;
+                }
+                let k = read_lnbt_str(r)?;
+                walk_lnbt_payload(r, t, &k, child_disp, out, depth + 1)?;
+            }
+            Ok(())
+        }
+        11 => {
+            let n = r.read_i32_le()?.max(0) as usize;
+            r.skip(n * 4)
+        }
+        12 => {
+            let n = r.read_i32_le()?.max(0) as usize;
+            r.skip(n * 8)
+        }
+        _ => anyhow::bail!("Unknown lnbt tag {}", tag),
+    }
+}
+
+fn parse_item_extra_lnbt(extra: &[u8]) -> LnbtMeta {
+    let mut out = LnbtMeta::default();
+    if extra.len() < 4 {
+        return out;
+    }
+    let mut r = Reader::new(extra);
+    let Ok(has_nbt) = r.read_u16_le() else { return out };
+    if has_nbt == 0xFFFF {
+        let Ok(_ver) = r.read_u8() else { return out };
+        let Ok(root_tag) = r.read_u8() else { return out };
+        if root_tag == 10 {
+            let _ = read_lnbt_str(&mut r);
+            let _ = walk_lnbt_payload(&mut r, 10, "", false, &mut out, 0);
+        }
+    }
+    out
+}
+
+pub fn decode_item_v4(r: &mut Reader<'_>) -> Result<DecodedItem> {
+    let network_id = r.read_i16_le()? as i32;
+    let count = r.read_u16_le()? as i32;
+    let metadata = r.read_var_u32()?;
+    let has_stack_id = r.read_bool()?;
+    let stack_id = if has_stack_id { r.read_zigzag32()? } else { 0 };
+    let _block_rid = r.read_var_u32()?;
+    let extra = r.read_byte_array()?;
+    let meta = if network_id != 0 && !extra.is_empty() {
+        parse_item_extra_lnbt(extra)
+    } else {
+        LnbtMeta::default()
+    };
+    Ok(DecodedItem {
+        network_id,
+        count,
+        metadata,
+        stack_id,
+        display_name: meta.display_name,
+        lore: meta.lore,
+        damage: meta.damage,
+    })
+}
+
+pub fn decode_inventory_content(body: &[u8]) -> Result<(i32, Vec<DecodedItem>)> {
+    let mut r = Reader::new(body);
+    let window_id = r.read_var_u32()? as i32;
+    let count = r.read_var_u32()?.min(256);
+    let mut items = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        items.push(decode_item_v4(&mut r)?);
+    }
+    Ok((window_id, items))
+}
+
+pub fn decode_inventory_slot(body: &[u8]) -> Result<(i32, u32, DecodedItem)> {
+    let mut r = Reader::new(body);
+    let window_id = r.read_var_u32()? as i32;
+    let slot = r.read_var_u32()?;
+    // option<FullContainerName>
+    if r.read_bool()? {
+        let _cid = r.read_u8()?;
+        if r.read_bool()? {
+            r.skip(4)?; // dynamic_container_id
+        }
+    }
+    // option<ItemV4> storage_item
+    if r.read_bool()? {
+        let _ = decode_item_v4(&mut r)?;
+    }
+    let item = decode_item_v4(&mut r)?;
+    Ok((window_id, slot, item))
+}
+
+pub fn decode_update_attributes(body: &[u8]) -> Result<(u64, Vec<(String, f32, f32)>)> {
+    let mut r = Reader::new(body);
+    let rid = r.read_var_u64()?;
+    let cnt = r.read_var_u32()?.min(64);
+    let mut out = Vec::with_capacity(cnt as usize);
+    for _ in 0..cnt {
+        let _min = r.read_f32_le()?;
+        let max = r.read_f32_le()?;
+        let current = r.read_f32_le()?;
+        let _dmin = r.read_f32_le()?;
+        let _dmax = r.read_f32_le()?;
+        let _def = r.read_f32_le()?;
+        let name = r.read_string()?;
+        let mod_cnt = r.read_var_u32()?.min(32);
+        for _ in 0..mod_cnt {
+            let _ = r.read_string()?;
+            let _ = r.read_string()?;
+            r.skip(13)?; // amount(f32)+op(i32)+operand(i32)+serializable(bool)
+        }
+        out.push((name, current, max));
+    }
+    Ok((rid, out))
+}
+
+#[derive(Debug)]
+pub struct DecodedMoveDelta {
+    pub runtime_id: u64,
+    pub x: Option<f32>,
+    pub y: Option<f32>,
+    pub z: Option<f32>,
+    pub yaw: Option<f32>,
+}
+
+pub fn decode_move_entity_delta(body: &[u8]) -> Result<DecodedMoveDelta> {
+    let mut r = Reader::new(body);
+    let runtime_id = r.read_var_u64()?;
+    let x = if r.read_bool()? { Some(r.read_f32_le()?) } else { None };
+    let y = if r.read_bool()? { Some(r.read_f32_le()?) } else { None };
+    let z = if r.read_bool()? { Some(r.read_f32_le()?) } else { None };
+    let _rx = if r.read_bool()? { Some(r.read_u8()?) } else { None };
+    let ry = if r.read_bool()? { Some(r.read_u8()?) } else { None };
+    let _rz = if r.read_bool()? { Some(r.read_u8()?) } else { None };
+    let yaw = ry.map(|b| (b as f32) * (360.0 / 256.0));
+    Ok(DecodedMoveDelta {
+        runtime_id,
+        x,
+        y,
+        z,
+        yaw,
     })
 }

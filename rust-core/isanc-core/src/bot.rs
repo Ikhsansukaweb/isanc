@@ -141,14 +141,17 @@ pub struct BotStats {
 
 pub enum BotCmd {
     Disconnect,
+    Remove,
     Reconnect,
     Chat(String),
     Move { x: f64, z: f64, duration_ms: u64 },
+    MoveHold { direction: String, active: bool },
     Jump,
     Look { yaw: Option<f32>, pitch: Option<f32>, dyaw: f32, dpitch: f32 },
     Goto { x: f64, y: f64, z: f64 },
     SelectHotbar(u8),
     SwapSlots { src_zone: String, src_slot: u8, dst_zone: String, dst_slot: u8 },
+    OpenContainer(Option<(i32, i32, i32)>),
     ContainerClick(u8),
     ContainerClose,
     SignSubmit { lines: [String; 4] },
@@ -227,9 +230,29 @@ pub struct BotState {
 
     pub goto_target: Option<(f64, f64, f64)>,
     pub manual_move: Option<(f64, f64, i64)>,
+    pub hold_forward: bool,
+    pub hold_back: bool,
+    pub hold_left: bool,
+    pub hold_right: bool,
+    pub hold_sneak: bool,
+    pub vel_y: f64,
     pub want_jump: bool,
+    pub pending_handled_teleport: bool,
+    pub pending_stack_req: Option<Vec<u8>>,
+    pub break_task: Option<ActiveBreak>,
+    pub eat_finish_at_ms: i64,
+    pub eat_slot: u8,
+    pub last_auto_eat_ms: i64,
     pub item_names: HashMap<i32, String>,
     pub next_stack_req_id: i32,
+}
+
+#[derive(Debug, Clone)]
+pub struct ActiveBreak {
+    pub pos: [i32; 3],
+    pub face: i32,
+    pub phase: u8, // 0=start, 1=continue, 2=predict_sent
+    pub finish_at_ms: i64,
 }
 
 impl BotState {
@@ -292,7 +315,19 @@ impl BotState {
             packet_logs: VecDeque::with_capacity(140),
             goto_target: None,
             manual_move: None,
+            hold_forward: false,
+            hold_back: false,
+            hold_left: false,
+            hold_right: false,
+            hold_sneak: false,
+            vel_y: 0.0,
             want_jump: false,
+            pending_handled_teleport: false,
+            pending_stack_req: None,
+            break_task: None,
+            eat_finish_at_ms: 0,
+            eat_slot: 0,
+            last_auto_eat_ms: 0,
             item_names: HashMap::new(),
             next_stack_req_id: 1,
         }
@@ -743,42 +778,76 @@ async fn bot_actor_loop(
         )
         .await;
 
-        let (want_reconnect, delay_ms) = {
+        let (want_reconnect, stay_offline, delay_ms) = {
             let mut st = state.lock().unwrap();
             match run_res {
-                Ok(true) => {
-                    // Explicit user disconnect
-                    st.status = "disconnected".into();
-                    (false, 0)
+                Ok(2) => {
+                    // Explicit Remove -> exit actor loop completely
+                    st.status = "offline".into();
+                    (false, false, 0)
                 }
-                Ok(false) => {
-                    st.status = "disconnected".into();
-                    (st.auto_reconnect, st.pacing.reconnect_delay_ms.max(2000) as u64)
+                Ok(1) => {
+                    // Explicit user Disconnect -> stay in bot list as "offline" until Reconnect!
+                    st.status = "offline".into();
+                    st.ping_ms = -1;
+                    st.error.clear();
+                    st.kick_reason.clear();
+                    st.msa_code = None;
+                    st.push_chat(true, "System", "Bot offline (terputus manual). Klik Connect untuk menyambung ulang.", vec![]);
+                    (false, true, 0)
+                }
+                Ok(_) => {
+                    st.status = "offline".into();
+                    st.ping_ms = -1;
+                    (st.auto_reconnect, !st.auto_reconnect, st.pacing.reconnect_delay_ms.max(2000) as u64)
                 }
                 Err(e) => {
                     let msg = e.to_string();
                     st.error = msg.clone();
                     st.status = "error".into();
+                    st.ping_ms = -1;
                     st.push_chat(true, "Error", &format!("Koneksi gagal/putus: {}", msg), vec![]);
-                    (st.auto_reconnect, st.pacing.reconnect_delay_ms.max(3000) as u64)
+                    (st.auto_reconnect, !st.auto_reconnect, st.pacing.reconnect_delay_ms.max(3000) as u64)
                 }
             }
         };
 
         if !want_reconnect {
-            break;
+            if !stay_offline {
+                break;
+            }
+            // Wait quietly in "offline" state until user clicks Connect/Reconnect or Remove
+            let mut should_exit = false;
+            loop {
+                match cmd_rx.recv().await {
+                    None | Some(BotCmd::Remove) => {
+                        should_exit = true;
+                        break;
+                    }
+                    Some(BotCmd::Reconnect) => {
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            if should_exit {
+                break;
+            }
+            continue;
         }
 
-        // Wait for reconnect delay or explicit Disconnect/Reconnect command
+        // Wait for reconnect delay or explicit Disconnect/Remove/Reconnect command
         let sleep = tokio::time::sleep(std::time::Duration::from_millis(delay_ms));
         tokio::pin!(sleep);
         let mut stop_now = false;
+        let mut go_offline = false;
         loop {
             tokio::select! {
                 _ = &mut sleep => break,
                 cmd = cmd_rx.recv() => {
                     match cmd {
-                        None | Some(BotCmd::Disconnect) => { stop_now = true; break; }
+                        None | Some(BotCmd::Remove) => { stop_now = true; break; }
+                        Some(BotCmd::Disconnect) => { go_offline = true; break; }
                         Some(BotCmd::Reconnect) => break,
                         _ => {}
                     }
@@ -788,10 +857,29 @@ async fn bot_actor_loop(
         if stop_now {
             break;
         }
+        if go_offline {
+            {
+                let mut st = state.lock().unwrap();
+                st.status = "offline".into();
+                st.ping_ms = -1;
+            }
+            let mut should_exit = false;
+            loop {
+                match cmd_rx.recv().await {
+                    None | Some(BotCmd::Remove) => { should_exit = true; break; }
+                    Some(BotCmd::Reconnect) => break,
+                    _ => {}
+                }
+            }
+            if should_exit {
+                break;
+            }
+        }
     }
 }
 
-/// Runs one connection session. Returns `Ok(true)` if user requested explicit Disconnect.
+/// Runs one connection session.
+/// Returns `Ok(0)` on server disconnect, `Ok(1)` on explicit Disconnect (stay offline), `Ok(2)` on Remove.
 async fn run_single_session(
     state: &Arc<Mutex<BotState>>,
     cmd_rx: &mut mpsc::UnboundedReceiver<BotCmd>,
@@ -801,7 +889,7 @@ async fn run_single_session(
     notifier: &Arc<Notifier>,
     auth_cache_dir: &PathBuf,
     own_bots_fn: &Arc<dyn Fn() -> Vec<String> + Send + Sync>,
-) -> Result<bool> {
+) -> Result<u8> {
     // 1. Resolve host
     let addr: SocketAddr = lookup_host((cfg.host.as_str(), cfg.port))
         .await?
@@ -937,7 +1025,7 @@ async fn run_single_session(
                     Some(f) => f,
                     None => {
                         transport.close().await;
-                        return Ok(false);
+                        return Ok(0);
                     }
                 };
                 let pkts = match codec.decode_frame(&frame) {
@@ -1042,7 +1130,7 @@ async fn run_single_session(
                                 st.push_chat(true, "Disconnect", &msg, vec![]);
                             }
                             transport.close().await;
-                            return Ok(false);
+                            return Ok(0);
                         }
                         id::TEXT => {
                             if let Ok(txt) = packets::decode_text(body) {
@@ -1087,6 +1175,10 @@ async fn run_single_session(
                                     st.pitch = mp.pitch;
                                     st.yaw = mp.yaw;
                                     st.on_ground = mp.on_ground;
+                                    st.vel_y = 0.0;
+                                    if mp.mode == 2 {
+                                        st.pending_handled_teleport = true;
+                                    }
                                 } else if let Some(pl) = st.players.get_mut(&mp.runtime_id) {
                                     pl.x = mp.position[0] as f64;
                                     pl.y = mp.position[1] as f64;
@@ -1164,75 +1256,146 @@ async fn run_single_session(
                             let mut br = Reader::new(body);
                             if let (Ok(x), Ok(y), Ok(z), Ok(rid)) = (
                                 br.read_zigzag32(),
-                                br.read_var_u32(),
+                                br.read_zigzag32(),
                                 br.read_zigzag32(),
                                 br.read_var_u32(),
                             ) {
-                                state.lock().unwrap().world.set_block(x, y as i32, z, rid);
+                                state.lock().unwrap().world.set_block(x, y, z, rid);
                             }
                         }
-                        id::LEVEL_CHUNK => {
-                            let mut br = Reader::new(body);
-                            if let (Ok(cx), Ok(cz), Ok(dim)) = (
-                                br.read_zigzag32(),
-                                br.read_zigzag32(),
-                                br.read_zigzag32(),
-                            ) {
-                                if let Ok(sc_count) = br.read_var_u32() {
-                                    if sc_count < 32 {
-                                        let cache_en = br.read_bool().unwrap_or(false);
-                                        if !cache_en {
-                                            if let Ok(payload) = br.read_byte_array() {
-                                                state.lock().unwrap().world.ingest_level_chunk(
-                                                    cx,
-                                                    cz,
-                                                    dim,
-                                                    sc_count as i32,
-                                                    payload,
-                                                );
-                                            }
+                        id::ITEM_REGISTRY => {
+                            let reg = packets::decode_item_registry(body);
+                            if !reg.is_empty() {
+                                let cnt = reg.len();
+                                let mut st = state.lock().unwrap();
+                                st.item_names.extend(reg);
+                                st.push_packet("in", "item_registry", format!("{} items", cnt));
+                            }
+                        }
+                        id::INVENTORY_CONTENT => {
+                            if let Ok((wid, items)) = packets::decode_inventory_content(body) {
+                                let mut st = state.lock().unwrap();
+                                let mapped: Vec<InvSlot> = items
+                                    .iter()
+                                    .map(|it| decoded_item_to_slot(it, &st.item_names))
+                                    .collect();
+                                match wid {
+                                    0 => {
+                                        let mut inv = mapped;
+                                        inv.resize(36, InvSlot { empty: true, ..Default::default() });
+                                        st.inventory = inv;
+                                    }
+                                    120 => {
+                                        let mut arm = mapped;
+                                        arm.resize(4, InvSlot { empty: true, ..Default::default() });
+                                        st.armor = arm;
+                                    }
+                                    119 => {
+                                        st.offhand = mapped
+                                            .into_iter()
+                                            .next()
+                                            .unwrap_or(InvSlot { empty: true, ..Default::default() });
+                                    }
+                                    w if w > 0 && w < 100 => {
+                                        st.container_open = true;
+                                        st.container_window_id = w as i8;
+                                        st.container_slots = mapped;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        id::INVENTORY_SLOT => {
+                            if let Ok((wid, slot_idx, item)) = packets::decode_inventory_slot(body) {
+                                let mut st = state.lock().unwrap();
+                                let inv_slot = decoded_item_to_slot(&item, &st.item_names);
+                                let idx = slot_idx as usize;
+                                match wid {
+                                    0 => {
+                                        if idx < st.inventory.len() {
+                                            st.inventory[idx] = inv_slot;
                                         }
-                                    } else {
-                                        // Request subchunks cleanly when server sends subchunk-request marker (-2 / 0xFFFFFFFE)
-                                        let offsets: Vec<[i8; 3]> = (-4..16).map(|sy| [0i8, sy as i8, 0i8]).collect();
-                                        replies.push(packets::encode_subchunk_request(dim, [cx, 0, cz], &offsets));
+                                    }
+                                    120 => {
+                                        if idx < st.armor.len() {
+                                            st.armor[idx] = inv_slot;
+                                        }
+                                    }
+                                    119 => {
+                                        st.offhand = inv_slot;
+                                    }
+                                    w if w > 0 && w < 100 => {
+                                        if idx >= st.container_slots.len() && idx < 128 {
+                                            st.container_slots.resize(idx + 1, InvSlot { empty: true, ..Default::default() });
+                                        }
+                                        if idx < st.container_slots.len() {
+                                            st.container_slots[idx] = inv_slot;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        id::PLAYER_HOTBAR => {
+                            let mut br = Reader::new(body);
+                            if let Ok(sl) = br.read_var_u32() {
+                                state.lock().unwrap().selected_hotbar_slot = (sl as u8).min(8);
+                            }
+                        }
+                        id::UPDATE_ATTRIBUTES => {
+                            if let Ok((rid, attrs)) = packets::decode_update_attributes(body) {
+                                let mut st = state.lock().unwrap();
+                                if rid == st.runtime_entity_id {
+                                    for (name, cur, _max) in attrs {
+                                        if name == "minecraft:health" {
+                                            st.health = cur as f64;
+                                        } else if name == "minecraft:player.hunger" {
+                                            st.food = cur as f64;
+                                        }
                                     }
                                 }
                             }
                         }
-                        id::SUBCHUNK => {
-                            let mut br = Reader::new(body);
-                            let cache_en = br.read_bool().unwrap_or(false);
-                            if let (Ok(_dim), Ok(ox), Ok(oy), Ok(oz), Ok(cnt)) = (
-                                br.read_zigzag32(),
-                                br.read_zigzag32(),
-                                br.read_zigzag32(),
-                                br.read_zigzag32(),
-                                br.read_u32_le(),
-                            ) {
+                        id::MOVE_ENTITY_DELTA => {
+                            if let Ok(md) = packets::decode_move_entity_delta(body) {
                                 let mut st = state.lock().unwrap();
-                                for _ in 0..cnt.min(64) {
-                                    let (Ok(dx), Ok(dy), Ok(dz), Ok(res)) = (
-                                        br.read_u8(),
-                                        br.read_u8(),
-                                        br.read_u8(),
-                                        br.read_u8(),
-                                    ) else { break };
-                                    let payload = br.read_byte_array().unwrap_or(&[]);
-                                    let _hm_type = br.read_u8().ok();
-                                    if _hm_type == Some(1) {
-                                        let _ = br.skip(256);
-                                    }
-                                    let _ = br.read_u8(); // render heightmap type
-                                    if cache_en {
-                                        let _ = br.read_u64_le();
-                                    }
-                                    if res == 1 && !payload.is_empty() {
+                                if let Some(pl) = st.players.get_mut(&md.runtime_id) {
+                                    if let Some(x) = md.x { pl.x = x as f64; }
+                                    if let Some(y) = md.y { pl.y = y as f64; }
+                                    if let Some(z) = md.z { pl.z = z as f64; }
+                                    if let Some(yaw) = md.yaw { pl.yaw = yaw; }
+                                }
+                            }
+                        }
+                        id::LEVEL_CHUNK => {
+                            if let Ok(lc) = packets::decode_level_chunk(body) {
+                                if lc.sub_chunk_count == 0xFFFFFFFE || lc.sub_chunk_count == 0xFFFFFFFF {
+                                    // Server uses SubChunk request mode — request full vertical column
+                                    let min_sy: i8 = if lc.dimension == 0 { -4 } else { 0 };
+                                    let max_sy: i8 = lc.highest_subchunk_count.unwrap_or(16).clamp(8, 24) as i8;
+                                    let offsets: Vec<[i8; 3]> = (min_sy..max_sy).map(|sy| [0i8, sy, 0i8]).collect();
+                                    replies.push(packets::encode_subchunk_request(lc.dimension, [lc.x, 0, lc.z], &offsets));
+                                } else if !lc.cache_enabled && lc.sub_chunk_count > 0 && lc.sub_chunk_count < 32 && !lc.payload.is_empty() {
+                                    state.lock().unwrap().world.ingest_level_chunk(
+                                        lc.x,
+                                        lc.z,
+                                        lc.dimension,
+                                        lc.sub_chunk_count as i32,
+                                        &lc.payload,
+                                    );
+                                }
+                            }
+                        }
+                        id::SUBCHUNK => {
+                            if let Ok(batch) = packets::decode_subchunk(body) {
+                                let mut st = state.lock().unwrap();
+                                for e in batch.entries {
+                                    if e.result == 1 && !e.payload.is_empty() {
                                         st.world.ingest_subchunk(
-                                            ox + (dx as i8 as i32),
-                                            oy + (dy as i8 as i32),
-                                            oz + (dz as i8 as i32),
-                                            payload,
+                                            batch.origin[0] + e.dx as i32,
+                                            batch.origin[1] + e.dy as i32,
+                                            batch.origin[2] + e.dz as i32,
+                                            &e.payload,
                                         );
                                     }
                                 }
@@ -1271,7 +1434,7 @@ async fn run_single_session(
                             let mut br = Reader::new(body);
                             if let (Ok(x), Ok(y), Ok(z), Ok(is_front)) = (
                                 br.read_zigzag32(),
-                                br.read_var_u32(),
+                                br.read_zigzag32(),
                                 br.read_zigzag32(),
                                 br.read_bool(),
                             ) {
@@ -1282,7 +1445,7 @@ async fn run_single_session(
                                     input_line: 0,
                                     opened_at: Utc::now().timestamp_millis(),
                                     x,
-                                    y: y as i32,
+                                    y,
                                     z,
                                     lines: Default::default(),
                                 };
@@ -1313,6 +1476,38 @@ async fn run_single_session(
                                 state.lock().unwrap().health = hp as f64;
                             }
                         }
+                        id::RESPAWN => {
+                            let mut br = Reader::new(body);
+                            if let (Ok(pos), Ok(_st_u8), Ok(rid)) = (br.read_vec3f(), br.read_u8(), br.read_var_u64()) {
+                                let use_rid = {
+                                    let mut st = state.lock().unwrap();
+                                    if rid != 0 { st.runtime_entity_id = rid; }
+                                    st.pos_x = pos[0] as f64;
+                                    st.pos_y = pos[1] as f64;
+                                    st.pos_z = pos[2] as f64;
+                                    st.health = 20.0;
+                                    st.pending_handled_teleport = true;
+                                    st.push_chat(true, "Respawn", "Respawn server selesai, darah kembali 20.", vec![]);
+                                    st.runtime_entity_id
+                                };
+                                replies.push(packets::encode_respawn(pos, use_rid));
+                                replies.push(packets::encode_player_action(use_rid, 7, [0, 0, 0], 0));
+                            }
+                        }
+                        id::ITEM_STACK_RESPONSE => {
+                            let mut br = Reader::new(body);
+                            if let Ok(cnt) = br.read_var_u32() {
+                                if cnt > 0 {
+                                    let st_u8 = br.read_u8().unwrap_or(1);
+                                    let req_id = br.read_zigzag32().unwrap_or(0);
+                                    state.lock().unwrap().push_packet(
+                                        "in",
+                                        "item_stack_response",
+                                        format!("req={} status={}", req_id, if st_u8 == 0 { "ok" } else { "error" }),
+                                    );
+                                }
+                            }
+                        }
                         id::NETWORK_STACK_LATENCY => {
                             let mut br = Reader::new(body);
                             if let (Ok(ts), Ok(needs_resp)) = (br.read_u64_le(), br.read_u8()) {
@@ -1338,17 +1533,21 @@ async fn run_single_session(
             cmd = cmd_rx.recv() => {
                 let Some(c) = cmd else {
                     transport.close().await;
-                    return Ok(true);
+                    return Ok(2);
                 };
                 let mut outgoing: Vec<Vec<u8>> = Vec::new();
                 match c {
                     BotCmd::Disconnect => {
                         transport.close().await;
-                        return Ok(true);
+                        return Ok(1);
+                    }
+                    BotCmd::Remove => {
+                        transport.close().await;
+                        return Ok(2);
                     }
                     BotCmd::Reconnect => {
                         transport.close().await;
-                        return Ok(false);
+                        return Ok(0);
                     }
                     BotCmd::Chat(msg) => {
                         let m = msg.trim().to_string();
@@ -1366,6 +1565,26 @@ async fn run_single_session(
                         let until = Utc::now().timestamp_millis() + duration_ms.clamp(50, 5000) as i64;
                         state.lock().unwrap().manual_move = Some((x, z, until));
                     }
+                    BotCmd::MoveHold { direction, active } => {
+                        let mut st = state.lock().unwrap();
+                        match direction.as_str() {
+                            "forward" => st.hold_forward = active,
+                            "back" | "backward" => st.hold_back = active,
+                            "left" => st.hold_left = active,
+                            "right" => st.hold_right = active,
+                            "sneak" => st.hold_sneak = active,
+                            "stop" => {
+                                st.hold_forward = false;
+                                st.hold_back = false;
+                                st.hold_left = false;
+                                st.hold_right = false;
+                                st.hold_sneak = false;
+                                st.manual_move = None;
+                                st.goto_target = None;
+                            }
+                            _ => {}
+                        }
+                    }
                     BotCmd::Jump => {
                         state.lock().unwrap().want_jump = true;
                     }
@@ -1381,8 +1600,19 @@ async fn run_single_session(
                     }
                     BotCmd::SelectHotbar(slot) => {
                         let sl = slot.min(8);
-                        state.lock().unwrap().selected_hotbar_slot = sl;
+                        let (rid, nid, cnt, sid) = {
+                            let mut st = state.lock().unwrap();
+                            st.selected_hotbar_slot = sl;
+                            let it = st.inventory.get(sl as usize);
+                            match it {
+                                Some(s) if !s.empty => (st.runtime_entity_id, s.network_id, s.count.max(1) as u16, s.stack_id),
+                                _ => (st.runtime_entity_id, 0, 0, 0),
+                            }
+                        };
                         outgoing.push(packets::encode_player_hotbar(sl as u32));
+                        if rid != 0 {
+                            outgoing.push(packets::encode_mob_equipment(rid, sl, nid, cnt, sid));
+                        }
                     }
                     BotCmd::SwapSlots { src_zone, src_slot, dst_zone, dst_slot } => {
                         let mut st = state.lock().unwrap();
@@ -1390,26 +1620,76 @@ async fn run_single_session(
                         let (dst_cid, dst_sid, dst_empty) = resolve_zone_dst(&st, &dst_zone, dst_slot);
                         let req_id = st.next_stack_req_id;
                         st.next_stack_req_id += 2;
-                        outgoing.push(packets::encode_item_stack_move(
-                            req_id,
-                            !dst_empty,
-                            src_cnt.max(1) as u8,
-                            src_cid,
-                            src_slot,
-                            src_sid,
-                            dst_cid,
-                            dst_slot,
-                            dst_sid,
-                        ));
+                        if st.container_open {
+                            outgoing.push(packets::encode_item_stack_move(
+                                req_id,
+                                !dst_empty,
+                                src_cnt.clamp(1, 64) as u8,
+                                src_cid,
+                                src_slot,
+                                src_sid,
+                                dst_cid,
+                                dst_slot,
+                                dst_sid,
+                            ));
+                        } else {
+                            // GeyserMC requires player-inventory moves/swaps inside player_auth_input!
+                            st.pending_stack_req = Some(packets::encode_single_item_stack_request(
+                                req_id,
+                                !dst_empty,
+                                src_cnt.clamp(1, 64) as u8,
+                                src_cid,
+                                src_slot,
+                                src_sid,
+                                dst_cid,
+                                dst_slot,
+                                dst_sid,
+                            ));
+                        }
                         // Optimistically swap in local snapshot for crisp UI feedback
                         swap_local_slots(&mut st, &src_zone, src_slot, &dst_zone, dst_slot);
+                    }
+                    BotCmd::OpenContainer(coords_opt) => {
+                        let st = state.lock().unwrap();
+                        let target = coords_opt.or_else(|| raycast_solid_block(&st, 5.5).map(|(b, _)| b));
+                        if let Some((bx, by, bz)) = target {
+                            let (sl, nid, cnt, sid) = held_item_info(&st);
+                            let block_rid = st.world.get_runtime_id(bx, by, bz).unwrap_or(0);
+                            outgoing.push(packets::encode_inventory_transaction_use_item(
+                                0, // click_block
+                                [bx, by, bz],
+                                1, // top face
+                                sl as i32,
+                                nid,
+                                cnt,
+                                sid,
+                                [st.pos_x as f32, st.pos_y as f32, st.pos_z as f32],
+                                [0.5, 0.5, 0.5],
+                                block_rid,
+                            ));
+                            if st.runtime_entity_id != 0 {
+                                outgoing.push(packets::encode_animate_swing(st.runtime_entity_id));
+                            }
+                        }
                     }
                     BotCmd::ContainerClick(slot) => {
                         let mut st = state.lock().unwrap();
                         let req_id = st.next_stack_req_id;
                         st.next_stack_req_id += 2;
-                        let sid = st.container_slots.get(slot as usize).map(|s| s.stack_id).unwrap_or(0);
-                        outgoing.push(packets::encode_item_stack_move(req_id, false, 64, 7, slot, sid, 59, 0, 0));
+                        let (sid, cnt) = st
+                            .container_slots
+                            .get(slot as usize)
+                            .map(|s| (s.stack_id, if s.empty { 1u8 } else { s.count.clamp(1, 64) as u8 }))
+                            .unwrap_or((0, 1));
+                        // Target an empty slot in hotbar_and_inventory (12) so both fake GUI menus & real chests work!
+                        let mut dst_slot = st.selected_hotbar_slot.min(8);
+                        if st.inventory.get(dst_slot as usize).map(|s| !s.empty).unwrap_or(false) {
+                            if let Some(empty_i) = st.inventory.iter().position(|s| s.empty) {
+                                dst_slot = empty_i as u8;
+                            }
+                        }
+                        let dst_sid = st.inventory.get(dst_slot as usize).map(|s| s.stack_id).unwrap_or(0);
+                        outgoing.push(packets::encode_item_stack_move(req_id, false, cnt, 7, slot, sid, 12, dst_slot, dst_sid));
                     }
                     BotCmd::ContainerClose => {
                         let wid = {
@@ -1420,10 +1700,14 @@ async fn run_single_session(
                         outgoing.push(packets::encode_container_close(wid));
                     }
                     BotCmd::SignSubmit { lines } => {
-                        let mut st = state.lock().unwrap();
-                        st.sign_editor.lines = lines.clone();
-                        st.sign_editor.open = false;
-                        st.push_chat(true, "Sign", &format!("Sign dikirim: {}", lines.join(" | ")), vec![]);
+                        let (sx, sy, sz, is_front) = {
+                            let mut st = state.lock().unwrap();
+                            st.sign_editor.lines = lines.clone();
+                            st.sign_editor.open = false;
+                            st.push_chat(true, "Sign", &format!("Sign dikirim: {}", lines.join(" | ")), vec![]);
+                            (st.sign_editor.x, st.sign_editor.y, st.sign_editor.z, st.sign_editor.is_front)
+                        };
+                        outgoing.push(packets::encode_sign_block_entity_data(sx, sy, sz, &lines, is_front));
                     }
                     BotCmd::SignCancel => {
                         state.lock().unwrap().sign_editor.open = false;
@@ -1446,12 +1730,129 @@ async fn run_single_session(
                         }
                     }
                     BotCmd::BreakBlock(x, y, z) => {
-                        state.lock().unwrap().world.set_block(x, y, z, crate::world::PALETTE.air_runtime_id);
+                        let mut st = state.lock().unwrap();
+                        let rid = st.runtime_entity_id;
+                        if rid != 0 {
+                            outgoing.push(packets::encode_animate_swing(rid));
+                        }
+                        st.break_task = Some(ActiveBreak {
+                            pos: [x, y, z],
+                            face: 1,
+                            phase: 0,
+                            finish_at_ms: Utc::now().timestamp_millis() + 650,
+                        });
                     }
                     BotCmd::Respawn => {
-                        outgoing.push(packets::encode_command_request("/spawn"));
+                        let (rid, pos, hp) = {
+                            let st = state.lock().unwrap();
+                            (st.runtime_entity_id, [st.pos_x as f32, st.pos_y as f32, st.pos_z as f32], st.health)
+                        };
+                        if rid != 0 && hp <= 0.0 {
+                            outgoing.push(packets::encode_respawn(pos, rid));
+                            outgoing.push(packets::encode_player_action(rid, 7, [0, 0, 0], 0));
+                        } else {
+                            outgoing.push(packets::encode_command_request("/spawn"));
+                        }
                     }
-                    BotCmd::Attack | BotCmd::Place | BotCmd::Interact => {}
+                    BotCmd::Attack => {
+                        let mut st = state.lock().unwrap();
+                        let rid = st.runtime_entity_id;
+                        let (sl, nid, cnt, sid) = held_item_info(&st);
+                        let ppos = [st.pos_x as f32, st.pos_y as f32, st.pos_z as f32];
+                        if rid != 0 {
+                            outgoing.push(packets::encode_animate_swing(rid));
+                        }
+                        // Prefer nearest entity within 4.5m, else survival-break block in crosshair
+                        let nearest_ent = st
+                            .players
+                            .values()
+                            .filter_map(|p| {
+                                let d = ((p.x - st.pos_x).powi(2) + (p.y - st.pos_y).powi(2) + (p.z - st.pos_z).powi(2)).sqrt();
+                                if d <= 4.5 { Some((d, p.runtime_id, [p.x as f32, p.y as f32, p.z as f32])) } else { None }
+                            })
+                            .min_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+                        if let Some((_, target_rid, tpos)) = nearest_ent {
+                            outgoing.push(packets::encode_inventory_transaction_use_item_on_entity(
+                                target_rid, 1, sl as i32, nid, cnt, sid, ppos, tpos,
+                            ));
+                        } else if let Some(((bx, by, bz), face)) = raycast_solid_block(&st, 5.0) {
+                            st.break_task = Some(ActiveBreak {
+                                pos: [bx, by, bz],
+                                face: face as i32,
+                                phase: 0,
+                                finish_at_ms: Utc::now().timestamp_millis() + 650,
+                            });
+                        }
+                    }
+                    BotCmd::Place => {
+                        let st = state.lock().unwrap();
+                        let rid = st.runtime_entity_id;
+                        let (sl, nid, cnt, sid) = held_item_info(&st);
+                        let ppos = [st.pos_x as f32, st.pos_y as f32, st.pos_z as f32];
+                        let ((bx, by, bz), face) = raycast_solid_block(&st, 5.0)
+                            .unwrap_or(((st.pos_x.floor() as i32, st.pos_y.floor() as i32 - 2, st.pos_z.floor() as i32), 1));
+                        let block_rid = st.world.get_runtime_id(bx, by, bz).unwrap_or(0);
+                        outgoing.push(packets::encode_inventory_transaction_use_item(
+                            0, // click_block
+                            [bx, by, bz],
+                            face,
+                            sl as i32,
+                            nid,
+                            cnt,
+                            sid,
+                            ppos,
+                            [0.5, 1.0, 0.5],
+                            block_rid,
+                        ));
+                        if rid != 0 {
+                            outgoing.push(packets::encode_animate_swing(rid));
+                        }
+                    }
+                    BotCmd::Interact => {
+                        let mut st = state.lock().unwrap();
+                        let rid = st.runtime_entity_id;
+                        let (sl, nid, cnt, sid) = held_item_info(&st);
+                        let held_name = st.inventory.get(sl as usize).map(|s| s.name.clone()).unwrap_or_default();
+                        let ppos = [st.pos_x as f32, st.pos_y as f32, st.pos_z as f32];
+                        if rid != 0 {
+                            outgoing.push(packets::encode_mob_equipment(rid, sl, nid, cnt, sid));
+                        }
+                        // Send click_air (triggers Compass / Server Selector / Eat / Right-Click items!)
+                        outgoing.push(packets::encode_inventory_transaction_use_item(
+                            1, // click_air
+                            [0, 0, 0],
+                            255,
+                            sl as i32,
+                            nid,
+                            cnt,
+                            sid,
+                            ppos,
+                            [0.0, 0.0, 0.0],
+                            0,
+                        ));
+                        if is_food_item(&held_name) {
+                            // Arm automatic eat completion after 1.85s (32 vanilla ticks + RTT)
+                            st.eat_slot = sl;
+                            st.eat_finish_at_ms = Utc::now().timestamp_millis() + 1850;
+                        } else if let Some(((bx, by, bz), face)) = raycast_solid_block(&st, 4.5) {
+                            let block_rid = st.world.get_runtime_id(bx, by, bz).unwrap_or(0);
+                            outgoing.push(packets::encode_inventory_transaction_use_item(
+                                0, // click_block
+                                [bx, by, bz],
+                                face,
+                                sl as i32,
+                                nid,
+                                cnt,
+                                sid,
+                                ppos,
+                                [0.5, 0.5, 0.5],
+                                block_rid,
+                            ));
+                        }
+                        if rid != 0 {
+                            outgoing.push(packets::encode_animate_swing(rid));
+                        }
+                    }
                 }
                 if !outgoing.is_empty() {
                     if let Ok(out) = codec.encode_packets(&outgoing) {
@@ -1478,60 +1879,149 @@ async fn run_single_session(
                 {
                     let mut st = state.lock().unwrap();
                     if st.status == "spawned" && !st.paused {
+                        let prev_x = st.pos_x;
+                        let prev_y = st.pos_y;
+                        let prev_z = st.pos_z;
                         let mut mv_x = 0.0f32;
                         let mut mv_z = 0.0f32;
+                        let mut used_goto = false;
 
-                        // Manual WASD move
-                        if let Some((mx, mz, until)) = st.manual_move {
-                            if now_ms < until {
-                                mv_x = mx as f32;
-                                mv_z = mz as f32;
-                            } else {
-                                st.manual_move = None;
-                            }
-                        } else if let Some((gx, _gy, gz)) = st.goto_target {
-                            let dx = gx - st.pos_x;
-                            let dz = gz - st.pos_z;
-                            let dist = (dx * dx + dz * dz).sqrt();
-                            if dist < 0.35 {
-                                st.goto_target = None;
-                                st.path.clear();
-                            } else {
-                                let step = 0.215f64.min(dist);
-                                st.pos_x += (dx / dist) * step;
-                                st.pos_z += (dz / dist) * step;
-                                st.yaw = (-dx).atan2(dz).to_degrees() as f32;
-                                mv_z = 1.0;
+                        // Hold buttons from UI (W/A/S/D)
+                        if st.hold_forward { mv_z += 1.0; }
+                        if st.hold_back { mv_z -= 1.0; }
+                        if st.hold_left { mv_x -= 1.0; }
+                        if st.hold_right { mv_x += 1.0; }
+
+                        // Timed manual move or Walk-To
+                        if mv_x.abs() < 0.01 && mv_z.abs() < 0.01 {
+                            if let Some((mx, mz, until)) = st.manual_move {
+                                if now_ms < until {
+                                    mv_x = mx as f32;
+                                    mv_z = mz as f32;
+                                } else {
+                                    st.manual_move = None;
+                                }
+                            } else if let Some((gx, _gy, gz)) = st.goto_target {
+                                let dx = gx - st.pos_x;
+                                let dz = gz - st.pos_z;
+                                let dist = (dx * dx + dz * dz).sqrt();
+                                if dist < 0.35 {
+                                    st.goto_target = None;
+                                    st.path.clear();
+                                } else {
+                                    let step = 0.215f64.min(dist);
+                                    st.pos_x += (dx / dist) * step;
+                                    st.pos_z += (dz / dist) * step;
+                                    st.yaw = (-dx).atan2(dz).to_degrees() as f32;
+                                    mv_z = 1.0;
+                                    used_goto = true;
+                                }
                             }
                         }
 
-                        if mv_x.abs() > 0.01 || mv_z.abs() > 0.01 {
+                        if !used_goto && (mv_x.abs() > 0.01 || mv_z.abs() > 0.01) {
                             let rad = (st.yaw as f64).to_radians();
                             let fx = -rad.sin();
                             let fz = rad.cos();
                             let rx = rad.cos();
                             let rz = rad.sin();
-                            let speed = 0.215f64;
-                            st.pos_x += (fx * mv_z as f64 + rx * mv_x as f64) * speed;
-                            st.pos_z += (fz * mv_z as f64 + rz * mv_x as f64) * speed;
+                            let speed = if st.hold_sneak { 0.065f64 } else { 0.215f64 };
+                            let len = ((mv_x * mv_x + mv_z * mv_z) as f64).sqrt().max(1.0);
+                            st.pos_x += (fx * mv_z as f64 + rx * mv_x as f64) * (speed / len);
+                            st.pos_z += (fz * mv_z as f64 + rz * mv_x as f64) * (speed / len);
                         }
 
-                        let jumping = st.want_jump;
+                        let jumping = st.want_jump && st.on_ground;
                         st.want_jump = false;
                         if jumping {
-                            st.pos_y += 0.42;
+                            st.vel_y = 0.42;
+                            st.on_ground = false;
                         }
+                        if !st.on_ground || st.vel_y.abs() > 1e-4 {
+                            st.pos_y += st.vel_y;
+                            st.vel_y = (st.vel_y - 0.08) * 0.98;
+                            // Check feet collision against loaded blocks (Bedrock eye_y = feet_y + 1.62)
+                            let feet_y = st.pos_y - 1.62;
+                            let bx = st.pos_x.floor() as i32;
+                            let by = (feet_y - 0.05).floor() as i32;
+                            let bz = st.pos_z.floor() as i32;
+                            if st.vel_y <= 0.0 && st.world.is_solid(bx, by, bz) {
+                                st.pos_y = (by + 1) as f64 + 1.62;
+                                st.vel_y = 0.0;
+                                st.on_ground = true;
+                            }
+                        }
+
+                        let mut delta = [
+                            (st.pos_x - prev_x) as f32,
+                            (st.pos_y - prev_y) as f32,
+                            (st.pos_z - prev_z) as f32,
+                        ];
+                        // GeyserMC / GrimAC onGround check requires vertical_collision + negative delta.y (-0.0784)
+                        if st.on_ground && !jumping && delta[1] >= 0.0 {
+                            delta[1] = -0.0784;
+                        }
+
+                        // Survival block_action inside player_auth_input (matches GeyserMC / DonutSMP):
+                        // ONLY start_break(0) -> continue_break(27) -> predict_break(26) -> stop_break(2)!
+                        let mut blk_actions: Vec<(i32, [i32; 3], i32)> = Vec::new();
+                        if let Some(mut bt) = st.break_task.take() {
+                            if bt.phase == 0 {
+                                bt.phase = 1;
+                                blk_actions.push((0, bt.pos, bt.face)); // start_break
+                                st.break_task = Some(bt);
+                            } else if bt.phase == 1 && now_ms < bt.finish_at_ms {
+                                blk_actions.push((27, bt.pos, bt.face)); // continue_break
+                                if tick_counter % 4 == 0 && st.runtime_entity_id != 0 {
+                                    outgoing.push(packets::encode_animate_swing(st.runtime_entity_id));
+                                }
+                                st.break_task = Some(bt);
+                            } else if bt.phase == 1 {
+                                bt.phase = 2;
+                                blk_actions.push((26, bt.pos, bt.face)); // predict_break
+                                if st.runtime_entity_id != 0 {
+                                    outgoing.push(packets::encode_animate_swing(st.runtime_entity_id));
+                                }
+                                st.break_task = Some(bt);
+                            } else {
+                                blk_actions.push((1, bt.pos, bt.face)); // abort_break (GeyserMC rejects stop_break!)
+                            }
+                        }
+
+                        // Eat completion (item_release consume) after 1.85s hold
+                        if st.eat_finish_at_ms > 0 && now_ms >= st.eat_finish_at_ms {
+                            let esl = st.eat_slot.min(8);
+                            st.eat_finish_at_ms = 0;
+                            if let Some(it) = st.inventory.get(esl as usize) {
+                                if !it.empty {
+                                    outgoing.push(packets::encode_inventory_transaction_item_release(
+                                        1, // consume
+                                        esl as i32,
+                                        it.network_id,
+                                        it.count.max(1) as u16,
+                                        [st.pos_x as f32, st.pos_y as f32, st.pos_z as f32],
+                                    ));
+                                }
+                            }
+                        }
+
+                        let handled_tp = st.pending_handled_teleport;
+                        st.pending_handled_teleport = false;
+                        let stack_req = st.pending_stack_req.take();
 
                         outgoing.push(packets::encode_player_auth_input(
                             st.pitch,
                             st.yaw,
                             [st.pos_x as f32, st.pos_y as f32, st.pos_z as f32],
                             [mv_x, mv_z],
-                            [0.0, 0.0, 0.0],
+                            delta,
                             tick_counter,
                             jumping,
-                            false,
+                            st.hold_sneak,
                             st.on_ground,
+                            handled_tp,
+                            stack_req.as_deref(),
+                            &blk_actions,
                         ));
 
                         // Periodic 250ms automation & safety tick
@@ -1559,13 +2049,19 @@ async fn run_single_session(
                                 }
                             }
 
-                            // 2) Quarry 3x3x1 Vertical Shard Pickaxe tick
+                            // 2) Quarry / Auto Area Mine (Zigzag Lane-by-Lane, Layer-by-Layer, 3x3 Drill)
                             if st.quarry.state == "running" {
+                                // Sync held pickaxe durability for HUD & safety
+                                let sl = st.selected_hotbar_slot.min(8) as usize;
+                                if let Some((d_cur, d_max, d_pct)) = st.inventory.get(sl).and_then(|h| {
+                                    if h.max_durability > 0 { Some((h.durability, h.max_durability, h.durability_percent)) } else { None }
+                                }) {
+                                    st.quarry.update_durability(d_cur, d_max, d_pct);
+                                }
                                 let bx = st.pos_x;
                                 let by = st.pos_y;
                                 let bz = st.pos_z;
                                 let act = {
-                                    // Borrow world & quarry separately via raw destructuring
                                     let BotState { ref mut quarry, ref world, .. } = *st;
                                     quarry.next_action(world, bx, by, bz)
                                 };
@@ -1574,9 +2070,32 @@ async fn run_single_session(
                                         st.goto_target = Some((tx, ty, tz));
                                     }
                                     QuarryAction::BreakBlock(x, y, z) => {
-                                        st.world.set_block(x, y, z, crate::world::PALETTE.air_runtime_id);
+                                        // Smoothly aim crosshair straight at target block center (just like manual stripmining)
+                                        let dx = (x as f64 + 0.5) - st.pos_x;
+                                        let dy = (y as f64 + 0.5) - st.pos_y;
+                                        let dz = (z as f64 + 0.5) - st.pos_z;
+                                        let horiz = (dx * dx + dz * dz).sqrt().max(1e-4);
+                                        st.yaw = (-dx).atan2(dz).to_degrees() as f32;
+                                        st.pitch = (-dy).atan2(horiz).to_degrees().clamp(-89.0, 89.0) as f32;
+                                        if st.break_task.is_none() {
+                                            st.break_task = Some(ActiveBreak {
+                                                pos: [x, y, z],
+                                                face: 1,
+                                                phase: 0,
+                                                finish_at_ms: now_ms + 350,
+                                            });
+                                        }
+                                        if st.runtime_entity_id != 0 {
+                                            outgoing.push(packets::encode_animate_swing(st.runtime_entity_id));
+                                        }
                                     }
                                     QuarryAction::PlaceBridge(x, y, z) => {
+                                        let (sl, nid, cnt, sid) = held_item_info(&st);
+                                        let ppos = [st.pos_x as f32, st.pos_y as f32, st.pos_z as f32];
+                                        let below_rid = st.world.get_runtime_id(x, y - 1, z).unwrap_or(0);
+                                        outgoing.push(packets::encode_inventory_transaction_use_item(
+                                            0, [x, y - 1, z], 1, sl as i32, nid, cnt, sid, ppos, [0.5, 1.0, 0.5], below_rid,
+                                        ));
                                         if let Some(stone) = crate::world::PALETTE.find_first_state("cobblestone") {
                                             st.world.set_block(x, y, z, stone);
                                         }
@@ -1609,9 +2128,21 @@ async fn run_single_session(
                                         st.goto_target = Some((tx, ty, tz));
                                     }
                                     AutoLavaStep::ScoopSource(x, y, z) => {
+                                        let (sl, nid, cnt, sid) = held_item_info(&st);
+                                        let ppos = [st.pos_x as f32, st.pos_y as f32, st.pos_z as f32];
+                                        let block_rid = st.world.get_runtime_id(x, y, z).unwrap_or(0);
+                                        outgoing.push(packets::encode_inventory_transaction_use_item(
+                                            0, [x, y, z], 1, sl as i32, nid, cnt, sid, ppos, [0.5, 0.5, 0.5], block_rid,
+                                        ));
                                         st.world.set_block(x, y, z, crate::world::PALETTE.air_runtime_id);
                                     }
                                     AutoLavaStep::BridgeAt(x, y, z) => {
+                                        let (sl, nid, cnt, sid) = held_item_info(&st);
+                                        let ppos = [st.pos_x as f32, st.pos_y as f32, st.pos_z as f32];
+                                        let below_rid = st.world.get_runtime_id(x, y - 1, z).unwrap_or(0);
+                                        outgoing.push(packets::encode_inventory_transaction_use_item(
+                                            0, [x, y - 1, z], 1, sl as i32, nid, cnt, sid, ppos, [0.5, 1.0, 0.5], below_rid,
+                                        ));
                                         if let Some(dirt) = crate::world::PALETTE.find_first_state("dirt") {
                                             st.world.set_block(x, y, z, dirt);
                                         }
@@ -1628,6 +2159,46 @@ async fn run_single_session(
                                         }
                                     }
                                     AutoLavaStep::Idle => {}
+                                }
+                            }
+
+                            // 3.5) Auto-Eat check every ~3s when hungry or injured
+                            if st.auto_eat
+                                && !st.container_open
+                                && st.eat_finish_at_ms == 0
+                                && now_ms - st.last_auto_eat_ms >= 3000
+                                && (st.food < 16.0 || (st.health < 16.0 && st.food < 20.0))
+                            {
+                                if let Some(fidx) = find_best_food_slot(&st.inventory) {
+                                    st.last_auto_eat_ms = now_ms;
+                                    let mut hb = fidx;
+                                    if fidx >= 9 {
+                                        // Move food into an empty hotbar slot (or slot 8)
+                                        let target_hb = (0..9).find(|&i| st.inventory[i].empty).unwrap_or(8);
+                                        let (src_cid, src_sid, src_cnt) = resolve_zone(&st, "hotbar_and_inventory", fidx as u8);
+                                        let (dst_cid, dst_sid, dst_empty) = resolve_zone_dst(&st, "hotbar_and_inventory", target_hb as u8);
+                                        let req_id = st.next_stack_req_id;
+                                        st.next_stack_req_id += 2;
+                                        st.pending_stack_req = Some(packets::encode_single_item_stack_request(
+                                            req_id, !dst_empty, src_cnt.clamp(1, 64) as u8,
+                                            src_cid, fidx as u8, src_sid, dst_cid, target_hb as u8, dst_sid,
+                                        ));
+                                        swap_local_slots(&mut st, "hotbar_and_inventory", fidx as u8, "hotbar_and_inventory", target_hb as u8);
+                                        hb = target_hb;
+                                    }
+                                    st.selected_hotbar_slot = hb as u8;
+                                    let (sl, nid, cnt, sid) = held_item_info(&st);
+                                    let rid = st.runtime_entity_id;
+                                    let ppos = [st.pos_x as f32, st.pos_y as f32, st.pos_z as f32];
+                                    outgoing.push(packets::encode_player_hotbar(sl as u32));
+                                    if rid != 0 {
+                                        outgoing.push(packets::encode_mob_equipment(rid, sl, nid, cnt, sid));
+                                    }
+                                    outgoing.push(packets::encode_inventory_transaction_use_item(
+                                        1, [0, 0, 0], 255, sl as i32, nid, cnt, sid, ppos, [0.0, 0.0, 0.0], 0,
+                                    ));
+                                    st.eat_slot = sl;
+                                    st.eat_finish_at_ms = now_ms + 1850;
                                 }
                             }
 
@@ -1656,6 +2227,185 @@ async fn run_single_session(
             }
         }
     }
+}
+
+fn decoded_item_to_slot(
+    it: &packets::DecodedItem,
+    item_names: &HashMap<i32, String>,
+) -> InvSlot {
+    if it.network_id == 0 || it.count <= 0 {
+        return InvSlot {
+            empty: true,
+            ..Default::default()
+        };
+    }
+    let name = item_names
+        .get(&it.network_id)
+        .cloned()
+        .unwrap_or_else(|| format!("item_{}", it.network_id));
+    let mut display_name = String::new();
+    let mut display_color = String::new();
+    if !it.display_name.is_empty() {
+        let parsed = parse_mc_text(&it.display_name, &[]);
+        display_name = parsed.plain;
+        if let Some(seg) = parsed.segments.first() {
+            display_color = seg.color.clone();
+        }
+    }
+    let lore: Vec<String> = it
+        .lore
+        .iter()
+        .map(|l| parse_mc_text(l, &[]).plain)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let max_dur = estimate_max_durability(&name);
+    let (durability, durability_percent) = if max_dur > 0 {
+        let rem = (max_dur - it.damage).clamp(0, max_dur);
+        let pct = ((rem as f64 / max_dur as f64) * 100.0).round() as i32;
+        (rem, pct)
+    } else {
+        (-1, -1)
+    };
+    InvSlot {
+        empty: false,
+        name,
+        display_name,
+        display_color,
+        lore,
+        count: it.count,
+        durability,
+        max_durability: max_dur,
+        durability_percent,
+        stack_id: it.stack_id,
+        network_id: it.network_id,
+    }
+}
+
+fn estimate_max_durability(name: &str) -> i32 {
+    if name.contains("netherite_") {
+        if name.contains("pickaxe") || name.contains("sword") || name.contains("axe") || name.contains("shovel") {
+            return 2031;
+        }
+    } else if name.contains("diamond_") {
+        if name.contains("pickaxe") || name.contains("sword") || name.contains("axe") || name.contains("shovel") {
+            return 1561;
+        }
+    } else if name.contains("iron_") {
+        if name.contains("pickaxe") || name.contains("sword") || name.contains("axe") || name.contains("shovel") {
+            return 250;
+        }
+    }
+    -1
+}
+
+fn is_food_item(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    matches!(
+        n.as_str(),
+        "golden_carrot"
+            | "cooked_beef"
+            | "steak"
+            | "cooked_porkchop"
+            | "cooked_mutton"
+            | "cooked_salmon"
+            | "cooked_chicken"
+            | "cooked_cod"
+            | "cooked_rabbit"
+            | "baked_potato"
+            | "bread"
+            | "apple"
+            | "golden_apple"
+            | "enchanted_golden_apple"
+            | "carrot"
+            | "melon_slice"
+            | "sweet_berries"
+            | "glow_berries"
+            | "pumpkin_pie"
+            | "cookie"
+            | "dried_kelp"
+            | "beef"
+            | "porkchop"
+            | "mutton"
+            | "chicken"
+            | "potato"
+            | "beetroot"
+            | "rabbit_stew"
+            | "mushroom_stew"
+            | "suspicious_stew"
+            | "honey_bottle"
+    )
+}
+
+fn find_best_food_slot(inv: &[InvSlot]) -> Option<usize> {
+    let prio = |name: &str| -> i32 {
+        match name.to_ascii_lowercase().as_str() {
+            "golden_carrot" => 100,
+            "cooked_beef" | "steak" | "cooked_porkchop" => 95,
+            "cooked_mutton" | "cooked_salmon" => 85,
+            "cooked_chicken" | "baked_potato" | "bread" | "cooked_cod" => 75,
+            "golden_apple" => 70,
+            "apple" | "carrot" | "pumpkin_pie" | "melon_slice" | "sweet_berries" => 50,
+            _ if is_food_item(name) => 20,
+            _ => 0,
+        }
+    };
+    inv.iter()
+        .enumerate()
+        .filter(|(_, s)| !s.empty && prio(&s.name) > 0)
+        .max_by_key(|(_, s)| prio(&s.name))
+        .map(|(i, _)| i)
+}
+
+fn held_item_info(st: &BotState) -> (u8, i32, u16, i32) {
+    let sl = st.selected_hotbar_slot.min(8);
+    match st.inventory.get(sl as usize) {
+        Some(s) if !s.empty => (sl, s.network_id, s.count.max(1) as u16, s.stack_id),
+        _ => (sl, 0, 0, 0),
+    }
+}
+
+/// Raycast from bot eye position along (yaw, pitch) to find the first solid block within `max_dist`.
+/// Returns `((bx, by, bz), hit_face)`.
+fn raycast_solid_block(st: &BotState, max_dist: f64) -> Option<((i32, i32, i32), u8)> {
+    let yaw_rad = (st.yaw as f64).to_radians();
+    let pitch_rad = (st.pitch as f64).to_radians();
+    let dx = -yaw_rad.sin() * pitch_rad.cos();
+    let dy = -pitch_rad.sin();
+    let dz = yaw_rad.cos() * pitch_rad.cos();
+    let mut prev = (
+        st.pos_x.floor() as i32,
+        st.pos_y.floor() as i32,
+        st.pos_z.floor() as i32,
+    );
+    let step = 0.2;
+    let mut t = 0.4;
+    while t <= max_dist {
+        let px = st.pos_x + dx * t;
+        let py = st.pos_y + dy * t;
+        let pz = st.pos_z + dz * t;
+        let cur = (px.floor() as i32, py.floor() as i32, pz.floor() as i32);
+        if cur != prev {
+            if st.world.is_solid(cur.0, cur.1, cur.2) {
+                let face = if prev.1 > cur.1 {
+                    1 // top (+Y)
+                } else if prev.1 < cur.1 {
+                    0 // bottom (-Y)
+                } else if prev.2 < cur.2 {
+                    2 // north (-Z)
+                } else if prev.2 > cur.2 {
+                    3 // south (+Z)
+                } else if prev.0 < cur.0 {
+                    4 // west (-X)
+                } else {
+                    5 // east (+X)
+                };
+                return Some((cur, face));
+            }
+            prev = cur;
+        }
+        t += step;
+    }
+    None
 }
 
 fn zone_to_container_id(zone: &str) -> u8 {
@@ -1819,8 +2569,9 @@ mod live_tests {
         t.send_game_packet(codec.encode_packets(&[login_pkt]).unwrap()).await.expect("send login");
 
         let mut got_spawn = false;
-        for _ in 0..40 {
-            let Ok(Ok(Some(fr))) = tokio::time::timeout(std::time::Duration::from_secs(5), t.recv_game_packet()).await else {
+        let mut seen_pids: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
+        for _ in 0..120 {
+            let Ok(Ok(Some(fr))) = tokio::time::timeout(std::time::Duration::from_secs(3), t.recv_game_packet()).await else {
                 break;
             };
             let decoded = match codec.decode_frame(&fr) {
@@ -1831,7 +2582,12 @@ mod live_tests {
                 }
             };
             for (pid, body) in decoded {
-                println!("RX pid={pid} len={}", body.len());
+                let cnt = seen_pids.entry(pid).or_insert(0);
+                *cnt += 1;
+                if *cnt <= 2 && matches!(pid, 11 | 49 | 50 | 58 | 63 | 162 | 174 | 29 | 9) {
+                    let preview = hex::encode(&body[..body.len().min(48)]);
+                    println!("RX pid={pid} len={} hex={preview}", body.len());
+                }
                 match pid {
                     id::SERVER_TO_CLIENT_HANDSHAKE => {
                         let mut br = Reader::new(&body);
@@ -1856,8 +2612,13 @@ mod live_tests {
                     id::START_GAME => {
                         let sg = packets::decode_start_game(&body).expect("start_game");
                         println!("SPAWNED ON MINESIVE!! pos={:?} dim={}", sg.position, sg.dimension);
+                        let out = codec.encode_packets(&[
+                            packets::encode_client_cache_status(false),
+                            packets::encode_request_chunk_radius(12),
+                            packets::encode_set_local_player_initialized(sg.runtime_entity_id),
+                        ]).unwrap();
+                        t.send_game_packet(out).await.unwrap();
                         got_spawn = true;
-                        break;
                     }
                     id::DISCONNECT => {
                         let mut br = Reader::new(&body);
@@ -1870,8 +2631,11 @@ mod live_tests {
                     _ => {}
                 }
             }
-            if got_spawn { break; }
+            if got_spawn && seen_pids.get(&58).copied().unwrap_or(0) >= 3 && seen_pids.get(&49).copied().unwrap_or(0) >= 1 {
+                break;
+            }
         }
+        println!("SEEN PIDS SUMMARY: {:?}", seen_pids);
         t.close().await;
         assert!(got_spawn, "Expected START_GAME from minesive.com");
     }
@@ -2022,7 +2786,34 @@ mod live_tests {
                     b["chat"].as_array().and_then(|a| a.last()).map(|c| c["message"].as_str().unwrap_or(""))
                 );
                 if b["status"] == "spawned" {
-                    println!("FULL CORE SPAWNED SUCCESSFULLY!");
+                    std::thread::sleep(std::time::Duration::from_secs(3));
+                    let (_, bots_raw2) = crate::api::dispatch(&core, "GET", "/api/bots", "");
+                    let v2: serde_json::Value = serde_json::from_str(&bots_raw2).unwrap();
+                    let b2 = &v2[0];
+                    let bid = b2["id"].as_str().unwrap().to_string();
+                    let non_empty_inv: Vec<String> = b2["inventory"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, s)| !s.is_null())
+                        .map(|(i, s)| format!("[{}] {} ({}) x{}", i, s["name"], s["displayName"], s["count"]))
+                        .collect();
+                    let bot_arc = core.bots.read().unwrap().get(&bid).cloned().unwrap();
+                    let chunks_loaded = bot_arc.state.lock().unwrap().world.chunk_count();
+                    let w3d = bot_arc.get_world_3d(32, 64, 64, None, &[], &[]);
+                    println!(
+                        "LIVE VERIFY: health={} food={} chunks={} voxels3d={} players={} inv_items={:?}",
+                        b2["health"],
+                        b2["food"],
+                        chunks_loaded,
+                        w3d.voxels.len(),
+                        b2["nearbyPlayers"].as_array().map(|a| a.len()).unwrap_or(0),
+                        non_empty_inv
+                    );
+                    assert!(chunks_loaded > 0, "Expected chunks loaded from minesive.com!");
+                    assert!(w3d.voxels.len() > 100, "Expected 3D voxels from minesive.com!");
+                    assert!(!non_empty_inv.is_empty(), "Expected real inventory items from minesive.com!");
                     core.shutdown();
                     return;
                 }
@@ -2030,5 +2821,221 @@ mod live_tests {
         }
         core.shutdown();
         panic!("Bot did not reach spawned within 12s!");
+    }
+
+    #[test]
+    #[ignore]
+    fn live_donutsmp_isan5_full_check() {
+        let core = crate::manager::IsancCore::new(PathBuf::from("/home/ikhsan/Documents/isanc/data"))
+            .expect("core init");
+        let body = serde_json::json!({
+            "host": "Donutsmp.net",
+            "port": 19132,
+            "username": "Isan5",
+            "version": "1.26.60",
+            "offline": false
+        })
+        .to_string();
+        let (st, resp) = crate::api::dispatch(&core, "POST", "/api/bot/connect", &body);
+        println!("[DONUT ISAN5] CONNECT: status={} resp={}", st, resp);
+        assert_eq!(st, 200);
+        let bid = serde_json::from_str::<serde_json::Value>(&resp).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let mut spawned = false;
+        for sec in 1..=14 {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            let (_, bots_raw) = crate::api::dispatch(&core, "GET", "/api/bots", "");
+            let v: serde_json::Value = serde_json::from_str(&bots_raw).unwrap();
+            if let Some(b) = v.as_array().and_then(|a| a.first()) {
+                println!(
+                    "[DONUT t={}s] status={} err={} kick={} pos=({:.2},{:.2},{:.2}) hp={} food={}",
+                    sec,
+                    b["status"],
+                    b["error"],
+                    b["kickReason"],
+                    b["position"]["x"].as_f64().unwrap_or(0.0),
+                    b["position"]["y"].as_f64().unwrap_or(0.0),
+                    b["position"]["z"].as_f64().unwrap_or(0.0),
+                    b["health"],
+                    b["food"],
+                );
+                if b["status"] == "spawned" {
+                    spawned = true;
+                    break;
+                }
+                if !b["kickReason"].as_str().unwrap_or("").is_empty() {
+                    println!("[DONUT KICKED]: {}", b["kickReason"]);
+                    break;
+                }
+            }
+        }
+
+        if !spawned {
+            core.shutdown();
+            println!("[DONUT ISAN5] Did not spawn (check kick/err above)");
+            return;
+        }
+
+        // Wait 3s for chunks + inventory to settle
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        let snap = || -> serde_json::Value {
+            let (_, raw) = crate::api::dispatch(&core, "GET", "/api/bots", "");
+            serde_json::from_str::<serde_json::Value>(&raw).unwrap()[0].clone()
+        };
+        let b0 = snap();
+        let bot_arc = core.bots.read().unwrap().get(&bid).cloned().unwrap();
+        let chunks = bot_arc.state.lock().unwrap().world.chunk_count();
+        let w3d = bot_arc.get_world_3d(32, 64, 64, None, &[], &[]);
+        let inv0: Vec<String> = b0["inventory"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| !s.is_null())
+            .map(|(i, s)| format!("[{}] {} ({}) x{}", i, s["name"], s["displayName"], s["count"]))
+            .collect();
+        println!(
+            "[DONUT SPAWNED] chunks={} voxels3d={} players={} hp={} food={} pos=({:.2},{:.2},{:.2}) inv={:?}",
+            chunks, w3d.voxels.len(), b0["nearbyPlayers"].as_array().map(|a| a.len()).unwrap_or(0),
+            b0["health"], b0["food"],
+            b0["position"]["x"].as_f64().unwrap_or(0.0),
+            b0["position"]["y"].as_f64().unwrap_or(0.0),
+            b0["position"]["z"].as_f64().unwrap_or(0.0),
+            inv0
+        );
+
+        // 1) Test LOOK (delta yaw +30, pitch +10)
+        let yaw0 = b0["yaw"].as_f64().unwrap_or(0.0);
+        let pitch0 = b0["pitch"].as_f64().unwrap_or(0.0);
+        crate::api::dispatch(&core, "POST", &format!("/api/bot/{}/look", bid), r#"{"yaw":30,"pitch":10}"#);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let b1 = snap();
+        println!(
+            "[TEST LOOK] yaw {:.1}->{:.1}, pitch {:.1}->{:.1}",
+            yaw0, b1["yaw"].as_f64().unwrap_or(0.0), pitch0, b1["pitch"].as_f64().unwrap_or(0.0)
+        );
+
+        // 2) Test MOVE HOLD (forward 600ms + stop) + JUMP
+        let px0 = b1["position"]["x"].as_f64().unwrap_or(0.0);
+        let py0 = b1["position"]["y"].as_f64().unwrap_or(0.0);
+        let pz0 = b1["position"]["z"].as_f64().unwrap_or(0.0);
+        crate::api::dispatch(&core, "POST", &format!("/api/bot/{}/move", bid), r#"{"direction":"forward","active":true}"#);
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        crate::api::dispatch(&core, "POST", &format!("/api/bot/{}/move", bid), r#"{"direction":"forward","active":false}"#);
+        crate::api::dispatch(&core, "POST", &format!("/api/bot/{}/jump", bid), "{}");
+        std::thread::sleep(std::time::Duration::from_millis(450));
+        let b2 = snap();
+        println!(
+            "[TEST MOVE+JUMP] ({:.2},{:.2},{:.2}) -> ({:.2},{:.2},{:.2}) status={}",
+            px0, py0, pz0,
+            b2["position"]["x"].as_f64().unwrap_or(0.0),
+            b2["position"]["y"].as_f64().unwrap_or(0.0),
+            b2["position"]["z"].as_f64().unwrap_or(0.0),
+            b2["status"]
+        );
+
+        // 3) Test HOTBAR + ATTACK (pukul) + INTERACT (klik kanan / makan jika ada makanan)
+        // Find food slot if any, otherwise slot 0
+        let food_slot = b2["inventory"].as_array().unwrap().iter().enumerate().find_map(|(i, s)| {
+            if s.is_null() { return None; }
+            let nm = s["name"].as_str().unwrap_or("");
+            if is_food_item(nm) && i < 9 { Some((i, nm.to_string())) } else { None }
+        });
+        if let Some((fs, fnm)) = &food_slot {
+            println!("[TEST EAT] Found food '{}' at hotbar slot {} -> selecting & right-clicking...", fnm, fs);
+            crate::api::dispatch(&core, "POST", &format!("/api/bot/{}/hotbar", bid), &format!(r#"{{"slot":{}}}"#, fs));
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            crate::api::dispatch(&core, "POST", &format!("/api/bot/{}/interact", bid), "{}");
+            std::thread::sleep(std::time::Duration::from_millis(2200));
+            let b_eat = snap();
+            println!("[TEST EAT AFTER] hp={} food={} status={}", b_eat["health"], b_eat["food"], b_eat["status"]);
+        } else {
+            println!("[TEST INTERACT] No food in hotbar; testing hotbar(0) + interact + attack...");
+            crate::api::dispatch(&core, "POST", &format!("/api/bot/{}/hotbar", bid), r#"{"slot":0}"#);
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            crate::api::dispatch(&core, "POST", &format!("/api/bot/{}/interact", bid), "{}");
+            std::thread::sleep(std::time::Duration::from_millis(400));
+        }
+        crate::api::dispatch(&core, "POST", &format!("/api/bot/{}/attack", bid), "{}");
+        std::thread::sleep(std::time::Duration::from_millis(800));
+
+        // 4) Test SWAP (move/swap slot 0 <-> empty slot or slot 9, then swap back!)
+        let b3 = snap();
+        let src = b3["inventory"].as_array().unwrap().iter().position(|s| !s.is_null()).unwrap_or(0);
+        let dst = b3["inventory"].as_array().unwrap().iter().rposition(|s| s.is_null()).unwrap_or(if src == 9 { 10 } else { 9 });
+        {
+            let sw_body = serde_json::json!({
+                "sourceContainer": "hotbar_and_inventory",
+                "sourceSlot": src,
+                "destContainer": "hotbar_and_inventory",
+                "destSlot": dst
+            }).to_string();
+            crate::api::dispatch(&core, "POST", &format!("/api/bot/{}/swap", bid), &sw_body);
+            std::thread::sleep(std::time::Duration::from_millis(700));
+            let b_sw = snap();
+            let isr_logs: Vec<String> = b_sw["packetLogs"].as_array().unwrap().iter()
+                .filter(|p| p["name"] == "item_stack_response")
+                .map(|p| p["summary"].as_str().unwrap_or("").to_string())
+                .collect();
+            println!("[TEST SWAP {}<->{}] item_stack_responses={:?} status={}", src, dst, isr_logs, b_sw["status"]);
+            let sw_back = serde_json::json!({
+                "sourceContainer": "hotbar_and_inventory",
+                "sourceSlot": dst,
+                "destContainer": "hotbar_and_inventory",
+                "destSlot": src
+            }).to_string();
+            crate::api::dispatch(&core, "POST", &format!("/api/bot/{}/swap", bid), &sw_back);
+            std::thread::sleep(std::time::Duration::from_millis(600));
+        }
+
+        // 5) Test COMMAND (/bal) and CONTAINER (/shop + click slot + close)
+        crate::api::dispatch(&core, "POST", &format!("/api/bot/{}/chat", bid), r#"{"message":"/bal"}"#);
+        std::thread::sleep(std::time::Duration::from_millis(1200));
+        crate::api::dispatch(&core, "POST", &format!("/api/bot/{}/chat", bid), r#"{"message":"/shop"}"#);
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        let b4 = snap();
+        let cont_non_empty: Vec<String> = b4["container"]["slots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| !s.is_null())
+            .take(8)
+            .map(|(i, s)| format!("[{}] {} ({})", i, s["name"], s["displayName"]))
+            .collect();
+        let recent_chat: Vec<String> = b4["chat"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .take(6)
+            .map(|c| c["message"].as_str().unwrap_or("").to_string())
+            .collect();
+        println!(
+            "[TEST CMD+CONTAINER] status={} kick={} cont_open={} cont_type={} cont_items={:?} recent_chat={:?}",
+            b4["status"], b4["kickReason"], b4["container"]["open"], b4["container"]["windowType"], cont_non_empty, recent_chat
+        );
+        if b4["container"]["open"].as_bool().unwrap_or(false) {
+            if let Some((click_idx, _)) = b4["container"]["slots"].as_array().unwrap().iter().enumerate().find(|(_, s)| !s.is_null()) {
+                crate::api::dispatch(&core, "POST", &format!("/api/bot/{}/container/click", bid), &format!(r#"{{"slot":{}}}"#, click_idx));
+                std::thread::sleep(std::time::Duration::from_millis(900));
+                let b5 = snap();
+                let isr_logs2: Vec<String> = b5["packetLogs"].as_array().unwrap().iter()
+                    .filter(|p| p["name"] == "item_stack_response")
+                    .map(|p| p["summary"].as_str().unwrap_or("").to_string())
+                    .collect();
+                println!("[TEST CONTAINER CLICK slot={}] status={} cont_open={} isr={:?}", click_idx, b5["status"], b5["container"]["open"], isr_logs2);
+            }
+            crate::api::dispatch(&core, "POST", &format!("/api/bot/{}/container/close", bid), "{}");
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
+
+        let b_final = snap();
+        println!("[DONUT FINAL] status={} kick={} err={}", b_final["status"], b_final["kickReason"], b_final["error"]);
+        assert_eq!(b_final["status"], "spawned", "Bot should stay spawned after ALL actions!");
+        core.shutdown();
     }
 }

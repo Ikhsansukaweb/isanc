@@ -211,9 +211,9 @@ void apply_lucifer_theme(int preset, float rounding, const float* custom_rgb) {
     s.ScrollbarRounding = 9.0f;
     s.GrabRounding      = std::max(6.0f, rounding * 0.75f);
     s.TabRounding       = rounding * 0.78f;
-    s.WindowPadding     = ImVec2(12, 12);
-    s.FramePadding      = ImVec2(10, 6);
-    s.ItemSpacing       = ImVec2(9, 8);
+    s.WindowPadding     = ImVec2(12, 10);
+    s.FramePadding      = ImVec2(9, 5);
+    s.ItemSpacing       = ImVec2(8, 7);
     s.ScrollbarSize     = 9.0f;
     s.WindowBorderSize  = 0.0f;
     s.ChildBorderSize   = 1.0f;
@@ -444,27 +444,27 @@ bool SubtleButton(const char* label, ImVec2 size) {
 
 bool BeginCard(const char* id, const char* title, ImVec2 size) {
     ImGui::PushStyleColor(ImGuiCol_ChildBg, g_theme.bg_card);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(15, 13));
-    ImGuiChildFlags cflags = ImGuiChildFlags_Borders;
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14, 12));
+    ImGuiChildFlags cflags = ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding;
     if (size.y == 0.0f) cflags |= ImGuiChildFlags_AutoResizeY;
     bool ok = ImGui::BeginChild(id, size, cflags);
     if (ok && title && title[0]) {
-        // Sleek left accent pill + crisp semibold title
         ImVec2 tp = ImGui::GetCursorScreenPos();
         ImDrawList* dl = ImGui::GetWindowDrawList();
+        if (g_fonts.semibold) ImGui::PushFont(g_fonts.semibold);
+        float text_h = ImGui::GetTextLineHeight();
         dl->AddRectFilled(
-            ImVec2(tp.x, tp.y + 2.0f),
-            ImVec2(tp.x + 3.5f, tp.y + 17.5f),
+            ImVec2(tp.x, tp.y + 1.5f),
+            ImVec2(tp.x + 3.5f, tp.y + text_h - 1.5f),
             ImGui::GetColorU32(g_theme.accent),
             2.0f
         );
         ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 10.0f);
-        if (g_fonts.semibold) ImGui::PushFont(g_fonts.semibold);
         ImGui::TextColored(g_theme.text_primary, "%s", title);
         if (g_fonts.semibold) ImGui::PopFont();
-        ImGui::Spacing();
+        ImGui::Dummy(ImVec2(0, 2.0f));
         ImGui::Separator();
-        ImGui::Spacing();
+        ImGui::Dummy(ImVec2(0, 3.0f));
     }
     return ok;
 }

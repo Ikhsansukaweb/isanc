@@ -745,6 +745,10 @@ fn decode_subchunk(r: &mut Reader<'_>) -> Option<(Option<i32>, SubChunk)> {
         let header = r.read_u8().ok()?;
         let is_runtime = (header & 1) != 0;
         let bits_per_block = (header >> 1) as usize;
+        if bits_per_block == 0x7f {
+            // Empty / inherited storage marker
+            continue;
+        }
         if bits_per_block == 0 {
             let rid = if is_runtime {
                 r.read_zigzag32().ok()? as u32

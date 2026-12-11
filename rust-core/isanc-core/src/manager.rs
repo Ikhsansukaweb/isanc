@@ -71,7 +71,7 @@ impl IsancCore {
 
         // Stop existing bot with same ID if any
         if let Some(old) = self.bots.write().unwrap().remove(&bot_id) {
-            old.send(BotCmd::Disconnect);
+            old.send(BotCmd::Remove);
         }
 
         let (proxy_cfg, proxy_label) = self.resolve_proxy(cfg.proxy_id.as_deref());
@@ -101,8 +101,14 @@ impl IsancCore {
         Ok(bot_id)
     }
 
+    /// Disconnects a bot cleanly while keeping it in the bot list with status `"offline"`.
     pub fn disconnect_bot(&self, bot_id: &str) -> bool {
-        if let Some(b) = self.bots.write().unwrap().remove(bot_id) {
+        if let Some(b) = self.bots.read().unwrap().get(bot_id).cloned() {
+            {
+                let mut st = b.state.lock().unwrap();
+                st.status = "offline".into();
+                st.ping_ms = -1;
+            }
             b.send(BotCmd::Disconnect);
             true
         } else {
@@ -110,9 +116,25 @@ impl IsancCore {
         }
     }
 
+    /// Permanently removes a bot from the list and stops its background task.
+    pub fn remove_bot(&self, bot_id: &str) -> bool {
+        if let Some(b) = self.bots.write().unwrap().remove(bot_id) {
+            b.send(BotCmd::Remove);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Disconnects all bots cleanly (status `"offline"`, keeping them in the list).
     pub fn stop_all_bots(&self) {
-        let all: Vec<Arc<BotInstance>> = self.bots.write().unwrap().drain().map(|(_, v)| v).collect();
+        let all: Vec<Arc<BotInstance>> = self.bots.read().unwrap().values().cloned().collect();
         for b in all {
+            {
+                let mut st = b.state.lock().unwrap();
+                st.status = "offline".into();
+                st.ping_ms = -1;
+            }
             b.send(BotCmd::Disconnect);
         }
     }
@@ -193,6 +215,9 @@ impl IsancCore {
 
     pub fn shutdown(&self) {
         self.executor.stop();
-        self.stop_all_bots();
+        let all: Vec<Arc<BotInstance>> = self.bots.write().unwrap().drain().map(|(_, v)| v).collect();
+        for b in all {
+            b.send(BotCmd::Remove);
+        }
     }
 }

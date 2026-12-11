@@ -29,10 +29,6 @@ pub struct AppConfig {
     pub discord_webhook_url: String,
     #[serde(default = "default_friends")]
     pub friends: Vec<String>,
-    #[serde(default)]
-    pub telegram_token: String,
-    #[serde(default)]
-    pub telegram_chat_id: String,
 }
 
 fn default_theme_preset() -> i32 { 1 }
@@ -60,8 +56,6 @@ impl Default for AppConfig {
             render_distance_target: default_render_dist(),
             discord_webhook_url: String::new(),
             friends: default_friends(),
-            telegram_token: String::new(),
-            telegram_chat_id: String::new(),
         }
     }
 }

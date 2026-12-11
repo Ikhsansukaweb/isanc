@@ -442,7 +442,12 @@ bool BackendClient::parse_bots_json(const std::string& body, std::vector<BotSnap
             s.quarry.state = qr.get("state").as_str("idle");
             s.quarry.mode = qr.get("mode").as_str("tunnel");
             s.quarry.pauseReason = qr.get("pauseReason").as_str();
+            s.quarry.statusText = qr.get("statusText").as_str();
             s.quarry.currentSliceY = qr.get("currentSliceY").as_int(0);
+            s.quarry.laneCurrent = qr.get("laneCurrent").as_int(0);
+            s.quarry.laneTotal = qr.get("laneTotal").as_int(0);
+            s.quarry.layerCurrent = qr.get("layerCurrent").as_int(0);
+            s.quarry.layerTotal = qr.get("layerTotal").as_int(0);
             const auto& tn = qr.get("tunnel");
             if (tn.is_object()) {
                 s.quarry.tunnelDir = tn.get("dir").as_str();
