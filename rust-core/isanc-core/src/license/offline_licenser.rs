@@ -50,15 +50,27 @@ pub struct LicenseStatus {
 fn master_verifying_key() -> Result<VerifyingKey> {
     // Public key Ed25519 terenkripsi compile-time (private key TIDAK pernah ada di binary client)
     let hex_str = obfstr!("45095c40f767b780d8fe3bcce38f013a20fe40d75d36494fe58b059e8f90b048").to_string();
-    let raw = hex::decode(&hex_str).context("pubkey decode")?;
-    let arr: [u8; 32] = raw.try_into().map_err(|_| anyhow::anyhow!("pubkey len"))?;
-    VerifyingKey::from_bytes(&arr).context("invalid pubkey")
+    let raw = hex::decode(&hex_str).context("pk decode")?;
+    let mut arr: [u8; 32] = raw.try_into().map_err(|_| anyhow::anyhow!("pk len"))?;
+    // Silent tampering poison: clean mask == 0 leaves key untouched; non-zero silently corrupts key
+    let pmask = crate::security::poison_mask();
+    if pmask != 0 {
+        let pb = pmask.to_le_bytes();
+        for (i, b) in arr.iter_mut().enumerate() {
+            *b ^= pb[i & 7];
+        }
+    }
+    VerifyingKey::from_bytes(&arr).context("invalid pk")
 }
 
 fn derive_local_aead_key(hwid: &str) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(obfstr!("ISANC_LIC_LOCAL_AEAD_V3:"));
     hasher.update(hwid.as_bytes());
+    let pmask = crate::security::poison_mask();
+    if pmask != 0 {
+        hasher.update(pmask.to_le_bytes());
+    }
     let d = hasher.finalize();
     let mut k = [0u8; 32];
     k.copy_from_slice(&d[..32]);
@@ -73,7 +85,7 @@ pub struct OfflineLicenser {
 impl OfflineLicenser {
     pub fn new(data_dir: &Path) -> Self {
         Self {
-            store_path: data_dir.join("license.dat"),
+            store_path: data_dir.join(obfstr!("license.dat")),
             hwid: compute_hwid(),
         }
     }
@@ -92,39 +104,39 @@ impl OfflineLicenser {
         let trimmed = token.trim();
         let parts: Vec<&str> = trimmed.split('.').collect();
         if parts.len() != 3 || parts[0] != obfstr!("ISANC") {
-            bail!("Format License Key salah (harus ISANC.<payload>.<signature>)");
+            bail!("{}", obfstr!("Invalid License Key format (expected ISANC.<payload>.<signature>)"));
         }
         let payload_bytes = URL_SAFE_NO_PAD
             .decode(parts[1])
-            .context("Payload lisensi korup")?;
+            .with_context(|| obfstr!("Corrupted license payload").to_string())?;
         let sig_bytes = URL_SAFE_NO_PAD
             .decode(parts[2])
-            .context("Signature lisensi korup")?;
+            .with_context(|| obfstr!("Corrupted license signature").to_string())?;
         let sig_arr: [u8; 64] = sig_bytes
             .try_into()
-            .map_err(|_| anyhow::anyhow!("Signature Ed25519 harus 64 byte"))?;
+            .map_err(|_| anyhow::anyhow!("{}", obfstr!("Ed25519 signature must be 64 bytes")))?;
         vk.verify(&payload_bytes, &Signature::from_bytes(&sig_arr))
-            .map_err(|_| anyhow::anyhow!("Signature License Key tidak sah / palsu"))?;
+            .map_err(|_| anyhow::anyhow!("{}", obfstr!("Invalid or forged license signature")))?;
 
-        let payload: LicensePayload =
-            serde_json::from_slice(&payload_bytes).context("JSON payload lisensi rusak")?;
+        let payload: LicensePayload = serde_json::from_slice(&payload_bytes)
+            .with_context(|| obfstr!("Malformed license payload JSON").to_string())?;
         if payload.hwid.trim().to_ascii_uppercase() != expected_hwid.trim().to_ascii_uppercase() {
-            bail!("License Key tidak cocok dengan HWID perangkat ini");
+            bail!("{}", obfstr!("License Key does not match this device HWID"));
         }
         if payload.exp <= payload.iat {
-            bail!("Masa berlaku License Key tidak valid");
+            bail!("{}", obfstr!("Invalid license validity window"));
         }
-        // Proteksi anti-mundurin jam sistem (clock rollback > 10 menit ditolak)
+        // Anti-clock-rollback guard (> 10 minutes rollback rejected)
         if let Some(prev) = last_seen_utc {
             if now_utc + 600 < prev {
-                bail!("Terdeteksi jam sistem dimundurkan — sinkronkan jam PC Anda");
+                bail!("{}", obfstr!("System clock rollback detected — sync your PC clock"));
             }
         }
         if now_utc < payload.iat - 3600 {
-            bail!("Jam sistem lebih mundur dari tanggal penerbitan License Key");
+            bail!("{}", obfstr!("System clock is earlier than license issue date"));
         }
         if now_utc >= payload.exp {
-            bail!("License Key sudah kadaluarsa (30 hari habis)");
+            bail!("{}", obfstr!("License Key expired (30 days elapsed)"));
         }
         Ok(payload)
     }
@@ -161,6 +173,7 @@ impl OfflineLicenser {
     }
 
     pub fn activate(&self, token: &str) -> Result<LicenseStatus> {
+        let _ = crate::security::run_runtime_sweep();
         let vk = master_verifying_key()?;
         let now = Utc::now().timestamp();
         let prev_seen = self.load_record().map(|r| r.last_seen_utc);
@@ -174,6 +187,7 @@ impl OfflineLicenser {
     }
 
     pub fn check(&self) -> LicenseStatus {
+        let _ = crate::security::run_runtime_sweep();
         let now = Utc::now().timestamp();
         let Some(mut rec) = self.load_record() else {
             return LicenseStatus {
@@ -184,7 +198,7 @@ impl OfflineLicenser {
                 max_bots: 0,
                 key_id: String::new(),
                 hwid: self.hwid.clone(),
-                status_msg: "Belum ada License Key aktif. Kirim HWID Anda untuk mendapatkan key 30 hari."
+                status_msg: obfstr!("No active License Key. Send your HWID to obtain a 30-day key.")
                     .to_string(),
             };
         };
@@ -197,7 +211,7 @@ impl OfflineLicenser {
                 max_bots: 0,
                 key_id: String::new(),
                 hwid: self.hwid.clone(),
-                status_msg: "Kunci verifikasi internal rusak.".to_string(),
+                status_msg: obfstr!("Internal verification key corrupted.").to_string(),
             };
         };
         match Self::verify_token_with_key(&rec.token, &self.hwid, now, Some(rec.last_seen_utc), &vk) {
@@ -236,7 +250,7 @@ impl OfflineLicenser {
             max_bots: p.max_bots as i32,
             key_id: p.id.clone(),
             hwid: self.hwid.clone(),
-            status_msg: format!("Lisensi aktif ({days_left} hari tersisa)"),
+            status_msg: format!("{} ({days_left} {})", obfstr!("License active"), obfstr!("days left")),
         }
     }
 }

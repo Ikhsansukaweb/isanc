@@ -47,6 +47,10 @@ void isanc_license_check(IsancLicenseInfo* out_info);
 int32_t isanc_license_activate(const char* token, char* err_buf, size_t err_len);
 void isanc_license_clear(void);
 
+// Runtime anti-tamper / anti-debug bridge (silently poisons crypto/license keys on tamper)
+void isanc_security_report_tamper(uint64_t poison_mask);
+uint64_t isanc_security_status(void);
+
 // Embedded assets & PNG decoder (eliminates external libpng16 DLL & assets folder dependency!)
 // Returns RGBA8888 buffer (len = width * height * 4); free with isanc_free_buffer.
 IsancBuffer isanc_decode_png_file(const char* path, int32_t* out_w, int32_t* out_h);

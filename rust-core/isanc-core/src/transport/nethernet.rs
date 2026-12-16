@@ -5,6 +5,7 @@ use async_trait::async_trait;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use bytes::Bytes;
+use obfstr::obfstr;
 use rand::Rng;
 use serde::Deserialize;
 use std::net::IpAddr;
@@ -90,8 +91,9 @@ pub fn derive_network_id(info: &NetherNetJoinInfo) -> String {
 }
 
 pub fn strip_identity_from_sdp(sdp: &str) -> String {
+    let prefix = obfstr!("a=identity:").to_string();
     sdp.lines()
-        .filter(|l| !l.starts_with("a=identity:"))
+        .filter(|l| !l.starts_with(prefix.as_str()))
         .collect::<Vec<_>>()
         .join("\r\n")
         + "\r\n"
@@ -100,9 +102,10 @@ pub fn strip_identity_from_sdp(sdp: &str) -> String {
 /// Extract `a=fingerprint:<alg> <digest>` lines in order and build the canonical Mojang/go-nethernet
 /// `a=identity:<base64>` attribute signed with the client's P-384 private key + multiplayerToken.
 pub fn build_identity_attribute(sdp: &str, identity: &NetherNetIdentity<'_>) -> Result<String> {
+    let fp_prefix = obfstr!("a=fingerprint:").to_string();
     let mut fps = Vec::new();
     for line in sdp.lines() {
-        if let Some(rest) = line.strip_prefix("a=fingerprint:") {
+        if let Some(rest) = line.strip_prefix(fp_prefix.as_str()) {
             let mut parts = rest.split_whitespace();
             if let (Some(alg), Some(digest)) = (parts.next(), parts.next()) {
                 fps.push(serde_json::json!({
@@ -139,12 +142,13 @@ pub fn build_identity_attribute(sdp: &str, identity: &NetherNetIdentity<'_>) -> 
 pub fn attach_identity_to_sdp(sdp: &str, identity: &NetherNetIdentity<'_>) -> Result<String> {
     let val = build_identity_attribute(sdp, identity)?;
     let eol = if sdp.contains("\r\n") { "\r\n" } else { "\n" };
+    let id_prefix = obfstr!("a=identity:").to_string();
     let mut lines: Vec<String> = sdp
         .lines()
-        .filter(|l| !l.starts_with("a=identity:"))
+        .filter(|l| !l.starts_with(id_prefix.as_str()))
         .map(String::from)
         .collect();
-    let id_line = format!("a=identity:{val}");
+    let id_line = format!("{id_prefix}{val}");
     if let Some(mi) = lines.iter().position(|l| l.starts_with("m=")) {
         lines.insert(mi, id_line);
     } else {
@@ -186,8 +190,9 @@ pub async fn probe_nethernet_http(
     } else {
         target
     };
+    let join_path = obfstr!("/v1/join").to_string();
     let http_base = format!("http://{bracketed}:{port}");
-    let http_url = format!("{http_base}/v1/join");
+    let http_url = format!("{http_base}{join_path}");
 
     let mut try_https = false;
     if let Ok(resp) = client
@@ -217,7 +222,7 @@ pub async fn probe_nethernet_http(
 
     if try_https && host.parse::<IpAddr>().is_err() {
         let https_base = format!("https://{host}:{port}");
-        let https_url = format!("{https_base}/v1/join");
+        let https_url = format!("{https_base}{join_path}");
         if let Ok(resp) = client
             .get(&https_url)
             .header("accept", "application/json")
@@ -264,8 +269,8 @@ impl NetherNetTransport {
         // Build ICE servers from /v1/join metadata + Google STUN fallback
         let mut ice_servers = vec![RTCIceServer {
             urls: vec![
-                "stun:stun.l.google.com:19302".to_string(),
-                "stun:stun1.l.google.com:19302".to_string(),
+                obfstr!("stun:stun.l.google.com:19302").to_string(),
+                obfstr!("stun:stun1.l.google.com:19302").to_string(),
             ],
             ..Default::default()
         }];
@@ -318,7 +323,7 @@ impl NetherNetTransport {
             ..Default::default()
         };
         let reliable_dc = pc
-            .create_data_channel("ReliableDataChannel", Some(rel_init))
+            .create_data_channel(obfstr!("ReliableDataChannel"), Some(rel_init))
             .await?;
 
         let unrel_init = RTCDataChannelInit {
@@ -327,7 +332,7 @@ impl NetherNetTransport {
             ..Default::default()
         };
         let _unreliable_dc = pc
-            .create_data_channel("UnreliableDataChannel", Some(unrel_init))
+            .create_data_channel(obfstr!("UnreliableDataChannel"), Some(unrel_init))
             .await?;
 
         let (tx_in, rx_in) = mpsc::channel::<Vec<u8>>(512);
@@ -403,15 +408,21 @@ impl NetherNetTransport {
 
         // Official NetherNet HTTP Full-ICE signaling:
         // POST {base_url}/v1/join/{network_id} with Content-Type: application/sdp, Accept: application/sdp
-        let post_url = format!("{}/v1/join/{}", base_url.trim_end_matches('/'), network_id);
+        let post_url = format!(
+            "{}{}/{}",
+            base_url.trim_end_matches('/'),
+            obfstr!("/v1/join"),
+            network_id
+        );
+        let sdp_mime = obfstr!("application/sdp").to_string();
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
             .danger_accept_invalid_certs(true)
             .build()?;
         let resp = http
             .post(&post_url)
-            .header("content-type", "application/sdp")
-            .header("accept", "application/sdp")
+            .header("content-type", sdp_mime.as_str())
+            .header("accept", sdp_mime.as_str())
             .body(offer_sdp)
             .send()
             .await

@@ -7,6 +7,7 @@
 #include "imgui_impl_opengl3.h"
 #include "imgui_impl_sdl2.h"
 #include "isanc_core.h"
+#include "isanc_guard.hpp"
 #include "isanc_xorstr.hpp"
 #include "net_client.h"
 #include "sfx_engine.h"
@@ -67,7 +68,7 @@ static std::string detect_data_dir(int argc, char** argv, std::string& out_proje
             return (fs::path(out_project_root) / "data").string();
         }
     }
-    if (const char* env_d = std::getenv("ISANC_DATA_DIR")) {
+    if (const char* env_d = std::getenv(ISANC_XOR_CSTR("ISANC_DATA_DIR").c_str())) {
         if (env_d[0]) {
             out_project_root = fs::path(env_d).parent_path().string();
             return env_d;
@@ -76,8 +77,10 @@ static std::string detect_data_dir(int argc, char** argv, std::string& out_proje
     fs::path exe_dir = get_executable_dir();
     std::error_code ec;
     fs::path cur = exe_dir;
+    auto cfg_name = ISANC_XOR_CSTR("app_config.json");
+    auto lic_name = ISANC_XOR_CSTR("license.dat");
     for (int k = 0; k < 4; ++k) {
-        if (fs::exists(cur / "data" / "app_config.json", ec) || fs::exists(cur / "data" / "license.dat", ec)) {
+        if (fs::exists(cur / "data" / cfg_name.c_str(), ec) || fs::exists(cur / "data" / lic_name.c_str(), ec)) {
             out_project_root = cur.string();
             return (cur / "data").string();
         }
@@ -147,7 +150,7 @@ static bool looks_like_license_token(const char* raw) {
     std::string s(raw);
     while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.erase(s.begin());
     while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.pop_back();
-    if (s.rfind("ISANC.", 0) != 0) return false;
+    if (s.rfind(ISANC_XOR_CSTR("ISANC.").c_str(), 0) != 0) return false;
     size_t p1 = s.find('.', 6);
     return p1 != std::string::npos && p1 > 10 && s.size() - p1 > 30;
 }
@@ -801,7 +804,7 @@ static void render_msa_banner_if_needed(UiState& ui, const BackendSnapshot& snap
                 ImGui::AlignTextToFramePadding();
                 ImGui::TextColored(g_theme.warning, "[Microsoft Auth: %s] Code: %s  (%s)",
                                    b.username.c_str(), b.msaCode.c_str(),
-                                   b.msaUrl.empty() ? "https://microsoft.com/link" : b.msaUrl.c_str());
+                                   b.msaUrl.empty() ? ISANC_XOR_CSTR("https://microsoft.com/link").c_str() : b.msaUrl.c_str());
                 ImGui::SameLine(ImGui::GetContentRegionAvail().x - 208.0f);
                 if (AccentButton("Copy Code", ImVec2(100, 28))) {
                     ImGui::SetClipboardText(b.msaCode.c_str());
@@ -862,6 +865,8 @@ static void render_toast_overlay(UiState& ui, AppAnimState& anim, float dt) {
 }
 
 int main(int argc, char** argv) {
+    isanc_guard::init(&isanc_security_report_tamper, reinterpret_cast<const void*>(&isanc_license_check));
+
     UiState ui;
     std::string data_dir = detect_data_dir(argc, argv, ui.project_root);
     ui.asset_dir = ui.project_root + "/native-ui/assets";
@@ -870,13 +875,17 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--check") == 0) {
             isanc_core_init(data_dir.c_str());
+            isanc_guard::tick(20.0);
             IsancLicenseInfo info{};
             isanc_license_check(&info);
             std::cout << "ISANC v3.0 Standalone Native Core OK (zero-port, zero-node)\n"
                       << "  data_dir : " << data_dir << "\n"
                       << "  hwid     : " << info.hwid << "\n"
                       << "  licensed : " << (info.valid ? "YES" : "NO")
-                      << " (" << info.days_left << "d) - " << info.status_msg << "\n";
+                      << " (" << info.days_left << "d) - " << info.status_msg << "\n"
+                      << "  guard    : baseline=" << (isanc_guard::text_baseline_ready() ? "OK" : "SKIP")
+                      << ", flags=0x" << std::hex << isanc_guard::last_flags()
+                      << ", core_sec=0x" << isanc_security_status() << std::dec << "\n";
             isanc_core_shutdown();
             return 0;
         }
@@ -975,6 +984,7 @@ int main(int argc, char** argv) {
 
         if (time_sec - lic.last_check_sec >= 15.0 && lic.unlock_anim_t < 0.0f) {
             lic.last_check_sec = time_sec;
+            isanc_guard::tick(time_sec);
             lic.refresh();
         }
 

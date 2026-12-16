@@ -5,6 +5,8 @@
 #include "imgui_impl_opengl3.h"
 #include "imgui_impl_sdl2.h"
 #include "isanc_keygen.h"
+#include "isanc_guard.hpp"
+#include "isanc_xorstr.hpp"
 #include "sfx_engine.h"
 #include "win32_clipboard.hpp"
 
@@ -48,25 +50,27 @@ static float damp_local(float cur, float target, float speed, float dt) {
 
 static std::string detect_default_master_key() {
     std::error_code ec;
+    auto owner_dir = ISANC_XOR_CSTR("isanc-owner");
+    auto key_file = ISANC_XOR_CSTR("master.key");
 #ifndef _WIN32
     if (const char* home = std::getenv("HOME")) {
-        fs::path p = fs::path(home) / ".config" / "isanc-owner" / "master.key";
+        fs::path p = fs::path(home) / ".config" / owner_dir.c_str() / key_file.c_str();
         if (fs::exists(p, ec)) return p.string();
     }
 #else
     if (const char* userp = std::getenv("USERPROFILE")) {
-        fs::path p = fs::path(userp) / ".config" / "isanc-owner" / "master.key";
+        fs::path p = fs::path(userp) / ".config" / owner_dir.c_str() / key_file.c_str();
         if (fs::exists(p, ec)) return p.string();
     }
 #endif
-    fs::path local = fs::current_path(ec) / "master.key";
+    fs::path local = fs::current_path(ec) / key_file.c_str();
     if (fs::exists(local, ec)) return local.string();
 #ifndef _WIN32
     if (const char* home = std::getenv("HOME")) {
-        return (fs::path(home) / ".config" / "isanc-owner" / "master.key").string();
+        return (fs::path(home) / ".config" / owner_dir.c_str() / key_file.c_str()).string();
     }
 #endif
-    return "master.key";
+    return key_file.str();
 }
 
 struct IssuedRecord {
@@ -126,14 +130,18 @@ static void draw_backdrop(ImDrawList* dl, ImVec2 pos, ImVec2 size, float t) {
 }
 
 int main(int argc, char** argv) {
+    isanc_guard::init(nullptr, reinterpret_cast<const void*>(&isanc_keygen_check_master));
     std::string def_key = detect_default_master_key();
 
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--check") == 0) {
+            isanc_guard::tick(20.0);
             char pk[128] = {}, err[256] = {};
             int32_t ok = isanc_keygen_check_master(def_key.c_str(), pk, sizeof(pk), err, sizeof(err));
             std::cout << "ISANC v3.0 Owner Licenser GUI OK (master_key=" << def_key
-                      << ", valid=" << ok << ", pubkey=" << pk << ")\n";
+                      << ", valid=" << ok << ", pubkey=" << pk
+                      << ", guard_baseline=" << (isanc_guard::text_baseline_ready() ? "OK" : "SKIP")
+                      << ", guard_flags=0x" << std::hex << isanc_guard::last_flags() << std::dec << ")\n";
             return 0;
         }
     }
@@ -220,6 +228,7 @@ int main(int argc, char** argv) {
         float dt = std::clamp(std::chrono::duration<float>(now - prev).count(), 0.001f, 0.08f);
         prev = now;
         float time_sec = std::chrono::duration<float>(now - app_start).count();
+        isanc_guard::tick(time_sec);
 
         intro_t = std::min(1.0f, intro_t + dt * 2.2f);
         tab_fade = std::min(1.0f, tab_fade + dt * 5.0f);

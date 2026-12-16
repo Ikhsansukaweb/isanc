@@ -5,10 +5,50 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 option(ISANC_HARDEN "Enable standard release hardening (LTO, strip, visibility=hidden, prefix-map)" ON)
-option(ISANC_OLLVM "Enable optional OLLVM Clang passes (-fla -sub -bcf) when using an OLLVM compiler" OFF)
+option(ISANC_OLLVM "Enable selective OLLVM/Hikari Clang passes (-fla -sub -bcf) on isanc_guard only" OFF)
+set(ISANC_OLLVM_PLUGIN "" CACHE FILEPATH "Optional Clang -fpass-plugin path (Pluto/OLLVM) applied selectively to isanc_guard")
 
 set(ISANC_CORE_LIB "" CACHE FILEPATH "Path to Rust static library libisanc_core.a")
 set(ISANC_CORE_INCLUDE "${CMAKE_CURRENT_SOURCE_DIR}/../rust-core/isanc-core/include")
+
+# === Layer 1 + Layer 3: Dedicated Selective Hardened Guard Static Library ===
+# OLLVM/Hikari/Pluto passes are isolated to this target so ImGui/OpenGL/SDL2 stay fast & compact.
+add_library(isanc_guard STATIC
+    src/isanc_guard.cpp
+)
+target_include_directories(isanc_guard PUBLIC src)
+target_compile_options(isanc_guard PRIVATE
+    -O3
+    -Wall
+    -Wextra
+    -Wno-unused-parameter
+)
+if(WIN32)
+    target_compile_definitions(isanc_guard PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+endif()
+if(ISANC_HARDEN)
+    target_compile_options(isanc_guard PRIVATE
+        -fvisibility=hidden
+        -fno-rtti
+        -fdata-sections
+        -ffunction-sections
+        -ffile-prefix-map=${CMAKE_CURRENT_SOURCE_DIR}/..=/isanc
+        -ffile-prefix-map=/home/ikhsan=/u
+    )
+    if(NOT WIN32 AND NOT ISANC_OLLVM AND NOT ISANC_OLLVM_PLUGIN)
+        target_compile_options(isanc_guard PRIVATE -flto)
+    endif()
+endif()
+if(ISANC_OLLVM_PLUGIN AND EXISTS "${ISANC_OLLVM_PLUGIN}")
+    target_compile_options(isanc_guard PRIVATE "-fpass-plugin=${ISANC_OLLVM_PLUGIN}")
+endif()
+if(ISANC_OLLVM)
+    target_compile_options(isanc_guard PRIVATE
+        -mllvm -fla
+        -mllvm -sub
+        -mllvm -bcf
+    )
+endif()
 
 set(IMGUI_SOURCES
     imgui/imgui.cpp
@@ -46,6 +86,7 @@ if(WIN32)
     endif()
 
     target_link_libraries(isanc-desktop PRIVATE
+        isanc_guard
         "${ISANC_CORE_LIB}"
         "${SDL2_MINGW_DIR}/lib/libSDL2.a"
         opengl32
@@ -111,6 +152,7 @@ else()
     )
 
     target_link_libraries(isanc-desktop PRIVATE
+        isanc_guard
         "${ISANC_CORE_LIB}"
         ${SDL2_LIB}
         ${GL_LIB}
@@ -135,7 +177,7 @@ if(ISANC_HARDEN)
         -fdata-sections
         -ffunction-sections
         -ffile-prefix-map=${CMAKE_CURRENT_SOURCE_DIR}/..=/isanc
-        -ffile-prefix-map=/home/ikhsan=/isanc
+        -ffile-prefix-map=/home/ikhsan=/u
     )
     target_link_options(isanc-desktop PRIVATE
         -Wl,--gc-sections
@@ -145,14 +187,6 @@ if(ISANC_HARDEN)
         target_compile_options(isanc-desktop PRIVATE -flto)
         target_link_options(isanc-desktop PRIVATE -flto)
     endif()
-endif()
-
-if(ISANC_OLLVM)
-    target_compile_options(isanc-desktop PRIVATE
-        -mllvm -fla
-        -mllvm -sub
-        -mllvm -bcf
-    )
 endif()
 
 # === Owner Offline Licenser GUI (Linux + Windows .exe) ===
@@ -174,6 +208,7 @@ if(EXISTS "${ISANC_KEYGEN_LIB}")
         src/licenser_main.cpp
     )
     target_include_directories(isanc-licenser PRIVATE
+        src
         imgui
         "${ISANC_KEYGEN_INCLUDE}"
         ${SDL2_INC}
@@ -185,6 +220,7 @@ if(EXISTS "${ISANC_KEYGEN_LIB}")
         )
         target_compile_definitions(isanc-licenser PRIVATE SDL_MAIN_HANDLED WIN32_LEAN_AND_MEAN NOMINMAX)
         target_link_libraries(isanc-licenser PRIVATE
+            isanc_guard
             "${ISANC_KEYGEN_LIB}"
             "${SDL2_MINGW_DIR}/lib/libSDL2.a"
             opengl32 ws2_32 bcrypt userenv ntdll synchronization ole32 oleaut32 uuid imm32 setupapi version winmm gdi32 user32 shell32 advapi32 cfgmgr32
@@ -193,6 +229,7 @@ if(EXISTS "${ISANC_KEYGEN_LIB}")
     else()
         target_include_directories(isanc-licenser PRIVATE /usr/include)
         target_link_libraries(isanc-licenser PRIVATE
+            isanc_guard
             "${ISANC_KEYGEN_LIB}"
             ${SDL2_LIB}
             ${GL_LIB}
@@ -200,5 +237,15 @@ if(EXISTS "${ISANC_KEYGEN_LIB}")
         )
     endif()
     target_compile_options(isanc-licenser PRIVATE -O3 -Wall -Wno-unused-parameter)
+    if(ISANC_HARDEN)
+        target_compile_options(isanc-licenser PRIVATE
+            -fvisibility=hidden
+            -fno-rtti
+            -fdata-sections
+            -ffunction-sections
+            -ffile-prefix-map=${CMAKE_CURRENT_SOURCE_DIR}/..=/isanc
+            -ffile-prefix-map=/home/ikhsan=/u
+        )
+    endif()
     target_link_options(isanc-licenser PRIVATE -Wl,--gc-sections -s)
 endif()

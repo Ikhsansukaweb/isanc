@@ -4,6 +4,7 @@ use anyhow::{bail, Context, Result};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use chrono::Utc;
+use obfstr::obfstr;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -11,8 +12,10 @@ use std::path::Path;
 use std::time::Duration;
 use uuid::Uuid;
 
-// Official Mojang Bedrock root public key used in the client identity chain JWT
-const MOJANG_ROOT_PUBKEY: &str = "MHYwEAYHKoZIzj0CAQYFK4EEACIDYgAECRXueJeTDqNRRgJi/vlRufByu/2G0i2Ebt6YMar5QX/R0DIIyrJMcUpruK4QveTfogST2QrXafnGm7QpSWRivYUuFUic7J4sP25i+51sL2cA6hM/H7C2L24wL2s8zB1M";
+// Official Mojang Bedrock root public key (decrypted at runtime from obfstr!)
+fn mojang_root_pubkey() -> String {
+    obfstr!("MHYwEAYHKoZIzj0CAQYFK4EEACIDYgAECRXueJeTDqNRRgJi/vlRufByu/2G0i2Ebt6YMar5QX/R0DIIyrJMcUpruK4QveTfogST2QrXafnGm7QpSWRivYUuFUic7J4sP25i+51sL2cA6hM/H7C2L24wL2s8zB1M").to_string()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MsaDeviceCode {
@@ -68,7 +71,7 @@ pub fn build_offline_auth(username: &str, kp: &ClientKeypair) -> Result<AuthIden
         "exp": now + 3600,
         "iat": now,
         "iss": "self",
-        "aud": "api://auth-minecraft-services/multiplayer",
+        "aud": obfstr!("api://auth-minecraft-services/multiplayer"),
         "cpk": pub_b64,
         "xid": "0",
         "xname": username,
@@ -243,8 +246,8 @@ fn load_cached_msa_token(username: &str, cache_dir: &Path) -> Option<CachedMsaTo
                                     refresh_token: rt.to_string(),
                                     access_token: at.to_string(),
                                     expires_at,
-                                    // prismarine-auth legacy tokens use Nintendo Switch client ID 00000000441cc96b
-                                    client_id: "00000000441cc96b".to_string(),
+                                    // prismarine-auth legacy tokens use Nintendo Switch client ID
+                                    client_id: obfstr!("00000000441cc96b").to_string(),
                                 });
                             }
                         }
@@ -309,10 +312,12 @@ async fn request_xsts(
             "UserTokens": [xbl_token]
         }
     });
+    let xsts_url = obfstr!("https://xsts.auth.xboxlive.com/xsts/authorize").to_string();
+    let xbl_ver_hdr = obfstr!("x-xbl-contract-version").to_string();
     let resp = post_json_retry(
         http,
-        "https://xsts.auth.xboxlive.com/xsts/authorize",
-        &[("x-xbl-contract-version", "1")],
+        &xsts_url,
+        &[(xbl_ver_hdr.as_str(), "1")],
         &payload,
         &format!("XSTS ({relying_party})"),
     )
@@ -357,10 +362,12 @@ where
         .collect();
     let cache_path = cache_dir.join(format!("msa_{safe_name}.json"));
 
-    const CLIENT_ID_SWITCH: &str = "00000000441cc96b"; // Official Minecraft Nintendo Switch (prismarine-auth compatible!)
-    const CLIENT_ID_BEDROCK: &str = "0000000048183522"; // Official Minecraft Bedrock Live OAuth
-    let client_id = CLIENT_ID_SWITCH;
-    let scope = "service::user.auth.xboxlive.com::MBI_SSL";
+    let client_id_switch = obfstr!("00000000441cc96b").to_string(); // Official Minecraft Nintendo Switch (prismarine-auth compatible!)
+    let client_id_bedrock = obfstr!("0000000048183522").to_string(); // Official Minecraft Bedrock Live OAuth
+    let client_id = client_id_switch.as_str();
+    let scope = obfstr!("service::user.auth.xboxlive.com::MBI_SSL").to_string();
+    let live_token_url = obfstr!("https://login.live.com/oauth20_token.srf").to_string();
+    let live_connect_url = obfstr!("https://login.live.com/oauth20_connect.srf").to_string();
 
     let mut msa_access = String::new();
     let now = Utc::now().timestamp();
@@ -375,20 +382,20 @@ where
             if !cached.client_id.is_empty() {
                 candidates.push(cached.client_id.as_str());
             }
-            if !candidates.contains(&CLIENT_ID_SWITCH) {
-                candidates.push(CLIENT_ID_SWITCH);
+            if !candidates.contains(&client_id_switch.as_str()) {
+                candidates.push(client_id_switch.as_str());
             }
-            if !candidates.contains(&CLIENT_ID_BEDROCK) {
-                candidates.push(CLIENT_ID_BEDROCK);
+            if !candidates.contains(&client_id_bedrock.as_str()) {
+                candidates.push(client_id_bedrock.as_str());
             }
             for cid in candidates {
                 let res = http
-                    .post("https://login.live.com/oauth20_token.srf")
+                    .post(&live_token_url)
                     .form(&[
                         ("client_id", cid),
                         ("grant_type", "refresh_token"),
                         ("refresh_token", cached.refresh_token.as_str()),
-                        ("scope", scope),
+                        ("scope", scope.as_str()),
                     ])
                     .send()
                     .await;
@@ -423,10 +430,10 @@ where
     // 2) If no cached token, run Device Code OAuth flow
     if msa_access.is_empty() {
         let dc_resp: serde_json::Value = http
-            .post("https://login.live.com/oauth20_connect.srf")
+            .post(&live_connect_url)
             .form(&[
                 ("client_id", client_id),
-                ("scope", scope),
+                ("scope", scope.as_str()),
                 ("response_type", "device_code"),
             ])
             .send()
@@ -448,7 +455,7 @@ where
         let verification_uri = dc_resp
             .get("verification_uri")
             .and_then(|v| v.as_str())
-            .unwrap_or("https://microsoft.com/link")
+            .unwrap_or(obfstr!("https://microsoft.com/link"))
             .to_string();
         let interval = dc_resp
             .get("interval")
@@ -461,13 +468,14 @@ where
             verification_uri,
         });
 
+        let dc_grant = obfstr!("urn:ietf:params:oauth:grant-type:device_code").to_string();
         for _ in 0..60 {
             tokio::time::sleep(Duration::from_secs(interval)).await;
             let poll: serde_json::Value = http
-                .post("https://login.live.com/oauth20_token.srf")
+                .post(&live_token_url)
                 .form(&[
                     ("client_id", client_id),
-                    ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+                    ("grant_type", dc_grant.as_str()),
                     ("device_code", device_code.as_str()),
                 ])
                 .send()
@@ -505,19 +513,23 @@ where
     }
 
     // 3) Xbox Live User Token
+    let xbl_rp = obfstr!("http://auth.xboxlive.com").to_string();
+    let xbl_site = obfstr!("user.auth.xboxlive.com").to_string();
+    let xbl_url = obfstr!("https://user.auth.xboxlive.com/user/authenticate").to_string();
+    let xbl_hdr = obfstr!("x-xbl-contract-version").to_string();
     let xbl_payload = serde_json::json!({
-        "RelyingParty": "http://auth.xboxlive.com",
+        "RelyingParty": xbl_rp,
         "TokenType": "JWT",
         "Properties": {
             "AuthMethod": "RPS",
-            "SiteName": "user.auth.xboxlive.com",
+            "SiteName": xbl_site,
             "RpsTicket": format!("t={msa_access}")
         }
     });
     let xbl_resp = post_json_retry(
         &http,
-        "https://user.auth.xboxlive.com/user/authenticate",
-        &[("x-xbl-contract-version", "1")],
+        &xbl_url,
+        &[(xbl_hdr.as_str(), "1")],
         &xbl_payload,
         "XBL Authenticate",
     )
@@ -528,18 +540,21 @@ where
         .context("XBL Token kosong")?;
 
     // 4A) XSTS Token for Minecraft Bedrock Legacy Chain
-    let (xsts_mc, uhs_mc) = request_xsts(&http, xbl_token, "https://multiplayer.minecraft.net/").await?;
+    let mc_rp = obfstr!("https://multiplayer.minecraft.net/").to_string();
+    let (xsts_mc, uhs_mc) = request_xsts(&http, xbl_token, &mc_rp).await?;
 
     // 5A) Minecraft Bedrock Certificate Chain (/authentication)
     let pub_b64 = kp.public_x509_b64()?;
     let auth_hdr = format!("XBL3.0 x={uhs_mc};{xsts_mc}");
+    let mc_auth_url = obfstr!("https://multiplayer.minecraft.net/authentication").to_string();
+    let mc_ua = obfstr!("MCPE/UWP").to_string();
     let mc_payload = serde_json::json!({ "identityPublicKey": pub_b64 });
     let mc_resp = post_json_retry(
         &http,
-        "https://multiplayer.minecraft.net/authentication",
+        &mc_auth_url,
         &[
             ("Authorization", auth_hdr.as_str()),
-            ("User-Agent", "MCPE/UWP"),
+            ("User-Agent", mc_ua.as_str()),
             ("Client-Version", "1.26.60"),
         ],
         &mc_payload,
@@ -589,7 +604,7 @@ where
     // Build client identity chain link JWT (matching bedrock-protocol/src/handshake/login.js)
     let hdr = serde_json::json!({ "alg": "ES384", "x5u": pub_b64 });
     let link_pay = serde_json::json!({
-        "identityPublicKey": MOJANG_ROOT_PUBKEY,
+        "identityPublicKey": mojang_root_pubkey(),
         "certificateAuthority": true
     });
     let client_identity_jwt = kp.sign_jwt(&hdr, &link_pay)?;
@@ -611,10 +626,11 @@ async fn fetch_multiplayer_token(
     pub_b64: &str,
 ) -> Result<String> {
     // 1. XSTS for PlayFab
-    let (xsts_pf, uhs_pf) =
-        request_xsts(http, xbl_token, "https://b980a380.minecraft.playfabapi.com/").await?;
+    let pf_rp = obfstr!("https://b980a380.minecraft.playfabapi.com/").to_string();
+    let (xsts_pf, uhs_pf) = request_xsts(http, xbl_token, &pf_rp).await?;
 
     // 2. PlayFab LoginWithXbox -> SessionTicket
+    let pf_title = obfstr!("20CA2").to_string();
     let pf_payload = serde_json::json!({
         "CreateAccount": true,
         "EncryptedRequest": null,
@@ -636,12 +652,13 @@ async fn fetch_multiplayer_token(
             "UserReadOnlyDataKeys": null
         },
         "PlayerSecret": null,
-        "TitleId": "20CA2",
+        "TitleId": pf_title,
         "XboxToken": format!("XBL3.0 x={uhs_pf};{xsts_pf}")
     });
+    let pf_url = obfstr!("https://20ca2.playfabapi.com/Client/LoginWithXbox").to_string();
     let pf_resp = post_json_retry(
         http,
-        "https://20ca2.playfabapi.com/Client/LoginWithXbox",
+        &pf_url,
         &[],
         &pf_payload,
         "PlayFab LoginWithXbox",
@@ -661,7 +678,7 @@ async fn fetch_multiplayer_token(
             "id": Uuid::new_v4().to_string(),
             "memory": "8589934592",
             "platform": "Windows10",
-            "playFabTitleId": "20CA2",
+            "playFabTitleId": pf_title,
             "storePlatform": "uwp.store",
             "type": "Windows10"
         },
@@ -670,9 +687,10 @@ async fn fetch_multiplayer_token(
             "tokenType": "PlayFab"
         }
     });
+    let mcs_session_url = obfstr!("https://authorization.franchise.minecraft-services.net/api/v1.0/session/start").to_string();
     let mcs_resp = post_json_retry(
         http,
-        "https://authorization.franchise.minecraft-services.net/api/v1.0/session/start",
+        &mcs_session_url,
         &[],
         &mcs_payload,
         "Minecraft Services session/start",
@@ -686,13 +704,15 @@ async fn fetch_multiplayer_token(
 
     // 4. Minecraft Services multiplayer/session/start -> signedToken (multiplayerToken JWT)
     let mp_payload = serde_json::json!({ "publicKey": pub_b64 });
+    let mcs_mp_url = obfstr!("https://authorization.franchise.minecraft-services.net/api/v1.0/multiplayer/session/start").to_string();
+    let mp_ua = obfstr!("libhttpclient/1.0.0.0").to_string();
     let mp_resp = post_json_retry(
         http,
-        "https://authorization.franchise.minecraft-services.net/api/v1.0/multiplayer/session/start",
+        &mcs_mp_url,
         &[
             ("Accept", "*/*"),
             ("Authorization", mc_token),
-            ("User-Agent", "libhttpclient/1.0.0.0"),
+            ("User-Agent", mp_ua.as_str()),
             ("Accept-Language", "en-US"),
         ],
         &mp_payload,

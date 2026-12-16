@@ -13,8 +13,9 @@ fn collect_machine_seed() -> String {
         parts.push(uuid.trim().to_string());
     }
     if let Ok(cpu) = std::fs::read_to_string(obfstr!("/proc/cpuinfo")) {
+        let needle = obfstr!("model name").to_string();
         for line in cpu.lines() {
-            if line.starts_with("model name") {
+            if line.starts_with(needle.as_str()) {
                 parts.push(line.trim().to_string());
                 break;
             }
@@ -33,35 +34,35 @@ fn collect_machine_seed() -> String {
 fn collect_machine_seed() -> String {
     use std::process::Command;
     let mut parts = Vec::new();
-    if let Ok(out) = Command::new("reg")
-        .args([
-            "query",
-            r"HKLM\SOFTWARE\Microsoft\Cryptography",
-            "/v",
-            "MachineGuid",
-        ])
+    let reg_cmd = obfstr!("reg").to_string();
+    let arg_q = obfstr!("query").to_string();
+    let arg_k = obfstr!(r"HKLM\SOFTWARE\Microsoft\Cryptography").to_string();
+    let arg_v = obfstr!("/v").to_string();
+    let arg_n = obfstr!("MachineGuid").to_string();
+    if let Ok(out) = Command::new(&reg_cmd)
+        .args([arg_q.as_str(), arg_k.as_str(), arg_v.as_str(), arg_n.as_str()])
         .output()
     {
         let txt = String::from_utf8_lossy(&out.stdout);
         for line in txt.lines() {
-            if line.contains("MachineGuid") {
+            if line.contains(arg_n.as_str()) {
                 if let Some(val) = line.split_whitespace().last() {
                     parts.push(val.trim().to_string());
                 }
             }
         }
     }
-    if let Ok(comp) = std::env::var("COMPUTERNAME") {
+    if let Ok(comp) = std::env::var(obfstr!("COMPUTERNAME")) {
         parts.push(comp);
     }
-    if let Ok(proc_id) = std::env::var("PROCESSOR_IDENTIFIER") {
+    if let Ok(proc_id) = std::env::var(obfstr!("PROCESSOR_IDENTIFIER")) {
         parts.push(proc_id);
     }
-    if let Ok(rev) = std::env::var("PROCESSOR_REVISION") {
+    if let Ok(rev) = std::env::var(obfstr!("PROCESSOR_REVISION")) {
         parts.push(rev);
     }
     if parts.is_empty() {
-        parts.push("windows-default".to_string());
+        parts.push(obfstr!("windows-default").to_string());
     }
     parts.join("|")
 }
@@ -80,7 +81,8 @@ pub fn compute_hwid() -> String {
     let digest = hasher.finalize();
     let hx = hex::encode_upper(&digest[..8]); // 16 hex chars
     format!(
-        "ISANC-{}-{}-{}-{}",
+        "{}-{}-{}-{}-{}",
+        obfstr!("ISANC"),
         &hx[0..4],
         &hx[4..8],
         &hx[8..12],

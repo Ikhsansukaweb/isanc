@@ -8,6 +8,7 @@ pub mod bot;
 pub mod features;
 pub mod license;
 pub mod manager;
+pub mod security;
 pub mod storage;
 pub mod transport;
 pub mod world;
@@ -96,6 +97,7 @@ fn alloc_cstring(s: &str) -> *mut c_char {
 
 #[no_mangle]
 pub extern "C" fn isanc_core_init(data_dir: *const c_char) -> i32 {
+    let _ = crate::security::run_runtime_sweep();
     if CORE.get().is_some() {
         return 1;
     }
@@ -137,6 +139,16 @@ pub extern "C" fn isanc_free_buffer(buf: IsancBuffer) {
             let _ = Vec::from_raw_parts(buf.ptr, buf.len, buf.cap);
         }
     }
+}
+
+#[no_mangle]
+pub extern "C" fn isanc_security_report_tamper(poison_mask: u64) {
+    crate::security::report_external_tamper(poison_mask);
+}
+
+#[no_mangle]
+pub extern "C" fn isanc_security_status() -> u64 {
+    crate::security::last_flags()
 }
 
 #[no_mangle]
