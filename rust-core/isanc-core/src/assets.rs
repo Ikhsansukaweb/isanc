@@ -15,6 +15,7 @@ pub fn get_embedded_asset(name: &str) -> Option<&'static [u8]> {
         "fonts/VarelaRound-Regular.ttf" => Some(include_bytes!("../../../native-ui/assets/fonts/VarelaRound-Regular.ttf")),
         "images/isanc_hero.png" => Some(include_bytes!("../../../native-ui/assets/images/isanc_hero.png")),
         "images/isanc_logo.png" => Some(include_bytes!("../../../native-ui/assets/images/isanc_logo.png")),
+        "textures/blocks_atlas.png" => Some(include_bytes!("../../../native-ui/assets/textures/blocks_atlas.png")),
         _ => None,
     }
 }

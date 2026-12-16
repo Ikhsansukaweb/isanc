@@ -126,7 +126,7 @@ private:
     uint64_t cached_version_ = 0;
 
     bool ensureFbo(int w, int h);
-    void buildProceduralAtlas();
+    void loadBlockAtlas();
     void syncSkinTextures(const World3DSnapshot& snap);
     void rebuildWorldMesh(const World3DSnapshot& snap);
     void computeMatrices(
@@ -137,6 +137,7 @@ private:
         float outRight[3],
         float outUp[3],
         float outFwd[3],
-        float outCenter[3]
+        float outCenter[3],
+        float outEye[3]
     ) const;
 };

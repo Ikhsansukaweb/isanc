@@ -824,12 +824,6 @@ static void render_top_navbar(UiState& ui, const BackendSnapshot& snap, LicenseU
             ImVec2 pmax(pmin.x + anim.nav_pill_w, nav_origin.y + btn_y + btn_h);
             dl->AddRectFilled(pmin, pmax, ImGui::GetColorU32(g_theme.accent_dim), sc(9.0f));
             dl->AddRect(pmin, pmax, ImGui::GetColorU32(ImVec4(g_theme.accent.x, g_theme.accent.y, g_theme.accent.z, 0.72f)), sc(9.0f), 0, 1.3f);
-            dl->AddRectFilled(
-                ImVec2(pmin.x + sc(10.0f), pmax.y - 2.5f),
-                ImVec2(pmax.x - sc(10.0f), pmax.y),
-                ImGui::GetColorU32(g_theme.accent),
-                2.0f
-            );
         }
 
         for (size_t ni = 0; ni < 6; ++ni) {

@@ -1006,7 +1006,16 @@ pub fn dispatch(core: &IsancCore, method: &str, raw_path: &str, body_str: &str) 
                 }
                 "autolava/stop" => {
                     core.team.leave("autolava", bot_id);
-                    bot.state.lock().unwrap().autolava.stop();
+                    let mut st = bot.state.lock().unwrap();
+                    st.autolava.stop();
+                    if matches!(
+                        st.auto_order.owner,
+                        crate::features::OrderOwner::AutoLavaBucket
+                            | crate::features::OrderOwner::AutoLavaDirt
+                            | crate::features::OrderOwner::AutoLavaFood
+                    ) {
+                        st.auto_order.cancel();
+                    }
                 }
                 "autolava/config" => {
                     if let Ok(cfg) = serde_json::from_value::<AutoLavaConfig>(body.clone()) {
@@ -1037,18 +1046,6 @@ pub fn dispatch(core: &IsancCore, method: &str, raw_path: &str, body_str: &str) 
                         bot.state.lock().unwrap().schematic.update_config(cfg);
                     }
                 }
-                "schematic/chest" => {
-                    let act = body.get("action").and_then(|v| v.as_str()).unwrap_or("add");
-                    let mut st = bot.state.lock().unwrap();
-                    if act == "clear" {
-                        st.schematic.clear_supply_chests();
-                    } else {
-                        let x = body.get("x").and_then(|v| v.as_i64()).unwrap_or(st.pos_x.floor() as i64) as i32;
-                        let y = body.get("y").and_then(|v| v.as_i64()).unwrap_or((st.pos_y - 1.62).floor() as i64) as i32;
-                        let z = body.get("z").and_then(|v| v.as_i64()).unwrap_or(st.pos_z.floor() as i64) as i32;
-                        st.schematic.add_supply_chest(x, y, z);
-                    }
-                }
                 "schematic/start" => {
                     let mut st = bot.state.lock().unwrap();
                     if let Some(tm) = body.get("teamMode").and_then(|v| v.as_bool()) {
@@ -1059,12 +1056,23 @@ pub fn dispatch(core: &IsancCore, method: &str, raw_path: &str, body_str: &str) 
                     } else {
                         core.team.leave("autobuild", bot_id);
                     }
+                    st.autobuild_order_retry_ms = 0;
                     st.schematic.start();
                 }
-                "schematic/pause" => bot.state.lock().unwrap().schematic.pause(),
+                "schematic/pause" => {
+                    let mut st = bot.state.lock().unwrap();
+                    st.schematic.pause();
+                    if st.auto_order.owner == crate::features::OrderOwner::AutoBuilder {
+                        st.auto_order.cancel();
+                    }
+                }
                 "schematic/stop" => {
                     core.team.leave("autobuild", bot_id);
-                    bot.state.lock().unwrap().schematic.stop();
+                    let mut st = bot.state.lock().unwrap();
+                    st.schematic.stop();
+                    if st.auto_order.owner == crate::features::OrderOwner::AutoBuilder {
+                        st.auto_order.cancel();
+                    }
                 }
                 "schematic/scan" | "schematic/materials" => {
                     let mats = bot.state.lock().unwrap().schematic.material_summary();

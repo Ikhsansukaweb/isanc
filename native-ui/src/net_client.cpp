@@ -455,6 +455,12 @@ bool BackendClient::parse_bots_json(const std::string& body, std::vector<BotSnap
                 s.schematic.epTeamMode = ep.get("teamMode").as_bool(false);
                 s.schematic.epMaxReach = static_cast<float>(ep.get("maxReach").as_double(4.35));
                 s.schematic.epPlaceDelayMs = ep.get("placeDelayMs").as_int(210);
+                s.schematic.epAutoOrder = ep.get("autoOrderEnabled").as_bool(true);
+                s.schematic.epTryAhFirst = ep.get("tryAhFirst").as_bool(true);
+                s.schematic.epOrderMarkupPct = static_cast<int>(ep.get("orderMarkupPct").as_double(5.0));
+                s.schematic.epMaxPrice = ep.get("maxPricePerItem").as_int(0);
+                s.schematic.epFallbackPrice = ep.get("fallbackUnitPrice").as_int(150);
+                s.schematic.epReserveBal = ep.get("reserveBalance").as_int(0);
             }
             const auto& org = sc.get("origin");
             if (org.is_object()) {
@@ -463,7 +469,6 @@ bool BackendClient::parse_bots_json(const std::string& body, std::vector<BotSnap
                 s.schematic.originY = org.get("y").as_int(-50);
                 s.schematic.originZ = org.get("z").as_int(0);
             }
-            s.schematic.chestCount = static_cast<int>(sc.get("supplyChests").arr.size());
         }
 
         const auto& qr = b.get("quarry");

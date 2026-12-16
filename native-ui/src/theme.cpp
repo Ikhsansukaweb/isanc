@@ -248,10 +248,12 @@ void apply_lucifer_theme(int preset, float rounding, const float* custom_rgb) {
     c[ImGuiCol_HeaderHovered]        = ImVec4(g_theme.accent.x, g_theme.accent.y, g_theme.accent.z, 0.26f);
     c[ImGuiCol_HeaderActive]         = ImVec4(g_theme.accent.x, g_theme.accent.y, g_theme.accent.z, 0.44f);
     c[ImGuiCol_Separator]            = ImVec4(g_theme.border.x, g_theme.border.y, g_theme.border.z, 0.72f);
-    c[ImGuiCol_Tab]                  = ImVec4(0, 0, 0, 0);
-    c[ImGuiCol_TabHovered]           = ImVec4(0.12f, 0.145f, 0.21f, 0.90f);
-    c[ImGuiCol_TabSelected]          = g_theme.accent_dim;
-    c[ImGuiCol_TabSelectedOverline]  = g_theme.accent;
+    c[ImGuiCol_Tab]                       = ImVec4(0, 0, 0, 0);
+    c[ImGuiCol_TabHovered]                = ImVec4(0.12f, 0.145f, 0.21f, 0.90f);
+    c[ImGuiCol_TabSelected]               = g_theme.accent_dim;
+    c[ImGuiCol_TabSelectedOverline]       = ImVec4(0, 0, 0, 0);
+    c[ImGuiCol_TabDimmedSelectedOverline] = ImVec4(0, 0, 0, 0);
+    c[ImGuiCol_NavCursor]                 = ImVec4(0, 0, 0, 0);
     c[ImGuiCol_TableHeaderBg]        = ImVec4(0.088f, 0.102f, 0.146f, 1.0f);
     c[ImGuiCol_TableBorderStrong]    = g_theme.border;
     c[ImGuiCol_TableBorderLight]     = ImVec4(0.11f, 0.128f, 0.178f, 0.65f);

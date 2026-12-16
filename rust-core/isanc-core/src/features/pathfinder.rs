@@ -44,7 +44,7 @@ pub fn is_passable(world: &WorldTracker, x: i32, y: i32, z: i32) -> bool {
 
 #[inline]
 pub fn is_walkable_stand(world: &WorldTracker, x: i32, y: i32, z: i32) -> bool {
-    world.is_solid(x, y - 1, z)
+    world.is_standable_solid(x, y - 1, z)
         && !world.is_lava_any(x, y - 1, z)
         && is_passable(world, x, y, z)
         && is_passable(world, x, y + 1, z)
@@ -187,7 +187,7 @@ pub fn find_path_3d(
                     if !is_passable(world, nx, ny, nz) {
                         break;
                     }
-                    if world.is_solid(nx, ny - 1, nz) && !world.is_lava_any(nx, ny - 1, nz) {
+                    if world.is_standable_solid(nx, ny - 1, nz) && !world.is_lava_any(nx, ny - 1, nz) {
                         try_push(Node3 { x: nx, y: ny, z: nz }, 115 + drop * 25);
                         break;
                     }
@@ -274,5 +274,61 @@ mod tests {
         // Direct test climbing onto the 1-block platform (0,64,0) -> (4,65,0)
         let climb = find_path_3d(&wt, 0.5, 64.0 + 1.62, 0.5, 4.5, 65.0, 0.5, 2048);
         assert!(climb.iter().any(|&(_, py, _)| (py - (65.0 + 1.62)).abs() < 0.1), "expected climb to Y=65");
+    }
+
+    #[test]
+    fn astar_walks_flat_through_tall_grass_and_flowers_without_jumping() {
+        let mut wt = WorldTracker::new();
+        let grass_blk = PALETTE.find_first_state("grass_block").unwrap_or(1);
+        let tall_grass = PALETTE.find_first_state("tall_grass").expect("tall_grass");
+        let short_grass = PALETTE.find_first_state("short_grass").expect("short_grass");
+        let bush = PALETTE.find_first_state("bush").expect("bush");
+        let leaf_litter = PALETTE.find_first_state("leaf_litter").expect("leaf_litter");
+        let wildflowers = PALETTE.find_first_state("wildflowers").expect("wildflowers");
+
+        for x in 0..=8 {
+            for z in -1..=1 {
+                wt.set_block(x, 63, z, grass_blk);
+            }
+        }
+        // Cover the walking lane with passable foliage!
+        wt.set_block(2, 64, 0, tall_grass);
+        wt.set_block(2, 65, 0, tall_grass);
+        wt.set_block(3, 64, 0, short_grass);
+        wt.set_block(4, 64, 0, bush);
+        wt.set_block(5, 64, 0, leaf_litter);
+        wt.set_block(6, 64, 0, wildflowers);
+
+        assert!(!wt.is_solid(2, 64, 0), "tall_grass must be non-solid");
+        assert!(!wt.is_solid(3, 64, 0), "short_grass must be non-solid");
+        assert!(!wt.is_solid(4, 64, 0), "bush must be non-solid");
+        assert!(!wt.is_solid(5, 64, 0), "leaf_litter must be non-solid");
+        assert!(!wt.is_solid(6, 64, 0), "wildflowers must be non-solid");
+
+        let path = find_path_3d(&wt, 0.5, 65.62, 0.5, 7.5, 64.0, 0.5, 1024);
+        assert!(!path.is_empty());
+        // Every single waypoint must stay flat at Y=64+1.62 = 65.62 (NO jumping onto grass!)
+        for wp in &path {
+            assert!((wp.1 - 65.62).abs() < 0.05, "unexpected jump waypoint y={}", wp.1);
+        }
+    }
+
+    #[test]
+    fn astar_routes_around_fence_without_trying_to_climb() {
+        let mut wt = WorldTracker::new();
+        let stone = PALETTE.find_first_state("stone").unwrap_or(1);
+        let fence = PALETTE.find_first_state("oak_fence").expect("oak_fence");
+        for x in 0..=6 {
+            for z in -2..=2 {
+                wt.set_block(x, 63, z, stone);
+            }
+        }
+        wt.set_block(3, 64, 0, fence);
+        assert!(wt.is_unclimbable(3, 64, 0), "fence must be unclimbable");
+        assert!(!wt.is_standable_solid(3, 64, 0), "cannot plan to jump onto fence");
+
+        let path = find_path_3d(&wt, 1.5, 65.62, 0.5, 5.5, 64.0, 0.5, 1024);
+        assert!(!path.is_empty());
+        assert!(!path.iter().any(|p| p.1 > 65.8), "must detour around fence instead of jumping onto it");
     }
 }

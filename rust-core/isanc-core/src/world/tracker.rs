@@ -261,6 +261,22 @@ impl WorldTracker {
             .unwrap_or(false)
     }
 
+    /// True only for solid blocks that a player can reliably stand on / jump up onto
+    /// (excludes passable foliage/grass/flowers/carpets AND 1.5-block unclimbable fences/walls/panes/cactus).
+    #[inline]
+    pub fn is_standable_solid(&self, x: i32, y: i32, z: i32) -> bool {
+        self.get_block_info(x, y, z)
+            .map(|b| b.is_solid() && !b.is_unclimbable())
+            .unwrap_or(false)
+    }
+
+    #[inline]
+    pub fn is_unclimbable(&self, x: i32, y: i32, z: i32) -> bool {
+        self.get_block_info(x, y, z)
+            .map(|b| b.is_unclimbable())
+            .unwrap_or(false)
+    }
+
     #[inline]
     pub fn is_lava_source(&self, x: i32, y: i32, z: i32) -> bool {
         self.get_block_info(x, y, z)

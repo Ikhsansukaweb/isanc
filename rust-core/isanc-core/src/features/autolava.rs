@@ -8,6 +8,18 @@ use std::collections::HashSet;
 pub struct AutoLavaConfig {
     #[serde(default = "def_markup", alias = "priceMarkupPct")]
     pub order_price_markup_pct: f64,
+    #[serde(default)]
+    pub price_offset: i64,
+    #[serde(default)]
+    pub max_price_per_bucket: i64,
+    #[serde(default = "def_fallback_bucket_price")]
+    pub fallback_price: i64,
+    #[serde(default)]
+    pub max_order_amount: i32,
+    #[serde(default)]
+    pub reserve_balance: i64,
+    #[serde(default = "def_true")]
+    pub collect_half_inventory: bool,
     #[serde(default = "def_tax")]
     pub order_tax_pct: f64,
     #[serde(default = "def_search_r", alias = "scanRadius")]
@@ -18,8 +30,12 @@ pub struct AutoLavaConfig {
     pub auto_bridge: bool,
     #[serde(default = "def_true")]
     pub auto_buy_dirt: bool,
+    #[serde(default = "def_max_dirt_price")]
+    pub max_dirt_stack_price: i64,
     #[serde(default = "def_true")]
     pub auto_buy_food: bool,
+    #[serde(default = "def_max_food_price")]
+    pub max_food_stack_price: i64,
     #[serde(default = "def_food_item")]
     pub food_item: String,
     #[serde(default = "def_min_food")]
@@ -33,28 +49,39 @@ pub struct AutoLavaConfig {
 }
 
 fn def_markup() -> f64 { 5.0 }
+fn def_fallback_bucket_price() -> i64 { 2500 }
+fn def_max_dirt_price() -> i64 { 50_000 }
+fn def_max_food_price() -> i64 { 80_000 }
 fn def_tax() -> f64 { 2.0 }
 fn def_search_r() -> i32 { 96 }
 fn def_profit_share() -> f64 { 50.0 }
 fn def_true() -> bool { true }
 fn def_food_item() -> String { "golden_carrot".into() }
 fn def_min_food() -> i32 { 16 }
-fn def_min_dirt() -> i32 { 32 }
+fn def_min_dirt() -> i32 { 8 }
 fn def_rtp_cmd() -> String { "/rtp nether".into() }
 
 impl Default for AutoLavaConfig {
     fn default() -> Self {
         Self {
             order_price_markup_pct: 5.0,
+            price_offset: 0,
+            max_price_per_bucket: 0,
+            fallback_price: 2500,
+            max_order_amount: 0,
+            reserve_balance: 0,
+            collect_half_inventory: true,
             order_tax_pct: 2.0,
             lava_search_radius: 96,
             profit_pay_pct: 50.0,
             auto_bridge: true,
             auto_buy_dirt: true,
+            max_dirt_stack_price: 50_000,
             auto_buy_food: true,
+            max_food_stack_price: 80_000,
             food_item: "golden_carrot".into(),
             min_food_count: 16,
-            min_bridge_blocks: 32,
+            min_bridge_blocks: 8,
             rtp_command: "/rtp nether".into(),
             team_mode: false,
         }
@@ -109,6 +136,9 @@ pub struct AutoLavaSnapshot {
 pub enum AutoLavaStep {
     Idle,
     SendCommand(String),
+    OrderBuckets,
+    BuyAhDirt,
+    BuyAhFood,
     ScoopSource(i32, i32, i32),
     WalkTo(f64, f64, f64),
     BridgeAt(i32, i32, i32),
@@ -127,6 +157,9 @@ pub struct AutoLavaEngine {
     pub last_action_ms: i64,
     pub last_rtp_ms: i64,
     pub last_sell_trigger_ms: i64,
+    pub order_retry_after_ms: i64,
+    pub dirt_retry_after_ms: i64,
+    pub food_retry_after_ms: i64,
     pub cycle_start_balance: i64,
     pub team_slot: usize,
     pub team_total: usize,
@@ -151,6 +184,9 @@ impl AutoLavaEngine {
             last_action_ms: 0,
             last_rtp_ms: 0,
             last_sell_trigger_ms: 0,
+            order_retry_after_ms: 0,
+            dirt_retry_after_ms: 0,
+            food_retry_after_ms: 0,
             cycle_start_balance: 0,
             team_slot: 0,
             team_total: 1,
@@ -166,6 +202,9 @@ impl AutoLavaEngine {
         self.status_text = "Starting Auto-Lava cycle (/bal)...".into();
         self.skipped_sources.clear();
         self.last_sell_trigger_ms = 0;
+        self.order_retry_after_ms = 0;
+        self.dirt_retry_after_ms = 0;
+        self.food_retry_after_ms = 0;
     }
 
     pub fn stop(&mut self) {
@@ -366,19 +405,37 @@ impl AutoLavaEngine {
             return AutoLavaStep::Idle;
         }
 
-        // Need empty buckets?
+        // 1) Auto-Buy Golden Carrot from /ah if food low and we have free space
+        if self.config.auto_buy_food
+            && self.inv.food_count < self.config.min_food_count.max(1)
+            && self.inv.free_slots >= 1
+            && now_ms >= self.food_retry_after_ms
+        {
+            self.state = "buying_food".into();
+            self.status_text = format!("Buying {} from /ah...", self.config.food_item);
+            return AutoLavaStep::BuyAhFood;
+        }
+
+        // 2) Auto-Buy Dirt from /ah if auto-bridge enabled and dirt low
+        if self.config.auto_bridge
+            && self.config.auto_buy_dirt
+            && self.inv.bridge_blocks < self.config.min_bridge_blocks.max(1)
+            && self.inv.free_slots >= 1
+            && now_ms >= self.dirt_retry_after_ms
+        {
+            self.state = "buying_dirt".into();
+            self.status_text = "Buying dirt stack from /ah dirt...".into();
+            return AutoLavaStep::BuyAhDirt;
+        }
+
+        // 3) Need empty buckets -> run full DonutSMP /order buckets -> Your Orders -> New Order -> Wait -> Collect!
         if self.inv.empty_buckets == 0 {
-            if self.state == "check_balance" {
-                self.state = "check_market_order".into();
-                self.status_text = "Checking /bal for bucket order...".into();
-                return AutoLavaStep::SendCommand("/bal".into());
+            if now_ms >= self.order_retry_after_ms {
+                self.state = "ordering_buckets".into();
+                self.status_text = "Starting /order buckets pipeline...".into();
+                return AutoLavaStep::OrderBuckets;
             }
-            if self.state == "check_market_order" {
-                self.state = "wait_delivery".into();
-                self.status_text = "Checking /order buckets...".into();
-                return AutoLavaStep::SendCommand("/order buckets".into());
-            }
-            self.status_text = "Waiting for empty buckets".into();
+            self.status_text = "Waiting before retrying bucket order...".into();
             return AutoLavaStep::Idle;
         }
 

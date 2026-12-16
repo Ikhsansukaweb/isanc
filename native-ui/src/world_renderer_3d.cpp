@@ -1,4 +1,5 @@
 #include "world_renderer_3d.h"
+#include "isanc_core.h"
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -165,57 +166,32 @@ static GLuint compileProgram(const char* vsSrc, const char* fsSrc) {
     return prog;
 }
 
-static constexpr int ATLAS_COLS = 8;
+static constexpr int ATLAS_COLS = 16;
 static constexpr int ATLAS_ROWS = 16;
 static constexpr int TILE_PX = 16;
-static constexpr int ATLAS_W = ATLAS_COLS * TILE_PX; // 128
+static constexpr int ATLAS_W = ATLAS_COLS * TILE_PX; // 256
 static constexpr int ATLAS_H = ATLAS_ROWS * TILE_PX; // 256
 
-// Deterministic pixel hash for crisp Minecraft-style pixel art
-static inline uint32_t pixHash(int x, int y, int seed) {
-    uint32_t h = static_cast<uint32_t>(x) * 374761393u + static_cast<uint32_t>(y) * 668265263u + static_cast<uint32_t>(seed) * 1442695041u;
-    h = (h ^ (h >> 13)) * 1274126177u;
-    return h ^ (h >> 16);
-}
-
-static inline uint8_t clampByte(int v) {
-    return static_cast<uint8_t>(std::max(0, std::min(255, v)));
-}
-
-static void setPx(std::vector<uint8_t>& img, int tileIdx, int px, int py, uint8_t r, uint8_t g, uint8_t b, uint8_t a = 255) {
-    int tx = (tileIdx % ATLAS_COLS) * TILE_PX;
-    int ty = (tileIdx / ATLAS_COLS) * TILE_PX;
-    int x = tx + px;
-    int y = ty + py;
-    size_t off = static_cast<size_t>((y * ATLAS_W + x) * 4);
-    img[off + 0] = r;
-    img[off + 1] = g;
-    img[off + 2] = b;
-    img[off + 3] = a;
-}
-
-static void fillNoiseTile(std::vector<uint8_t>& img, int tileIdx, int r, int g, int b, int variance, int seed, uint8_t alpha = 255) {
-    for (int y = 0; y < 16; ++y) {
-        for (int x = 0; x < 16; ++x) {
-            int n = static_cast<int>(pixHash(x, y, seed) % (variance * 2 + 1)) - variance;
-            setPx(img, tileIdx, x, y, clampByte(r + n), clampByte(g + n), clampByte(b + n), alpha);
-        }
-    }
-}
-
 // Tile index mapping for top / side / bottom per matId (1..62)
-// Special extra tiles occupy indices 64..70:
-// 64 = grass_side, 65 = log_top, 66 = chest_top, 67 = piston_top, 68 = hopper_top, 69 = observer_top, 70 = farmland_top
+// Authentic Minecraft 1.21.4 face tiles in blocks_atlas.png (16x16 grid):
+// 64 = grass_side (+overlay), 65 = oak_log_top, 66 = chest_top, 67 = piston_top,
+// 68 = hopper_top, 69 = observer_top, 70 = farmland_moist, 71 = deepslate_top,
+// 72 = piston_bottom, 73 = observer_front, 74 = redstone_dust, 75 = smooth_stone,
+// 76 = end_portal_frame_top
 static int tileForFace(uint8_t matId, int face) {
     // face: 0=+Y(top), 1=-Y(bottom), 2=+X, 3=-X, 4=+Z, 5=-Z
     if (matId == 1) { // grass_block
         if (face == 0) return 1;
         if (face == 1) return 2;
-        return 64; // dirt + lush grass fringe!
+        return 64;
     }
     if (matId == 3) { // farmland
         if (face == 0) return 70;
         return 2;
+    }
+    if (matId == 7) { // deepslate
+        if (face == 0 || face == 1) return 71;
+        return 7;
     }
     if (matId == 11) { // log
         if (face == 0 || face == 1) return 65;
@@ -231,11 +207,25 @@ static int tileForFace(uint8_t matId, int face) {
     }
     if (matId == 20) { // piston
         if (face == 0) return 67;
+        if (face == 1) return 72;
         return 20;
     }
     if (matId == 21) { // observer/machine
-        if (face == 0) return 69;
+        if (face == 0 || face == 1) return 69;
+        if (face == 4) return 73;
         return 21;
+    }
+    if (matId == 22) { // redstone / rails
+        if (face == 0) return 74;
+        return 22;
+    }
+    if (matId == 39) { // smooth stone slab
+        if (face == 0 || face == 1) return 75;
+        return 39;
+    }
+    if (matId == 62) { // end portal frame
+        if (face == 0) return 76;
+        return 62;
     }
     return (matId < 63) ? static_cast<int>(matId) : 4;
 }
@@ -327,6 +317,53 @@ static void emitFaceQuad(
 
     dst.push_back(q[0]); dst.push_back(q[1]); dst.push_back(q[2]);
     dst.push_back(q[0]); dst.push_back(q[2]); dst.push_back(q[3]);
+}
+
+static void emitBoxAllFaces(
+    std::vector<BlockVert>& dst,
+    float bx, float by, float bz,
+    float sx, float sy, float sz,
+    uint8_t matId,
+    float emissive
+) {
+    for (int f = 0; f < 6; ++f) {
+        emitFaceQuad(dst, bx, by, bz, sx, sy, sz, f, tileForFace(matId, f), emissive);
+    }
+}
+
+/// Authentic Minecraft crossed-X plant billboard (tall/short grass, flowers, crops, saplings)
+static void emitCrossPlant(
+    std::vector<BlockVert>& dst,
+    float bx, float by, float bz,
+    int tileIdx
+) {
+    const float u0 = static_cast<float>(tileIdx % ATLAS_COLS) / static_cast<float>(ATLAS_COLS);
+    const float v0 = static_cast<float>(tileIdx / ATLAS_COLS) / static_cast<float>(ATLAS_ROWS);
+    const float du = 1.0f / static_cast<float>(ATLAS_COLS);
+    const float dv = 1.0f / static_cast<float>(ATLAS_ROWS);
+    const float eps = 0.0005f;
+    const float ua = u0 + eps, ub = u0 + du - eps;
+    const float va = v0 + eps, vb = v0 + dv - eps;
+
+    float x0 = bx + 0.12f, x1 = bx + 0.88f;
+    float y0 = by,         y1 = by + 0.90f;
+    float z0 = bz + 0.12f, z1 = bz + 0.88f;
+
+    // Diagonal 1
+    BlockVert a0 = { x0, y1, z0, ua, va, 0.92f, 0.0f };
+    BlockVert a1 = { x0, y0, z0, ua, vb, 0.92f, 0.0f };
+    BlockVert a2 = { x1, y0, z1, ub, vb, 0.92f, 0.0f };
+    BlockVert a3 = { x1, y1, z1, ub, va, 0.92f, 0.0f };
+    dst.push_back(a0); dst.push_back(a1); dst.push_back(a2);
+    dst.push_back(a0); dst.push_back(a2); dst.push_back(a3);
+
+    // Diagonal 2
+    BlockVert b0 = { x0, y1, z1, ua, va, 0.84f, 0.0f };
+    BlockVert b1 = { x0, y0, z1, ua, vb, 0.84f, 0.0f };
+    BlockVert b2 = { x1, y0, z0, ub, vb, 0.84f, 0.0f };
+    BlockVert b3 = { x1, y1, z0, ub, va, 0.84f, 0.0f };
+    dst.push_back(b0); dst.push_back(b1); dst.push_back(b2);
+    dst.push_back(b0); dst.push_back(b2); dst.push_back(b3);
 }
 
 static void emitColoredBox(
@@ -588,11 +625,13 @@ out vec2 vUV;
 out float vShade;
 out float vEmissive;
 out float vHeightTint;
+out vec3 vWorldPos;
 void main() {
     gl_Position = uMVP * vec4(aPos, 1.0);
     vUV = aUV;
     vShade = aShade;
     vEmissive = aEmissive;
+    vWorldPos = aPos;
     float h = clamp(0.92 + aPos.y * 0.0085, 0.72, 1.16);
     vHeightTint = mix(1.0, h, uHeightStrength);
 }
@@ -602,12 +641,34 @@ in vec2 vUV;
 in float vShade;
 in float vEmissive;
 in float vHeightTint;
+in vec3 vWorldPos;
 uniform sampler2D uAtlas;
 uniform vec3 uAmbient;
+uniform vec3 uCamEye;
+uniform vec3 uCamTarget;
+uniform float uCamCullRadius;
+uniform float uSightCullRadius;
 out vec4 FragColor;
 void main() {
+    // 1) Camera Inside-Block Cutaway: hide any block enclosing or pressing into the camera!
+    if (uCamCullRadius > 0.01) {
+        if (length(vWorldPos - uCamEye) < uCamCullRadius) discard;
+    }
+    // 2) Camera-to-Target Sightline Cutaway (underground caves / tunnels): clear stone blocking the view above floor level!
+    if (uSightCullRadius > 0.01 && vWorldPos.y > uCamTarget.y + 0.15) {
+        vec3 tgt = uCamTarget + vec3(0.0, 0.9, 0.0);
+        vec3 ab = tgt - uCamEye;
+        float abLenSq = dot(ab, ab);
+        if (abLenSq > 0.25) {
+            float t = dot(vWorldPos - uCamEye, ab) / abLenSq;
+            if (t > 0.0 && t < 0.985) {
+                vec3 closest = uCamEye + ab * t;
+                if (length(vWorldPos - closest) < uSightCullRadius) discard;
+            }
+        }
+    }
     vec4 tex = texture(uAtlas, vUV);
-    if (tex.a < 0.05) discard;
+    if (tex.a < 0.12) discard;
     float light = mix(vShade * vHeightTint, 1.08, vEmissive);
     vec3 col = tex.rgb * light * mix(uAmbient, vec3(1.0), vEmissive);
     FragColor = vec4(col, tex.a);
@@ -639,7 +700,7 @@ void main() {
         return false;
     }
 
-    buildProceduralAtlas();
+    loadBlockAtlas();
 
     g_gl.GenVertexArrays(1, &opaque_vao_);
     g_gl.GenBuffers(1, &opaque_vbo_);
@@ -767,430 +828,19 @@ bool WorldRenderer3D::ensureFbo(int w, int h) {
     return ok;
 }
 
-void WorldRenderer3D::buildProceduralAtlas() {
-    std::vector<uint8_t> img(ATLAS_W * ATLAS_H * 4, 255);
-
-    // 1: Grass Top (vibrant Factorio-Minecraft meadow green!)
-    fillNoiseTile(img, 1, 114, 174, 68, 13, 101);
-    // 2: Dirt
-    fillNoiseTile(img, 2, 134, 96, 67, 14, 102);
-    // 3: Farmland side/mud
-    fillNoiseTile(img, 3, 98, 66, 44, 12, 103);
-    // 4: Stone
-    fillNoiseTile(img, 4, 130, 132, 136, 11, 104);
-    // 5: Cobblestone (blocky mortar cracks)
-    for (int y = 0; y < 16; ++y) {
-        for (int x = 0; x < 16; ++x) {
-            bool mortar = ((y % 4 == 0) || ((x + (y / 4) * 3) % 5 == 0));
-            int base = mortar ? 86 : 132;
-            int n = static_cast<int>(pixHash(x, y, 105) % 21) - 10;
-            setPx(img, 5, x, y, clampByte(base + n), clampByte(base + n), clampByte(base + n + 2));
-        }
-    }
-    // 6: Stone Bricks (crisp horizontal brick courses like sugarcane farm!)
-    for (int y = 0; y < 16; ++y) {
-        for (int x = 0; x < 16; ++x) {
-            bool hMortar = (y == 0 || y == 8);
-            bool vMortar = ((y < 8 && x == 0) || (y >= 8 && x == 8));
-            int base = (hMortar || vMortar) ? 84 : 138;
-            int n = static_cast<int>(pixHash(x, y, 106) % 15) - 7;
-            setPx(img, 6, x, y, clampByte(base + n), clampByte(base + n), clampByte(base + n + 3));
-        }
-    }
-    // 7: Deepslate / Blackstone
-    fillNoiseTile(img, 7, 68, 70, 78, 12, 107);
-    // 8: Sand / Sandstone
-    fillNoiseTile(img, 8, 222, 206, 152, 10, 108);
-    // 9: Gravel / Clay
-    fillNoiseTile(img, 9, 134, 130, 128, 18, 109);
-    // 10: Wood Planks (horizontal boards)
-    for (int y = 0; y < 16; ++y) {
-        for (int x = 0; x < 16; ++x) {
-            bool seam = (y % 4 == 0);
-            int n = static_cast<int>(pixHash(x / 2, y, 110) % 15) - 7;
-            int r = (seam ? 126 : 168) + n;
-            int g = (seam ? 96 : 132) + n;
-            int b = (seam ? 58 : 82) + n;
-            setPx(img, 10, x, y, clampByte(r), clampByte(g), clampByte(b));
-        }
-    }
-    // 11: Log Bark (vertical wood strips)
-    for (int y = 0; y < 16; ++y) {
-        for (int x = 0; x < 16; ++x) {
-            int stripe = (x % 3 == 0) ? -14 : 6;
-            int n = static_cast<int>(pixHash(x, y / 2, 111) % 13) - 6;
-            setPx(img, 11, x, y, clampByte(106 + stripe + n), clampByte(82 + stripe + n), clampByte(52 + stripe + n));
-        }
-    }
-    // 12: Leaves
-    for (int y = 0; y < 16; ++y) {
-        for (int x = 0; x < 16; ++x) {
-            int h = static_cast<int>(pixHash(x, y, 112) % 100);
-            bool dark = h < 32;
-            setPx(img, 12, x, y, dark ? 52 : 76, dark ? 116 : 154, dark ? 38 : 54, 255);
-        }
-    }
-    // 13: Sugarcane / Crops (bright lush green stalks!)
-    for (int y = 0; y < 16; ++y) {
-        for (int x = 0; x < 16; ++x) {
-            bool stalk = (x % 4 == 1 || x % 4 == 2);
-            int n = static_cast<int>(pixHash(x, y, 113) % 17) - 8;
-            setPx(img, 13, x, y, clampByte((stalk ? 126 : 82) + n), clampByte((stalk ? 210 : 160) + n), clampByte((stalk ? 78 : 52) + n));
-        }
-    }
-    // 14: GLASS — crisp bright white-cyan frame + diagonal specular streaks + true transparency!
-    for (int y = 0; y < 16; ++y) {
-        for (int x = 0; x < 16; ++x) {
-            bool border = (x == 0 || x == 15 || y == 0 || y == 15);
-            bool shine = ((x == 2 && y == 3) || (x == 3 && y == 2) || (x == 12 && y == 13) || (x == 13 && y == 12));
-            if (border) {
-                setPx(img, 14, x, y, 224, 245, 255, 232);
-            } else if (shine) {
-                setPx(img, 14, x, y, 240, 252, 255, 195);
-            } else {
-                setPx(img, 14, x, y, 180, 225, 245, 42);
-            }
-        }
-    }
-    // 15: WATER — deep vivid Minecraft translucent blue with wave ripples
-    for (int y = 0; y < 16; ++y) {
-        for (int x = 0; x < 16; ++x) {
-            bool wave = ((x + y) % 6 == 0);
-            int n = static_cast<int>(pixHash(x, y, 115) % 13) - 6;
-            setPx(img, 15, x, y, clampByte((wave ? 64 : 44) + n), clampByte((wave ? 142 : 112) + n), clampByte((wave ? 245 : 226) + n), 182);
-        }
-    }
-    // 16: ICE — translucent frost cyan
-    for (int y = 0; y < 16; ++y) {
-        for (int x = 0; x < 16; ++x) {
-            bool streak = ((x - y + 16) % 7 == 0);
-            setPx(img, 16, x, y, streak ? 198 : 148, streak ? 232 : 204, 252, 192);
-        }
-    }
-    // 17: LAVA — bright molten orange-yellow glowing magma cells!
-    for (int y = 0; y < 16; ++y) {
-        for (int x = 0; x < 16; ++x) {
-            int h = static_cast<int>(pixHash(x / 2, y / 2, 117) % 100);
-            if (h > 78) setPx(img, 17, x, y, 255, 218, 72);
-            else if (h > 35) setPx(img, 17, x, y, 252, 128, 24);
-            else setPx(img, 17, x, y, 218, 62, 16);
-        }
-    }
-    // 18: CHEST side (warm oak wood + dark iron rim + bright gold latch!)
-    for (int y = 0; y < 16; ++y) {
-        for (int x = 0; x < 16; ++x) {
-            bool rim = (x == 0 || x == 15 || y == 0 || y == 15 || y == 5);
-            bool latch = (x >= 6 && x <= 9 && y >= 4 && y <= 7);
-            if (latch) setPx(img, 18, x, y, 244, 208, 78);
-            else if (rim) setPx(img, 18, x, y, 76, 52, 26);
-            else {
-                int n = static_cast<int>(pixHash(x, y, 118) % 13) - 6;
-                setPx(img, 18, x, y, clampByte(178 + n), clampByte(126 + n), clampByte(48 + n));
-            }
-        }
-    }
-    // 19: HOPPER side (dark metallic iron steel)
-    for (int y = 0; y < 16; ++y) {
-        for (int x = 0; x < 16; ++x) {
-            bool rim = (y <= 3 || x == 0 || x == 15);
-            int base = rim ? 88 : 66;
-            int n = static_cast<int>(pixHash(x, y, 119) % 11) - 5;
-            setPx(img, 19, x, y, clampByte(base + n), clampByte(base + n), clampByte(base + n + 4));
-        }
-    }
-    // 20: PISTON side (wood top band + stone body + dark iron clasp)
-    for (int y = 0; y < 16; ++y) {
-        for (int x = 0; x < 16; ++x) {
-            int n = static_cast<int>(pixHash(x, y, 120) % 13) - 6;
-            if (y < 4) setPx(img, 20, x, y, clampByte(176 + n), clampByte(142 + n), clampByte(88 + n));
-            else if (y == 4 || y == 5) setPx(img, 20, x, y, 74, 74, 78);
-            else setPx(img, 20, x, y, clampByte(118 + n), clampByte(120 + n), clampByte(124 + n));
-        }
-    }
-    // 21: OBSERVER / MACHINE side (dark stone + glowing red indicator!)
-    for (int y = 0; y < 16; ++y) {
-        for (int x = 0; x < 16; ++x) {
-            bool dot = (x >= 6 && x <= 9 && y >= 6 && y <= 9);
-            bool rim = (x == 0 || x == 15 || y == 0 || y == 15);
-            if (dot) setPx(img, 21, x, y, 232, 46, 46);
-            else if (rim) setPx(img, 21, x, y, 56, 58, 64);
-            else {
-                int n = static_cast<int>(pixHash(x, y, 121) % 15) - 7;
-                setPx(img, 21, x, y, clampByte(96 + n), clampByte(98 + n), clampByte(104 + n));
-            }
-        }
-    }
-    // 22: REDSTONE (bright crimson circuit/block)
-    for (int y = 0; y < 16; ++y) {
-        for (int x = 0; x < 16; ++x) {
-            bool trace = (x == 7 || x == 8 || y == 7 || y == 8);
-            int n = static_cast<int>(pixHash(x, y, 122) % 19) - 9;
-            setPx(img, 22, x, y, clampByte((trace ? 255 : 204) + n), clampByte((trace ? 58 : 26) + n), clampByte((trace ? 42 : 24) + n));
-        }
-    }
-    // 23: SEA LANTERN / GLOWSTONE (bright emissive aqua-white pillar like sugarcane farm!)
-    for (int y = 0; y < 16; ++y) {
-        for (int x = 0; x < 16; ++x) {
-            bool rim = (x <= 1 || x >= 14 || y <= 1 || y >= 14);
-            if (rim) setPx(img, 23, x, y, 152, 208, 198);
-            else setPx(img, 23, x, y, 228, 250, 246);
-        }
-    }
-    // 24: IRON / QUARTZ / WHITE
-    for (int y = 0; y < 16; ++y) {
-        for (int x = 0; x < 16; ++x) {
-            bool rim = (x == 0 || y == 0 || x == 15 || y == 15);
-            int base = rim ? 202 : 234;
-            setPx(img, 24, x, y, base, base + 2, base + 5);
-        }
-    }
-    // 25: GOLD / YELLOW
-    fillNoiseTile(img, 25, 242, 206, 62, 12, 125);
-    // 26: DIAMOND / LAPIS / PRISMARINE
-    for (int y = 0; y < 16; ++y) {
-        for (int x = 0; x < 16; ++x) {
-            bool gem = (pixHash(x, y, 126) % 7 == 0);
-            if (gem) setPx(img, 26, x, y, 76, 234, 232);
-            else setPx(img, 26, x, y, 52, 166, 178);
-        }
-    }
-    // 27: EMERALD / LIME
-    fillNoiseTile(img, 27, 56, 212, 92, 14, 127);
-    // 28: ORE (stone with bright golden/cyan ore flecks)
-    for (int y = 0; y < 16; ++y) {
-        for (int x = 0; x < 16; ++x) {
-            int h = static_cast<int>(pixHash(x, y, 128) % 100);
-            if (h < 16) setPx(img, 28, x, y, 248, 208, 86);
-            else {
-                int n = (h % 17) - 8;
-                setPx(img, 28, x, y, clampByte(124 + n), clampByte(126 + n), clampByte(130 + n));
-            }
-        }
-    }
-    // 29: OBSIDIAN
-    for (int y = 0; y < 16; ++y) {
-        for (int x = 0; x < 16; ++x) {
-            bool sheen = (pixHash(x, y, 129) % 8 == 0);
-            setPx(img, 29, x, y, sheen ? 68 : 26, sheen ? 42 : 18, sheen ? 104 : 42);
-        }
-    }
-    // 30: BEDROCK
-    for (int y = 0; y < 16; ++y) {
-        for (int x = 0; x < 16; ++x) {
-            int h = static_cast<int>(pixHash(x, y, 130) % 3);
-            uint8_t c = (h == 0) ? 36 : (h == 1 ? 74 : 114);
-            setPx(img, 30, x, y, c, c, c);
-        }
-    }
-    // 31: NETHERRACK
-    fillNoiseTile(img, 31, 118, 48, 46, 16, 131);
-    // 32: NETHER BRICKS
-    for (int y = 0; y < 16; ++y) {
-        for (int x = 0; x < 16; ++x) {
-            bool m = (y % 4 == 0 || ((x + (y / 4) * 4) % 8 == 0));
-            setPx(img, 32, x, y, m ? 34 : 68, m ? 16 : 32, m ? 20 : 38);
-        }
-    }
-    // 33: SOUL SAND
-    fillNoiseTile(img, 33, 86, 66, 54, 14, 133);
-    // 34: SHULKER / PURPLE
-    fillNoiseTile(img, 34, 152, 86, 198, 12, 134);
-    // 35: RED CONCRETE / TERRACOTTA
-    fillNoiseTile(img, 35, 186, 58, 52, 10, 135);
-    // 36: BLUE CONCRETE
-    fillNoiseTile(img, 36, 56, 112, 198, 10, 136);
-    // 37: ORANGE / COPPER
-    fillNoiseTile(img, 37, 224, 126, 44, 12, 137);
-    // 38: CHARCOAL / BLACK
-    fillNoiseTile(img, 38, 42, 46, 54, 9, 138);
-    // 39: SMOOTH STONE SLAB (clean light stone tile like villager pod roofs!)
-    for (int y = 0; y < 16; ++y) {
-        for (int x = 0; x < 16; ++x) {
-            bool rim = (x == 0 || y == 0 || x == 15 || y == 15);
-            int base = rim ? 142 : 172;
-            int n = static_cast<int>(pixHash(x, y, 139) % 9) - 4;
-            setPx(img, 39, x, y, clampByte(base + n), clampByte(base + n), clampByte(base + n + 3));
-        }
-    }
-
-    // 47: SCULK / DEEP DARK (deep teal obsidian with glowing cyan tendrils)
-    for (int y = 0; y < 16; ++y) {
-        for (int x = 0; x < 16; ++x) {
-            int h = static_cast<int>(pixHash(x, y, 147) % 100);
-            if (h < 14) setPx(img, 47, x, y, 18, 210, 218);
-            else if (h < 34) setPx(img, 47, x, y, 12, 84, 96);
-            else setPx(img, 47, x, y, 8, 24, 34);
-        }
-    }
-    // 48: AMETHYST / PURPUR (crystalline violet shimmer)
-    for (int y = 0; y < 16; ++y) {
-        for (int x = 0; x < 16; ++x) {
-            bool glint = ((x + y * 2) % 9 == 0);
-            int n = static_cast<int>(pixHash(x, y, 148) % 19) - 9;
-            setPx(img, 48, x, y, clampByte((glint ? 214 : 148) + n), clampByte((glint ? 156 : 96) + n), clampByte((glint ? 248 : 212) + n));
-        }
-    }
-    // 49: MAGMA / CRIMSON NYLIUM (molten dark crimson)
-    for (int y = 0; y < 16; ++y) {
-        for (int x = 0; x < 16; ++x) {
-            int h = static_cast<int>(pixHash(x / 2, y / 2, 149) % 100);
-            if (h < 22) setPx(img, 49, x, y, 242, 118, 30);
-            else setPx(img, 49, x, y, 136, 30, 38);
-        }
-    }
-    // 50: WARPED / PRISMARINE / OXIDIZED COPPER / CYAN
-    fillNoiseTile(img, 50, 48, 156, 148, 15, 150);
-    // 51: CHERRY / PINK / CORAL
-    fillNoiseTile(img, 51, 232, 146, 174, 14, 151);
-    // 52: BAMBOO / MOSS / CACTUS / MELON
-    for (int y = 0; y < 16; ++y) {
-        for (int x = 0; x < 16; ++x) {
-            bool rib = (x % 4 == 0);
-            int n = static_cast<int>(pixHash(x, y, 152) % 15) - 7;
-            setPx(img, 52, x, y, clampByte((rib ? 72 : 104) + n), clampByte((rib ? 132 : 168) + n), clampByte((rib ? 48 : 66) + n));
-        }
-    }
-    // 53: DARK WOOD (Spruce / Dark Oak / Mangrove)
-    for (int y = 0; y < 16; ++y) {
-        for (int x = 0; x < 16; ++x) {
-            bool seam = (y % 4 == 0);
-            int n = static_cast<int>(pixHash(x / 2, y, 153) % 13) - 6;
-            setPx(img, 53, x, y, clampByte((seam ? 68 : 98) + n), clampByte((seam ? 46 : 66) + n), clampByte((seam ? 28 : 42) + n));
-        }
-    }
-    // 54: LIGHT WOOD (Birch / Pale Oak)
-    for (int y = 0; y < 16; ++y) {
-        for (int x = 0; x < 16; ++x) {
-            bool seam = (y % 4 == 0);
-            int n = static_cast<int>(pixHash(x / 2, y, 154) % 11) - 5;
-            setPx(img, 54, x, y, clampByte((seam ? 176 : 208) + n), clampByte((seam ? 162 : 194) + n), clampByte((seam ? 124 : 154) + n));
-        }
-    }
-    // 55: STAIRS (stepped bevel pattern)
-    for (int y = 0; y < 16; ++y) {
-        for (int x = 0; x < 16; ++x) {
-            bool stepLine = (y == 7 || y == 8);
-            int base = (y < 8) ? 156 : 124;
-            if (stepLine) base = 88;
-            int n = static_cast<int>(pixHash(x, y, 155) % 11) - 5;
-            setPx(img, 55, x, y, clampByte(base + n), clampByte(base - 8 + n), clampByte(base - 20 + n));
-        }
-    }
-    // 56: CLAY BRICKS / TERRACOTTA
-    for (int y = 0; y < 16; ++y) {
-        for (int x = 0; x < 16; ++x) {
-            bool m = (y % 4 == 0 || ((x + (y / 4) * 4) % 8 == 0));
-            int n = static_cast<int>(pixHash(x, y, 156) % 13) - 6;
-            if (m) setPx(img, 56, x, y, 194, 186, 174);
-            else setPx(img, 56, x, y, clampByte(162 + n), clampByte(88 + n), clampByte(68 + n));
-        }
-    }
-    // 57: FENCES / WALLS / LADDERS / SCAFFOLDING
-    for (int y = 0; y < 16; ++y) {
-        for (int x = 0; x < 16; ++x) {
-            bool post = (x >= 5 && x <= 10);
-            bool rail = (y == 4 || y == 5 || y == 11 || y == 12);
-            int n = static_cast<int>(pixHash(x, y, 157) % 11) - 5;
-            if (post || rail) setPx(img, 57, x, y, clampByte(158 + n), clampByte(124 + n), clampByte(82 + n));
-            else setPx(img, 57, x, y, clampByte(112 + n), clampByte(88 + n), clampByte(58 + n));
-        }
-    }
-    // 58: DOORS / TRAPDOORS / BEDS / SIGNS
-    for (int y = 0; y < 16; ++y) {
-        for (int x = 0; x < 16; ++x) {
-            bool frame = (x <= 1 || x >= 14 || y <= 1 || y >= 14 || y == 8);
-            bool knob = (x == 12 && y == 9);
-            if (knob) setPx(img, 58, x, y, 236, 204, 88);
-            else if (frame) setPx(img, 58, x, y, 114, 78, 46);
-            else setPx(img, 58, x, y, 168, 122, 74);
-        }
-    }
-    // 59: CARPET / SNOW LAYER / COBWEB
-    fillNoiseTile(img, 59, 236, 240, 246, 8, 159);
-    // 60: END STONE / SANDSTONE / BONE
-    fillNoiseTile(img, 60, 224, 218, 164, 14, 160);
-    // 61: GRANITE / BROWN / MUSHROOM
-    fillNoiseTile(img, 61, 146, 102, 84, 15, 161);
-    // 62: END PORTAL FRAME / COMMAND / SPECIAL
-    for (int y = 0; y < 16; ++y) {
-        for (int x = 0; x < 16; ++x) {
-            bool eye = (x >= 5 && x <= 10 && y >= 5 && y <= 10);
-            if (eye) setPx(img, 62, x, y, 42, 168, 142);
-            else setPx(img, 62, x, y, 208, 204, 152);
-        }
-    }
-
-    // --- Special Face Tiles (64..70) ---
-    // 64: Grass Block Side (lush green top overhang + brown dirt below!)
-    for (int y = 0; y < 16; ++y) {
-        for (int x = 0; x < 16; ++x) {
-            int fringe = 3 + static_cast<int>(pixHash(x, 0, 140) % 3);
-            int n = static_cast<int>(pixHash(x, y, 141) % 15) - 7;
-            if (y < fringe) {
-                setPx(img, 64, x, y, clampByte(106 + n), clampByte(168 + n), clampByte(62 + n));
-            } else {
-                setPx(img, 64, x, y, clampByte(134 + n), clampByte(96 + n), clampByte(67 + n));
-            }
-        }
-    }
-    // 65: Log Top (concentric rings)
-    for (int y = 0; y < 16; ++y) {
-        for (int x = 0; x < 16; ++x) {
-            int d = std::max(std::abs(x - 7), std::abs(y - 7));
-            bool bark = (d >= 7);
-            bool ring = (d == 2 || d == 5);
-            if (bark) setPx(img, 65, x, y, 96, 72, 46);
-            else if (ring) setPx(img, 65, x, y, 152, 118, 76);
-            else setPx(img, 65, x, y, 186, 152, 102);
-        }
-    }
-    // 66: Chest Top
-    for (int y = 0; y < 16; ++y) {
-        for (int x = 0; x < 16; ++x) {
-            bool rim = (x == 0 || x == 15 || y == 0 || y == 15);
-            int n = static_cast<int>(pixHash(x, y, 142) % 11) - 5;
-            if (rim) setPx(img, 66, x, y, 82, 56, 26);
-            else setPx(img, 66, x, y, clampByte(184 + n), clampByte(132 + n), clampByte(52 + n));
-        }
-    }
-    // 67: Piston Top (wooden pusher plate)
-    for (int y = 0; y < 16; ++y) {
-        for (int x = 0; x < 16; ++x) {
-            bool rim = (x == 0 || x == 15 || y == 0 || y == 15);
-            int n = static_cast<int>(pixHash(x, y, 143) % 11) - 5;
-            if (rim) setPx(img, 67, x, y, 134, 104, 62);
-            else setPx(img, 67, x, y, clampByte(184 + n), clampByte(150 + n), clampByte(94 + n));
-        }
-    }
-    // 68: Hopper Top (metallic rim + dark central funnel!)
-    for (int y = 0; y < 16; ++y) {
-        for (int x = 0; x < 16; ++x) {
-            bool outer = (x <= 1 || x >= 14 || y <= 1 || y >= 14);
-            bool hole = (x >= 4 && x <= 11 && y >= 4 && y <= 11);
-            if (outer) setPx(img, 68, x, y, 104, 106, 114);
-            else if (hole) setPx(img, 68, x, y, 36, 38, 44);
-            else setPx(img, 68, x, y, 72, 74, 80);
-        }
-    }
-    // 69: Observer / Machine Top (arrow chevron)
-    for (int y = 0; y < 16; ++y) {
-        for (int x = 0; x < 16; ++x) {
-            bool arrow = (std::abs(x - 7) + (y / 2) == 6 || (x >= 6 && x <= 9 && y >= 7 && y <= 12));
-            setPx(img, 69, x, y, arrow ? 148 : 88, arrow ? 152 : 90, arrow ? 158 : 96);
-        }
-    }
-    // 70: Farmland Top (tilled rows)
-    for (int y = 0; y < 16; ++y) {
-        for (int x = 0; x < 16; ++x) {
-            bool furrow = (y % 4 == 0);
-            int n = static_cast<int>(pixHash(x, y, 146) % 11) - 5;
-            setPx(img, 70, x, y, clampByte((furrow ? 64 : 104) + n), clampByte((furrow ? 42 : 70) + n), clampByte((furrow ? 28 : 46) + n));
-        }
-    }
-
+void WorldRenderer3D::loadBlockAtlas() {
+    int aw = 0, ah = 0;
+    IsancBuffer buf = isanc_decode_embedded_png("textures/blocks_atlas.png", &aw, &ah);
     glGenTextures(1, &atlas_tex_);
     glBindTexture(GL_TEXTURE_2D, atlas_tex_);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, ATLAS_W, ATLAS_H, 0, GL_RGBA, GL_UNSIGNED_BYTE, img.data());
+    if (buf.ptr && buf.len > 0 && aw > 0 && ah > 0) {
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, aw, ah, 0, GL_RGBA, GL_UNSIGNED_BYTE, buf.ptr);
+        isanc_free_buffer(buf);
+    } else {
+        if (buf.ptr) isanc_free_buffer(buf);
+        std::vector<uint8_t> fallback(ATLAS_W * ATLAS_H * 4, 160);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, ATLAS_W, ATLAS_H, 0, GL_RGBA, GL_UNSIGNED_BYTE, fallback.data());
+    }
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
@@ -1213,26 +863,46 @@ void WorldRenderer3D::rebuildWorldMesh(const World3DSnapshot& snap) {
         float bx = static_cast<float>(v.dx);
         float by = static_cast<float>(v.dy);
         float bz = static_cast<float>(v.dz);
-        float sx = 1.0f, sy = 1.0f, sz = 1.0f;
 
-        // Authentic Minecraft silhouette proportions for non-full blocks
+        // Authentic Minecraft 3D block models for non-full blocks!
+        if (v.matId == 13) {
+            // Grass / Crops / Ferns / Flowers -> crisp crossed-X plant billboard!
+            emitCrossPlant(dst, bx, by, bz, 13);
+            continue;
+        }
+        if (v.matId == 55) {
+            // Stairs -> real L-shaped 2-step Minecraft stair model
+            emitBoxAllFaces(dst, bx, by, bz, 1.0f, 0.50f, 1.0f, v.matId, em);
+            emitBoxAllFaces(dst, bx, by + 0.50f, bz, 1.0f, 0.50f, 0.50f, v.matId, em);
+            continue;
+        }
+        if (v.matId == 57) {
+            // Fence / Wall -> central vertical post + 2 horizontal rail bars
+            emitBoxAllFaces(dst, bx + 0.375f, by, bz + 0.375f, 0.25f, 1.0f, 0.25f, v.matId, em);
+            emitBoxAllFaces(dst, bx + 0.05f, by + 0.36f, bz + 0.43f, 0.90f, 0.14f, 0.14f, v.matId, em);
+            emitBoxAllFaces(dst, bx + 0.05f, by + 0.74f, bz + 0.43f, 0.90f, 0.14f, 0.14f, v.matId, em);
+            continue;
+        }
+        if (v.matId == 19) {
+            // Hopper -> top basin + mid funnel + bottom spout!
+            emitBoxAllFaces(dst, bx, by + 0.625f, bz, 1.0f, 0.375f, 1.0f, v.matId, em);
+            emitBoxAllFaces(dst, bx + 0.25f, by + 0.25f, bz + 0.25f, 0.50f, 0.375f, 0.50f, v.matId, em);
+            emitBoxAllFaces(dst, bx + 0.375f, by, bz + 0.375f, 0.25f, 0.25f, 0.25f, v.matId, em);
+            continue;
+        }
+
+        float sx = 1.0f, sy = 1.0f, sz = 1.0f;
         if (v.matId == 15 || v.matId == 17) {
             sy = ((v.faceMask & 1u) != 0) ? 0.88f : 1.0f;
         } else if (v.matId == 39) { // slabs
-            sy = 0.52f;
-        } else if (v.matId == 59) { // carpets / snow layer / cobweb
-            sy = 0.14f;
-        } else if (v.matId == 57) { // fences / walls / ladders
-            bx += 0.24f; bz += 0.24f;
-            sx = 0.52f; sy = 1.0f; sz = 0.52f;
+            sy = 0.50f;
+        } else if (v.matId == 59) { // carpets / thin snow
+            sy = 0.08f;
         } else if (v.matId == 22) { // redstone / rails / repeaters
-            sy = 0.18f;
-        } else if (v.matId == 18) { // chest slightly inset
-            bx += 0.06f; bz += 0.06f;
-            sx = 0.88f; sy = 0.88f; sz = 0.88f;
-        } else if (v.matId == 13) { // sugarcane/crops slim vertical stalks
-            bx += 0.14f; bz += 0.14f;
-            sx = 0.72f; sy = 0.96f; sz = 0.72f;
+            sy = 0.10f;
+        } else if (v.matId == 18) { // chest (14/16 Minecraft dimensions)
+            bx += 0.0625f; bz += 0.0625f;
+            sx = 0.875f; sy = 0.875f; sz = 0.875f;
         }
 
         for (int f = 0; f < 6; ++f) {
@@ -1264,7 +934,8 @@ void WorldRenderer3D::computeMatrices(
     float outRight[3],
     float outUp[3],
     float outFwd[3],
-    float outCenter[3]
+    float outCenter[3],
+    float outEye[3]
 ) const {
     float aspect = (height > 0) ? (static_cast<float>(width) / static_cast<float>(height)) : 1.0f;
     bool usePersp = (cam.perspective && !cam.topDown2D);
@@ -1315,6 +986,9 @@ void WorldRenderer3D::computeMatrices(
     float ex = cx + eyeDir[0] * dist;
     float ey = cyPos + eyeDir[1] * dist;
     float ez = cz + eyeDir[2] * dist;
+    outEye[0] = ex;
+    outEye[1] = ey;
+    outEye[2] = ez;
 
     // Column-major View matrix
     float V[16] = {
@@ -1438,8 +1112,15 @@ uint32_t WorldRenderer3D::render(
     }
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
-    float mvp[16], right[3], up[3], fwd[3], center[3];
-    computeMatrices(cam, snap, fbo_w_, fbo_h_, mvp, right, up, fwd, center);
+    float mvp[16], right[3], up[3], fwd[3], center[3], eye[3];
+    computeMatrices(cam, snap, fbo_w_, fbo_h_, mvp, right, up, fwd, center, eye);
+
+    // Zero-lag GPU camera inside-block & underground sightline cutaway!
+    float camCullR = (cam.perspective && !cam.topDown2D) ? (cam.followBot ? 2.15f : 2.35f) : 0.0f;
+    float sightCullR = (!cam.topDown2D) ? (cam.perspective ? (cam.followBot ? 1.85f : 0.0f) : 2.25f) : 0.0f;
+    float tgtX = cam.followBot ? snap.botX : center[0];
+    float tgtY = cam.followBot ? snap.botY : center[1];
+    float tgtZ = cam.followBot ? snap.botZ : center[2];
 
     glEnable(GL_DEPTH_TEST);
     glDepthFunc(GL_LEQUAL);
@@ -1454,12 +1135,16 @@ uint32_t WorldRenderer3D::render(
 
     float heightStrength = cam.topDown2D ? 1.0f : 0.45f;
 
-    // 1) Opaque Minecraft blocks pass
+    // 1) Opaque Minecraft blocks pass (with camera-inside-block cutaway!)
     g_gl.UseProgram(block_prog_);
     g_gl.UniformMatrix4fv(g_gl.GetUniformLocation(block_prog_, "uMVP"), 1, GL_FALSE, mvp);
     g_gl.Uniform1i(g_gl.GetUniformLocation(block_prog_, "uAtlas"), 0);
     g_gl.Uniform3f(g_gl.GetUniformLocation(block_prog_, "uAmbient"), ambR, ambG, ambB);
     g_gl.Uniform1f(g_gl.GetUniformLocation(block_prog_, "uHeightStrength"), heightStrength);
+    g_gl.Uniform3f(g_gl.GetUniformLocation(block_prog_, "uCamEye"), eye[0], eye[1], eye[2]);
+    g_gl.Uniform3f(g_gl.GetUniformLocation(block_prog_, "uCamTarget"), tgtX, tgtY, tgtZ);
+    g_gl.Uniform1f(g_gl.GetUniformLocation(block_prog_, "uCamCullRadius"), camCullR);
+    g_gl.Uniform1f(g_gl.GetUniformLocation(block_prog_, "uSightCullRadius"), sightCullR);
     g_gl.ActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, atlas_tex_);
 
@@ -1545,6 +1230,8 @@ uint32_t WorldRenderer3D::render(
         g_gl.Uniform1i(g_gl.GetUniformLocation(block_prog_, "uAtlas"), 0);
         g_gl.Uniform3f(g_gl.GetUniformLocation(block_prog_, "uAmbient"), 1.0f, 1.0f, 1.0f);
         g_gl.Uniform1f(g_gl.GetUniformLocation(block_prog_, "uHeightStrength"), 0.0f);
+        g_gl.Uniform1f(g_gl.GetUniformLocation(block_prog_, "uCamCullRadius"), 0.0f);
+        g_gl.Uniform1f(g_gl.GetUniformLocation(block_prog_, "uSightCullRadius"), 0.0f);
         g_gl.ActiveTexture(GL_TEXTURE0);
         g_gl.BindVertexArray(skin_vao_);
         g_gl.BindBuffer(GL_ARRAY_BUFFER, skin_vbo_);
@@ -1583,6 +1270,10 @@ uint32_t WorldRenderer3D::render(
         g_gl.Uniform1i(g_gl.GetUniformLocation(block_prog_, "uAtlas"), 0);
         g_gl.Uniform3f(g_gl.GetUniformLocation(block_prog_, "uAmbient"), ambR, ambG, ambB);
         g_gl.Uniform1f(g_gl.GetUniformLocation(block_prog_, "uHeightStrength"), heightStrength);
+        g_gl.Uniform3f(g_gl.GetUniformLocation(block_prog_, "uCamEye"), eye[0], eye[1], eye[2]);
+        g_gl.Uniform3f(g_gl.GetUniformLocation(block_prog_, "uCamTarget"), tgtX, tgtY, tgtZ);
+        g_gl.Uniform1f(g_gl.GetUniformLocation(block_prog_, "uCamCullRadius"), camCullR);
+        g_gl.Uniform1f(g_gl.GetUniformLocation(block_prog_, "uSightCullRadius"), sightCullR);
         g_gl.ActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, atlas_tex_);
         g_gl.BindVertexArray(trans_vao_);
@@ -1657,8 +1348,8 @@ bool WorldRenderer3D::projectToScreen(
     ImVec2& outScreen
 ) const {
     if (canvasSize.x < 2.0f || canvasSize.y < 2.0f) return false;
-    float mvp[16], right[3], up[3], fwd[3], center[3];
-    computeMatrices(cam, snap, static_cast<int>(canvasSize.x), static_cast<int>(canvasSize.y), mvp, right, up, fwd, center);
+    float mvp[16], right[3], up[3], fwd[3], center[3], eye[3];
+    computeMatrices(cam, snap, static_cast<int>(canvasSize.x), static_cast<int>(canvasSize.y), mvp, right, up, fwd, center, eye);
 
     float cx = mvp[0] * wx + mvp[4] * wy + mvp[8] * wz + mvp[12];
     float cy = mvp[1] * wx + mvp[5] * wy + mvp[9] * wz + mvp[13];
@@ -1685,8 +1376,10 @@ World3DVoxelHit WorldRenderer3D::raycast(
     World3DVoxelHit best;
     if (!snap.valid || snap.voxels.empty() || canvasSize.x < 2.0f || canvasSize.y < 2.0f) return best;
 
-    float mvp[16], right[3], up[3], fwd[3], center[3];
-    computeMatrices(cam, snap, static_cast<int>(canvasSize.x), static_cast<int>(canvasSize.y), mvp, right, up, fwd, center);
+    float mvp[16], right[3], up[3], fwd[3], center[3], eye[3];
+    computeMatrices(cam, snap, static_cast<int>(canvasSize.x), static_cast<int>(canvasSize.y), mvp, right, up, fwd, center, eye);
+    float camCullR = (cam.perspective && !cam.topDown2D) ? (cam.followBot ? 2.15f : 2.35f) : 0.0f;
+    float camCullRSq = camCullR * camCullR;
 
     float aspect = canvasSize.x / canvasSize.y;
     float nx = ((mousePos.x - canvasPos.x) / canvasSize.x) * 2.0f - 1.0f;
@@ -1724,6 +1417,12 @@ World3DVoxelHit WorldRenderer3D::raycast(
         float minX = static_cast<float>(v.dx);
         float minY = static_cast<float>(v.dy);
         float minZ = static_cast<float>(v.dz);
+        if (camCullRSq > 0.01f) {
+            float dcx = (minX + 0.5f) - eye[0];
+            float dcy = (minY + 0.5f) - eye[1];
+            float dcz = (minZ + 0.5f) - eye[2];
+            if (dcx * dcx + dcy * dcy + dcz * dcz < camCullRSq) continue;
+        }
 
         float t1 = (minX - ox) * invDx;
         float t2 = (minX + 1.0f - ox) * invDx;
@@ -1761,8 +1460,8 @@ bool WorldRenderer3D::raycastGroundPlane(
     float& outX, float& outZ
 ) const {
     if (canvasSize.x < 2.0f || canvasSize.y < 2.0f) return false;
-    float mvp[16], right[3], up[3], fwd[3], center[3];
-    computeMatrices(cam, snap, static_cast<int>(canvasSize.x), static_cast<int>(canvasSize.y), mvp, right, up, fwd, center);
+    float mvp[16], right[3], up[3], fwd[3], center[3], eye[3];
+    computeMatrices(cam, snap, static_cast<int>(canvasSize.x), static_cast<int>(canvasSize.y), mvp, right, up, fwd, center, eye);
 
     float aspect = canvasSize.x / canvasSize.y;
     float nx = ((mousePos.x - canvasPos.x) / canvasSize.x) * 2.0f - 1.0f;

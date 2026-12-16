@@ -115,11 +115,10 @@ struct SchematicInfo {
     bool hasOrigin = false;
     int originX = 0, originY = 0, originZ = 0;
     std::string cornerAnchor = "nw";
-    int chestCount = 0;
     int teamSlot = 0;
     int teamTotal = 1;
     std::string missingMaterial;
-    // EasyPlace V2 config mirrored from server
+    // EasyPlace V2 + DonutSMP Auto-Order config mirrored from server
     std::string epMode = "verified";
     bool epAutoSelect = true;
     bool epTakeFromInv = true;
@@ -131,6 +130,12 @@ struct SchematicInfo {
     bool epTeamMode = false;
     float epMaxReach = 4.35f;
     int epPlaceDelayMs = 210;
+    bool epAutoOrder = true;
+    bool epTryAhFirst = true;
+    int epOrderMarkupPct = 5;
+    int epMaxPrice = 0;
+    int epFallbackPrice = 150;
+    int epReserveBal = 0;
 };
 
 struct QuarryInfo {
@@ -571,6 +576,12 @@ struct UiState {
     bool ep_team_mode = false;
     float ep_max_reach = 4.35f;
     int ep_delay_ms = 210;
+    bool ep_auto_order = true;
+    bool ep_try_ah_first = true;
+    int ep_order_markup_pct = 5;
+    int ep_max_price = 0;
+    int ep_fallback_price = 150;
+    int ep_reserve_bal = 0;
     int quarry_mode = 0; // 0:Tunnel 3x3x1, 1:Area Box
     int quarry_tunnel_dir = 0; // 0:Facing, 1:North, 2:South, 3:East, 4:West
     int quarry_tunnel_length = 32;

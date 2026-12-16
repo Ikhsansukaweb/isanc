@@ -55,6 +55,24 @@ pub struct EasyPlaceConfig {
     pub place_delay_ms: i32,
     #[serde(default = "def_rot_margin")]
     pub rotation_margin: f32,
+    /// Automatically restock missing schematic materials via DonutSMP `/ah` & `/order` (no supply chests!).
+    #[serde(default = "def_true")]
+    pub auto_order_enabled: bool,
+    /// Try instant purchase on `/ah <item>` before placing a `/order`.
+    #[serde(default = "def_true")]
+    pub try_ah_first: bool,
+    /// Outbid markup % above current highest `/order` bid.
+    #[serde(default = "def_order_markup")]
+    pub order_markup_pct: f64,
+    /// Maximum price per block/item (0 = follow market + markup).
+    #[serde(default)]
+    pub max_price_per_item: i64,
+    /// Fallback price per item if no active market order exists.
+    #[serde(default = "def_fallback_price")]
+    pub fallback_unit_price: i64,
+    /// Minimum balance kept untouched when auto-ordering materials.
+    #[serde(default)]
+    pub reserve_balance: i64,
 }
 
 fn def_ep_mode() -> String { "verified".into() }
@@ -62,6 +80,8 @@ fn def_true() -> bool { true }
 fn def_reach() -> f32 { 4.35 }
 fn def_delay() -> i32 { 210 }
 fn def_rot_margin() -> f32 { 2.5 }
+fn def_order_markup() -> f64 { 5.0 }
+fn def_fallback_price() -> i64 { 150 }
 
 impl Default for EasyPlaceConfig {
     fn default() -> Self {
@@ -78,6 +98,12 @@ impl Default for EasyPlaceConfig {
             max_reach: 4.35,
             place_delay_ms: 210,
             rotation_margin: 2.5,
+            auto_order_enabled: true,
+            try_ah_first: true,
+            order_markup_pct: 5.0,
+            max_price_per_item: 0,
+            fallback_unit_price: 150,
+            reserve_balance: 0,
         }
     }
 }
@@ -99,7 +125,6 @@ pub struct SchematicSnapshot {
     pub missing_material: String,
     pub stats: SchematicStats,
     pub origin: Option<SchematicOrigin>,
-    pub supply_chests: Vec<SchematicOrigin>,
 }
 
 #[derive(Debug, Clone)]
@@ -131,7 +156,7 @@ pub enum AutoBuildAction {
     WalkTo(f64, f64, f64),
     BreakWrong([i32; 3]),
     PlaceVerified(SolvedPlacement),
-    RestockAtChest([i32; 3], String),
+    OrderMaterial { item_name: String, needed_amount: i32 },
     WaitMaterial(String),
     Done,
 }
@@ -151,7 +176,6 @@ pub struct SchematicEngine {
     pub rotation: i32,
     pub corner_anchor: String,
     pub origin: Option<SchematicOrigin>,
-    pub supply_chests: Vec<SchematicOrigin>,
     pub blocks: Vec<SchematicBlock>,
     pub size: (i32, i32, i32),
     pub easyplace: EasyPlaceConfig,
@@ -249,16 +273,6 @@ impl SchematicEngine {
         self.retry_counts.clear();
         self.skipped_until.clear();
         self.status_text = format!("Origin set ({}, {}, {})", x, y, z);
-    }
-
-    pub fn add_supply_chest(&mut self, x: i32, y: i32, z: i32) {
-        if !self.supply_chests.iter().any(|c| c.x == x && c.y == y && c.z == z) {
-            self.supply_chests.push(SchematicOrigin { x, y, z });
-        }
-    }
-
-    pub fn clear_supply_chests(&mut self) {
-        self.supply_chests.clear();
     }
 
     pub fn update_config(&mut self, cfg: EasyPlaceConfig) {
@@ -528,20 +542,33 @@ impl SchematicEngine {
         let has_any_mat = candidates.iter().any(|c| c.has_material);
 
         if !has_any_mat {
-            // Out of materials -> restock from supply chest if configured!
+            // Out of materials -> automatically order / buy missing material via DonutSMP /ah & /order (zero chests!)
             let missing_name = self.blocks[candidates[0].block_idx].name.clone();
+            let norm_missing = normalize_block_id(&missing_name);
             self.missing_material = missing_name.clone();
-            if let Some(chest) = self.supply_chests.iter().min_by(|a, b| {
-                let da = (a.x as f64 - bot_x).powi(2) + (a.z as f64 - bot_z).powi(2);
-                let db = (b.x as f64 - bot_x).powi(2) + (b.z as f64 - bot_z).powi(2);
-                da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
-            }) {
-                self.state = "restocking".into();
-                self.status_text = format!("Restocking '{}' from chest ({},{},{})", missing_name, chest.x, chest.y, chest.z);
-                self.last_action_ms = now_ms;
-                return AutoBuildAction::RestockAtChest([chest.x, chest.y, chest.z], missing_name);
+            // Compute remaining unfinished blocks of this material across the entire schematic (capped at 9 stacks per batch)
+            let mut rem_needed = 0i32;
+            for blk in &self.blocks {
+                if block_matches(&normalize_block_id(&blk.name), &norm_missing) {
+                    if let Some((wx, wy, wz)) = self.to_world_coords(blk) {
+                        let cur = normalize_block_id(world.get_block_name(wx, wy, wz));
+                        if !block_matches(&cur, &norm_missing) {
+                            rem_needed += 1;
+                        }
+                    }
+                }
             }
-            self.status_text = format!("Need material: {}", missing_name);
+            let batch = rem_needed.clamp(1, 576);
+            if self.easyplace.auto_order_enabled {
+                self.state = "restocking".into();
+                self.status_text = format!("Auto-Ordering {}x {}...", batch, missing_name);
+                self.last_action_ms = now_ms;
+                return AutoBuildAction::OrderMaterial {
+                    item_name: missing_name,
+                    needed_amount: batch,
+                };
+            }
+            self.status_text = format!("Need material: {} (x{})", missing_name, rem_needed.max(1));
             return AutoBuildAction::WaitMaterial(missing_name);
         }
 
@@ -651,7 +678,6 @@ impl SchematicEngine {
                 total_layers: self.total_layers,
             },
             origin: self.origin.clone(),
-            supply_chests: self.supply_chests.clone(),
         }
     }
 }
@@ -923,7 +949,7 @@ fn find_stand_near(world: &WorldTracker, tx: i32, ty: i32, tz: i32, bot_x: f64, 
                 let sz = tz + dz;
                 for dy in -2..=2 {
                     let sy = ty + dy;
-                    if world.is_solid(sx, sy - 1, sz)
+                    if world.is_standable_solid(sx, sy - 1, sz)
                         && !world.is_solid(sx, sy, sz)
                         && !world.is_solid(sx, sy + 1, sz)
                     {

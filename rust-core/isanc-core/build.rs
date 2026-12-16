@@ -240,7 +240,7 @@ fn classify_mat_3d(raw_name: &str) -> u8 {
     if nm.contains("bamboo") || nm.contains("moss") || nm.contains("azalea") || nm == "cactus" || nm == "melon_block" || nm == "melon" {
         return 52;
     }
-    // 13: Crops / Sugarcane / Plants / Vines
+    // 13: Crops / Sugarcane / Grass / Ferns / Bushes / Vines / Roots
     if nm.contains("sugar_cane")
         || nm.contains("reeds")
         || nm.contains("wheat")
@@ -250,16 +250,31 @@ fn classify_mat_3d(raw_name: &str) -> u8 {
         || nm.contains("vine")
         || nm.contains("fern")
         || nm.contains("tallgrass")
+        || nm.contains("tall_grass")
         || nm.contains("short_grass")
+        || nm.contains("short_dry_grass")
+        || nm.contains("tall_dry_grass")
+        || nm.contains("seagrass")
+        || nm.contains("kelp")
         || nm.contains("sapling")
         || nm.contains("sweet_berry")
         || nm.contains("dripleaf")
         || nm.contains("lily_pad")
         || nm.contains("waterlily")
         || nm == "deadbush"
+        || nm == "bush"
+        || nm == "firefly_bush"
+        || nm == "leaf_litter"
         || nm == "hanging_roots"
+        || nm == "glow_lichen"
+        || nm == "pale_hanging_moss"
+        || nm == "nether_sprouts"
+        || nm == "crimson_roots"
+        || nm == "warped_roots"
         || nm == "pitcher_crop"
         || nm == "torchflower_crop"
+        || nm == "melon_stem"
+        || nm == "pumpkin_stem"
     {
         return 13;
     }
@@ -458,22 +473,48 @@ fn is_non_solid_name(nm: &str) -> bool {
             | "fire"
             | "soul_fire"
             | "tallgrass"
+            | "tall_grass"
             | "short_grass"
+            | "short_dry_grass"
+            | "tall_dry_grass"
+            | "double_plant"
             | "fern"
             | "large_fern"
             | "deadbush"
+            | "bush"
+            | "firefly_bush"
+            | "rose_bush"
+            | "wildflowers"
+            | "pink_petals"
+            | "leaf_litter"
             | "seagrass"
             | "kelp"
             | "vine"
             | "cave_vines"
+            | "cave_vines_body_with_berries"
+            | "cave_vines_head_with_berries"
             | "twisting_vines"
             | "weeping_vines"
             | "glow_lichen"
             | "hanging_roots"
+            | "pale_hanging_moss"
+            | "small_dripleaf_block"
+            | "spore_blossom"
+            | "crimson_roots"
+            | "warped_roots"
+            | "crimson_fungus"
+            | "warped_fungus"
+            | "nether_sprouts"
+            | "sculk_vein"
+            | "resin_clump"
+            | "frog_spawn"
+            | "sea_pickle"
             | "web"
             | "cobweb"
             | "torch"
             | "soul_torch"
+            | "copper_torch"
+            | "underwater_torch"
             | "redstone_torch"
             | "unlit_redstone_torch"
             | "lever"
@@ -481,9 +522,9 @@ fn is_non_solid_name(nm: &str) -> bool {
             | "golden_rail"
             | "detector_rail"
             | "activator_rail"
-            | "snow_layer"
             | "redstone_wire"
             | "tripwire"
+            | "trip_wire"
             | "tripwire_hook"
             | "light_block"
             | "ladder"
@@ -496,12 +537,45 @@ fn is_non_solid_name(nm: &str) -> bool {
             | "beetroot"
             | "nether_wart"
             | "sweet_berry_bush"
+            | "melon_stem"
+            | "pumpkin_stem"
+            | "bamboo_sapling"
+            | "pitcher_plant"
+            | "pitcher_crop"
+            | "torchflower"
+            | "torchflower_crop"
+            | "sunflower"
+            | "cornflower"
+            | "lily_of_the_valley"
+            | "wither_rose"
+            | "oxeye_daisy"
+            | "azure_bluet"
+            | "blue_orchid"
+            | "golden_dandelion"
+            | "cactus_flower"
+            | "closed_eyeblossom"
+            | "open_eyeblossom"
+            | "red_flower"
+            | "yellow_flower"
+            | "frame"
+            | "glow_frame"
+            | "small_amethyst_bud"
+            | "medium_amethyst_bud"
+            | "large_amethyst_bud"
+            | "unpowered_repeater"
+            | "powered_repeater"
+            | "unpowered_comparator"
+            | "powered_comparator"
             | "powder_snow"
             | "portal"
             | "end_portal"
             | "end_gateway"
             | "bubble_column"
     ) || nm.starts_with("light_block_")
+        || nm.starts_with("colored_torch_")
+        || nm.contains("torch")
+        || nm.contains("rail")
+        || nm.contains("vines")
         || nm.contains("flower")
         || nm.contains("tulip")
         || nm.contains("orchid")
@@ -512,14 +586,42 @@ fn is_non_solid_name(nm: &str) -> bool {
         || nm.contains("bluet")
         || nm.contains("peony")
         || nm.contains("lilac")
+        || nm.contains("rose")
+        || nm.contains("eyeblossom")
         || nm.contains("sapling")
         || nm.contains("button")
         || nm.contains("pressure_plate")
         || nm.contains("carpet")
         || nm.contains("sign")
         || nm.contains("banner")
-        || nm.contains("coral_fan")
-        || nm.contains("mushroom") && !nm.contains("block") && !nm.contains("stem")
+        || (nm.contains("coral") && !nm.contains("_block"))
+        || (nm.contains("mushroom") && !nm.contains("block") && !nm.contains("stem"))
+}
+
+/// Blocks that are solid obstacles horizontally (or hazards/thin props) that a player CANNOT jump onto
+/// in vanilla Minecraft (e.g. 1.5-block fences/walls/gates, thin panes/bars/chains/rods, cactus, doors).
+fn is_unclimbable_name(nm: &str) -> bool {
+    let nm = nm.strip_prefix("minecraft:").unwrap_or(nm);
+    nm.contains("fence")
+        || nm.ends_with("_wall")
+        || nm.contains("_bars")
+        || nm.contains("glass_pane")
+        || nm.ends_with("_door")
+        || nm == "wooden_door"
+        || nm == "iron_door"
+        || nm == "cactus"
+        || nm == "bamboo"
+        || (nm.contains("chain") && !nm.contains("command_block"))
+        || nm.contains("lantern")
+        || nm.contains("candle")
+        || nm == "end_rod"
+        || nm.contains("lightning_rod")
+        || nm == "flower_pot"
+        || nm == "amethyst_cluster"
+        || nm.contains("pointed_dripstone")
+        || nm == "sweet_berry_bush"
+        || nm == "campfire"
+        || nm == "soul_campfire"
 }
 
 /// Non-occluding blocks (transparent or partial-cube geometry) MUST NOT hide adjacent solid faces on the 3D map.
@@ -748,7 +850,23 @@ fn main() {
                 clean.as_str(),
                 "air" | "cave_air" | "void_air" | "structure_void"
             );
-            let is_solid = !is_air && !is_non_solid_name(&clean);
+            let open_bit = e
+                .states
+                .get("open_bit")
+                .and_then(|v| v.get("value").and_then(|x| x.as_i64()).or_else(|| v.as_i64()))
+                .unwrap_or(0);
+            let is_open_passage = open_bit != 0
+                && (clean.contains("fence_gate")
+                    || clean.ends_with("_door")
+                    || clean == "wooden_door"
+                    || clean == "iron_door");
+            let snow_h = e
+                .states
+                .get("height")
+                .and_then(|v| v.get("value").and_then(|x| x.as_i64()).or_else(|| v.as_i64()))
+                .unwrap_or(0);
+            let is_thin_snow = clean == "snow_layer" && snow_h <= 1;
+            let is_solid = !is_air && !is_open_passage && !is_thin_snow && !is_non_solid_name(&clean);
             let is_water = clean.contains("water");
             let is_lava = clean == "lava" || clean == "flowing_lava";
             let liquid_depth = e
@@ -758,7 +876,9 @@ fn main() {
                 .unwrap_or(0);
             let is_lava_source = clean == "lava" && liquid_depth == 0;
             let is_non_occluding = is_air || is_non_occluding_name(&clean);
-            let is_low_collision = is_low_collision_name(&clean);
+            let is_low_collision = (clean == "snow_layer" && snow_h >= 2 && snow_h <= 3)
+                || (clean != "snow_layer" && is_low_collision_name(&clean));
+            let is_unclimbable = is_solid && is_unclimbable_name(&clean);
             let state_hash = compute_block_state_hash(&clean, &e.states);
 
             let mut flags: u8 = 0;
@@ -782,6 +902,9 @@ fn main() {
             }
             if is_low_collision {
                 flags |= 1 << 6;
+            }
+            if is_unclimbable {
+                flags |= 1 << 7;
             }
             packed_states.push((name_idx, mat_id, flags, state_hash));
         }

@@ -19,6 +19,13 @@ static std::string to_lower(const std::string& s) {
     return out;
 }
 
+static std::string trim_ws(const std::string& s) {
+    size_t a = s.find_first_not_of(" \t\r\n");
+    if (a == std::string::npos) return "";
+    size_t b = s.find_last_not_of(" \t\r\n");
+    return s.substr(a, b - a + 1);
+}
+
 static bool is_banned(const BotSnapshot& b) {
     std::string k = to_lower(b.kickReason + " " + b.error + " " + b.status);
     return k.find("ban") != std::string::npos;
@@ -463,6 +470,12 @@ static void sync_bot_edit_buffers(UiState& ui, const BotSnapshot& b, const Backe
     ui.ep_team_mode = b.schematic.epTeamMode;
     ui.ep_max_reach = b.schematic.epMaxReach;
     ui.ep_delay_ms = b.schematic.epPlaceDelayMs;
+    ui.ep_auto_order = b.schematic.epAutoOrder;
+    ui.ep_try_ah_first = b.schematic.epTryAhFirst;
+    ui.ep_order_markup_pct = b.schematic.epOrderMarkupPct;
+    ui.ep_max_price = b.schematic.epMaxPrice;
+    ui.ep_fallback_price = b.schematic.epFallbackPrice;
+    ui.ep_reserve_bal = b.schematic.epReserveBal;
     ui.quarry_team_mode = b.quarry.teamMode;
     ui.autolava_team_mode = b.autoLava.teamMode;
 
@@ -2169,9 +2182,6 @@ static void render_subtab_automation(UiState& ui, const BotSnapshot& b, const Ba
                     ImVec2(a.x + sc(8.0f), (a.y + m.y) * 0.5f), sc(3.2f), ImGui::GetColorU32(g_theme.online), 12
                 );
             }
-            if (sel) {
-                ImGui::GetWindowDrawList()->AddRectFilled(ImVec2(a.x + sc(14), m.y - 2), ImVec2(m.x - sc(14), m.y), ImGui::GetColorU32(g_theme.accent));
-            }
             ImGui::PopStyleColor(2);
         }
     }
@@ -2347,8 +2357,133 @@ static void render_subtab_automation(UiState& ui, const BotSnapshot& b, const Ba
                 if (ToggleSwitch("##a_drop", &ui.auto_edit.autoDropEnabled)) send_auto();
                 ImGui::TextColored(g_theme.text_muted, "Drop Interval (ms)");
                 ImGui::SetNextItemWidth(-1); ImGui::SliderInt("##ad", &ui.auto_edit.autoDropIntervalMs, 400, 6000, "%d ms");
-                ImGui::TextColored(g_theme.text_muted, "Drop Blacklist (comma-separated)");
+                ImGui::TextColored(g_theme.text_muted, "Drop Blacklist (item ID or custom display name, comma-separated)");
                 ImGui::SetNextItemWidth(-1); ImGui::InputText("##ad_bl", ui.auto_drop_buf, sizeof(ui.auto_drop_buf));
+
+                // Parse active blacklist tokens for live toggle & chip display
+                auto parse_bl = [&]() -> std::vector<std::string> {
+                    std::vector<std::string> out;
+                    std::string cur;
+                    for (const char* p = ui.auto_drop_buf; *p; ++p) {
+                        if (*p == ',') {
+                            std::string t = trim_ws(cur);
+                            if (!t.empty()) out.push_back(t);
+                            cur.clear();
+                        } else {
+                            cur.push_back(*p);
+                        }
+                    }
+                    std::string t = trim_ws(cur);
+                    if (!t.empty()) out.push_back(t);
+                    return out;
+                };
+                auto write_bl = [&](const std::vector<std::string>& items) {
+                    std::string joined;
+                    for (size_t i = 0; i < items.size(); ++i) {
+                        if (i > 0) joined += ", ";
+                        joined += items[i];
+                    }
+                    std::snprintf(ui.auto_drop_buf, sizeof(ui.auto_drop_buf), "%s", joined.c_str());
+                };
+                auto bl_tokens = parse_bl();
+                auto is_listed = [&](const std::string& key) -> bool {
+                    std::string kl = to_lower(key);
+                    for (const auto& t : bl_tokens) {
+                        if (to_lower(t) == kl) return true;
+                    }
+                    return false;
+                };
+                auto toggle_bl_key = [&](const std::string& key) {
+                    std::string kl = to_lower(key);
+                    std::vector<std::string> next;
+                    bool removed = false;
+                    for (const auto& t : bl_tokens) {
+                        if (to_lower(t) == kl) { removed = true; continue; }
+                        next.push_back(t);
+                    }
+                    if (!removed) next.push_back(key);
+                    write_bl(next);
+                    send_auto();
+                    std::string tmsg = removed ? ("Removed " + key) : ("Added " + key + " to Auto-Drop");
+                    ui.show_toast(tmsg.c_str());
+                };
+
+                // Interactive Picker directly from Bot Inventory!
+                ImGui::Spacing();
+                ImGui::TextColored(g_theme.text_muted, "Pick From Bot Inventory (click to add/remove)");
+                struct InvPickEntry {
+                    std::string name;
+                    std::string displayName;
+                    int totalCount = 0;
+                };
+                std::vector<InvPickEntry> inv_items;
+                for (size_t i = 0; i < std::min<size_t>(36, b.inventory.size()); ++i) {
+                    const auto& sl = b.inventory[i];
+                    if (sl.empty || sl.count <= 0 || sl.name.empty()) continue;
+                    bool merged = false;
+                    for (auto& e : inv_items) {
+                        if (e.name == sl.name && e.displayName == sl.displayName) {
+                            e.totalCount += sl.count;
+                            merged = true;
+                            break;
+                        }
+                    }
+                    if (!merged) inv_items.push_back({ sl.name, sl.displayName, sl.count });
+                }
+
+                float pick_h = std::clamp(sc(148.0f), 110.0f, 190.0f);
+                ImGui::PushStyleColor(ImGuiCol_ChildBg, g_theme.bg_input);
+                if (ImGui::BeginChild("##ad_inv_picker", ImVec2(-1, pick_h), ImGuiChildFlags_Borders)) {
+                    if (inv_items.empty()) {
+                        ImGui::TextColored(g_theme.text_muted, "Bot inventory is empty.");
+                    } else {
+                        for (size_t i = 0; i < inv_items.size(); ++i) {
+                            const auto& it = inv_items[i];
+                            bool by_id = is_listed(it.name);
+                            bool has_custom = !it.displayName.empty() && to_lower(it.displayName) != to_lower(it.name);
+                            bool by_disp = has_custom && is_listed(it.displayName);
+                            ImGui::PushID(static_cast<int>(i));
+
+                            const UiTexture* tex = ui.art.get_item_icon(it.name);
+                            float ic = sc(20.0f);
+                            if (tex && tex->gl_id != 0) {
+                                ImGui::Image(ImTextureRef(static_cast<ImTextureID>(tex->gl_id)), ImVec2(ic, ic));
+                                ImGui::SameLine(0, sc(6.0f));
+                            }
+                            ImGui::AlignTextToFramePadding();
+                            if (has_custom) {
+                                ImGui::Text("%s (%s) x%d", it.displayName.c_str(), it.name.c_str(), it.totalCount);
+                            } else {
+                                ImGui::Text("%s x%d", it.name.c_str(), it.totalCount);
+                            }
+                            float right_x = ImGui::GetContentRegionAvail().x + ImGui::GetCursorPosX();
+                            float btn_w_id = sc(76.0f);
+                            float btn_w_dn = has_custom ? sc(86.0f) : 0.0f;
+                            ImGui::SameLine(std::max(sc(180.0f), right_x - btn_w_id - (has_custom ? btn_w_dn + sc(5.0f) : 0.0f)));
+                            if (by_id) {
+                                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.45f, 0.14f, 0.18f, 0.90f));
+                                if (ImGui::Button("Drop ID##rm", ImVec2(btn_w_id, sc(23.0f)))) toggle_bl_key(it.name);
+                                ImGui::PopStyleColor();
+                            } else {
+                                if (SubtleButton("+ ID##add", ImVec2(btn_w_id, sc(23.0f)))) toggle_bl_key(it.name);
+                            }
+                            if (has_custom) {
+                                ImGui::SameLine(0, sc(5.0f));
+                                if (by_disp) {
+                                    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.45f, 0.14f, 0.18f, 0.90f));
+                                    if (ImGui::Button("Drop Name##rmn", ImVec2(btn_w_dn, sc(23.0f)))) toggle_bl_key(it.displayName);
+                                    ImGui::PopStyleColor();
+                                } else {
+                                    if (SubtleButton("+ Name##addn", ImVec2(btn_w_dn, sc(23.0f)))) toggle_bl_key(it.displayName);
+                                }
+                            }
+                            ImGui::PopID();
+                        }
+                    }
+                }
+                ImGui::EndChild();
+                ImGui::PopStyleColor();
+
                 ImGui::Spacing();
                 if (AccentButton("Save", ImVec2(-1, btn_h))) { send_auto(); ui.show_toast("Auto-Drop saved"); }
             } else if (ui.auto_subtab == 5) {
@@ -2476,6 +2611,26 @@ static void render_subtab_automation(UiState& ui, const BotSnapshot& b, const Ba
                 }
                 ImGui::Checkbox("Team Mode (Co-op Strips & Claims)##ep_tm", &ui.ep_team_mode);
 
+                // DonutSMP Auto-Order & Auto-AH Restock (Zero Supply Chests!)
+                ImGui::Spacing();
+                ImGui::Separator();
+                ImGui::Spacing();
+                ImGui::TextColored(g_theme.accent_hover, "Auto-Order / Auto-AH Material Restock");
+                if (ImGui::BeginTable("##ep_ao_chk", 2, ImGuiTableFlags_SizingStretchSame)) {
+                    ImGui::TableNextRow();
+                    ImGui::TableNextColumn(); ImGui::Checkbox("Auto-Order Missing##ep_ao1", &ui.ep_auto_order);
+                    ImGui::TableNextColumn(); ImGui::Checkbox("Try /ah Instant First##ep_ao2", &ui.ep_try_ah_first);
+                    ImGui::EndTable();
+                }
+                if (ImGui::BeginTable("##ep_ao_num", 4, ImGuiTableFlags_SizingStretchSame)) {
+                    ImGui::TableNextRow();
+                    ImGui::TableNextColumn(); ImGui::TextColored(g_theme.text_muted, "Markup (%%)"); ImGui::SetNextItemWidth(-1); ImGui::InputInt("##ep_mk", &ui.ep_order_markup_pct, 1, 5);
+                    ImGui::TableNextColumn(); ImGui::TextColored(g_theme.text_muted, "Max Price"); ImGui::SetNextItemWidth(-1); ImGui::InputInt("##ep_mp", &ui.ep_max_price, 50, 500);
+                    ImGui::TableNextColumn(); ImGui::TextColored(g_theme.text_muted, "Fallback $"); ImGui::SetNextItemWidth(-1); ImGui::InputInt("##ep_fb", &ui.ep_fallback_price, 50, 250);
+                    ImGui::TableNextColumn(); ImGui::TextColored(g_theme.text_muted, "Reserve $"); ImGui::SetNextItemWidth(-1); ImGui::InputInt("##ep_rb", &ui.ep_reserve_bal, 1000, 10000);
+                    ImGui::EndTable();
+                }
+
                 auto send_ep_cfg = [&]() {
                     static const char* mkeys[] = { "verified", "strict", "fast" };
                     auto p = mini_json::Value::make_obj();
@@ -2490,6 +2645,12 @@ static void render_subtab_automation(UiState& ui, const BotSnapshot& b, const Ba
                     p.obj["teamMode"] = mini_json::Value::make_bool(ui.ep_team_mode);
                     p.obj["maxReach"] = mini_json::Value::make_num(std::clamp(ui.ep_max_reach, 2.5f, 4.45f));
                     p.obj["placeDelayMs"] = mini_json::Value::make_num(std::clamp(ui.ep_delay_ms, 150, 1000));
+                    p.obj["autoOrderEnabled"] = mini_json::Value::make_bool(ui.ep_auto_order);
+                    p.obj["tryAhFirst"] = mini_json::Value::make_bool(ui.ep_try_ah_first);
+                    p.obj["orderMarkupPct"] = mini_json::Value::make_num(std::max(0, ui.ep_order_markup_pct));
+                    p.obj["maxPricePerItem"] = mini_json::Value::make_num(std::max(0, ui.ep_max_price));
+                    p.obj["fallbackUnitPrice"] = mini_json::Value::make_num(std::max(1, ui.ep_fallback_price));
+                    p.obj["reserveBalance"] = mini_json::Value::make_num(std::max(0, ui.ep_reserve_bal));
                     post_bot(b.id, "/schematic/config", p);
                 };
 
@@ -2514,7 +2675,7 @@ static void render_subtab_automation(UiState& ui, const BotSnapshot& b, const Ba
                     ImGui::EndTable();
                 }
                 ImGui::Spacing();
-                if (ImGui::BeginTable("##sch_tools", 4, ImGuiTableFlags_SizingStretchSame)) {
+                if (ImGui::BeginTable("##sch_tools", 2, ImGuiTableFlags_SizingStretchSame)) {
                     ImGui::TableNextRow();
                     ImGui::TableNextColumn();
                     if (SubtleButton("Origin: Bot##epob", ImVec2(-1, btn_h))) {
@@ -2538,21 +2699,6 @@ static void render_subtab_automation(UiState& ui, const BotSnapshot& b, const Ba
                         p.obj["cornerAnchor"] = mini_json::Value::make_str(anchors[ui.schem_anchor_idx]);
                         post_bot(b.id, "/schematic/origin", p);
                         ui.show_toast("Origin applied");
-                    }
-                    ImGui::TableNextColumn();
-                    char ch_lbl[40];
-                    std::snprintf(ch_lbl, sizeof(ch_lbl), "+Chest (%d)##epch", b.schematic.chestCount);
-                    if (SubtleButton(ch_lbl, ImVec2(-1, btn_h))) {
-                        auto p = mini_json::Value::make_obj();
-                        p.obj["action"] = mini_json::Value::make_str("add");
-                        post_bot(b.id, "/schematic/chest", p);
-                        ui.show_toast("Supply chest added at bot pos");
-                    }
-                    ImGui::TableNextColumn();
-                    if (SubtleButton("Clear Chest##epcc", ImVec2(-1, btn_h))) {
-                        auto p = mini_json::Value::make_obj();
-                        p.obj["action"] = mini_json::Value::make_str("clear");
-                        post_bot(b.id, "/schematic/chest", p);
                     }
                     ImGui::EndTable();
                 }
@@ -3028,10 +3174,6 @@ static void render_subtab_logs(UiState& ui, const BotSnapshot& b) {
             ImGui::PushStyleColor(ImGuiCol_Button, act ? g_theme.accent_dim : g_theme.bg_card);
             ImGui::PushStyleColor(ImGuiCol_Text, act ? g_theme.text_primary : g_theme.text_muted);
             if (ImGui::Button(lbl, ImVec2(-1, 28))) ui.logs_subtab = idx;
-            if (act) {
-                ImVec2 a = ImGui::GetItemRectMin(), m = ImGui::GetItemRectMax();
-                ImGui::GetWindowDrawList()->AddRectFilled(ImVec2(a.x, m.y - 2.0f), m, ImGui::GetColorU32(g_theme.accent));
-            }
             ImGui::PopStyleColor(2);
         };
         ltab("All Logs", 0);
@@ -3147,7 +3289,6 @@ void render_page_bots(UiState& ui, const BackendSnapshot& snap) {
                 bool banned = is_banned(b);
                 ImGui::PushID(static_cast<int>(i));
 
-                ImVec2 rp = ImGui::GetCursorScreenPos();
                 float rw = ImGui::GetContentRegionAvail().x;
                 bool chk = ui.fleet_checked[i];
                 if (ImGui::Checkbox("##chk", &chk)) ui.fleet_checked[i] = chk;
@@ -3162,12 +3303,6 @@ void render_page_bots(UiState& ui, const BackendSnapshot& snap) {
                     ui.active_bot_id = b.id;
                 }
                 ImGui::PopStyleColor(2);
-
-                if (active) {
-                    ImGui::GetWindowDrawList()->AddRectFilled(
-                        ImVec2(rp.x + rw - 3.0f, rp.y), ImVec2(rp.x + rw, rp.y + 24.0f),
-                        ImGui::GetColorU32(g_theme.accent));
-                }
 
                 if (ImGui::BeginPopupContextItem("##bm")) {
                     if (b.status != "spawned" && ImGui::MenuItem("Connect")) post_bot(b.id, "/connect");
@@ -3335,15 +3470,6 @@ void render_page_bots(UiState& ui, const BackendSnapshot& snap) {
                         ui.active_bot_subtab = subtabs[i].id;
                         g_sfx.play(SfxKind::TabSwitch);
                     }
-                }
-                if (act) {
-                    ImVec2 a = ImGui::GetItemRectMin(), m = ImGui::GetItemRectMax();
-                    ImGui::GetWindowDrawList()->AddRectFilled(
-                        ImVec2(a.x + 12, m.y - 2.5f),
-                        ImVec2(m.x - 12, m.y),
-                        ImGui::GetColorU32(g_theme.accent),
-                        2.0f
-                    );
                 }
                 ImGui::PopStyleVar(2);
                 ImGui::PopStyleColor(4);

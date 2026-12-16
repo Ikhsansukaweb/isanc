@@ -39,6 +39,10 @@ impl BlockStateInfo {
     pub fn is_low_collision(self) -> bool {
         (self.flags & (1 << 6)) != 0
     }
+    #[inline]
+    pub fn is_unclimbable(self) -> bool {
+        (self.flags & (1 << 7)) != 0
+    }
 }
 
 pub struct BlockPalette {
@@ -426,12 +430,34 @@ fn classify_custom_block(full_name: &str) -> (u8, u8) {
         else if short.contains("black_") || short.contains("gray_") { 38 }
         else if short.contains("iron") || short.contains("quartz") || short.contains("snow") || short.contains("white_") { 24 }
         else { 4 };
-    let mut flags = 1u8 << 1; // solid
+    let is_passable_custom = short.contains("short_grass")
+        || short.contains("tall_grass")
+        || short.contains("tallgrass")
+        || short.contains("fern")
+        || short.contains("bush")
+        || short.contains("flower")
+        || short.contains("petals")
+        || short.contains("leaf_litter")
+        || short.contains("vine")
+        || short.contains("sapling")
+        || short.contains("carpet")
+        || short.contains("torch")
+        || short.contains("rail")
+        || short.contains("sign")
+        || short.contains("banner")
+        || short.contains("button")
+        || short.contains("pressure_plate");
+    let mut flags = if is_passable_custom { 1u8 << 5 } else { 1u8 << 1 };
     if !is_occluding_mat(mat) {
         flags |= 1u8 << 5;
     }
-    if matches!(mat, 39 | 59) {
+    if matches!(mat, 39 | 59) && !is_passable_custom {
         flags |= 1u8 << 6;
+    }
+    if !is_passable_custom
+        && (short.contains("fence") || short.ends_with("_wall") || short.contains("pane") || short.contains("_bars") || short == "cactus")
+    {
+        flags |= 1u8 << 7;
     }
     if mat == 15 { flags = (1u8 << 3) | (1u8 << 5); } // water (non-solid, non-occluding)
     if mat == 17 { flags = (1u8 << 4) | (1u8 << 2) | (1u8 << 5); } // lava

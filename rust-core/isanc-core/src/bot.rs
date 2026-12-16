@@ -7,6 +7,10 @@ use crate::auth::msa::{
 use crate::bedrock::codec::{decode_batch_packets, encode_batch_packets, Reader};
 use crate::bedrock::packets::{self, id, PROTOCOL_1_26_60};
 use crate::features::autolava::{AutoLavaEngine, AutoLavaInvSnap, AutoLavaStep};
+use crate::features::autoorder::{
+    item_matches_target, search_query_for_item, AutoOrderAction, AutoOrderEngine,
+    AutoOrderInvSummary, GuiSlotView, OrderJobConfig, OrderOwner,
+};
 use crate::features::mc_text::{parse_mc_text, parse_money_token, ChatSegment};
 use crate::features::notify::{is_friend_or_self, Notifier};
 use crate::features::quarry::{QuarryAction, QuarryEngine};
@@ -330,7 +334,8 @@ pub struct BotState {
     pub next_anti_afk_ms: i64,
     pub next_cmd_sched_ms: i64,
     pub anti_afk_phase: u8,
-    pub restock_target: Option<([i32; 3], String, u8, i64)>, // (chest_pos, item_name, step, since_ms)
+    pub auto_order: AutoOrderEngine,
+    pub autobuild_order_retry_ms: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -489,7 +494,8 @@ impl BotState {
             next_anti_afk_ms: 0,
             next_cmd_sched_ms: 0,
             anti_afk_phase: 0,
-            restock_target: None,
+            auto_order: AutoOrderEngine::new(),
+            autobuild_order_retry_ms: 0,
         }
     }
 
@@ -541,7 +547,8 @@ impl BotState {
         self.sell_phase = 0;
         self.sell_session_open = false;
         self.pay_phase = 0;
-        self.restock_target = None;
+        self.auto_order.cancel();
+        self.autobuild_order_retry_ms = 0;
     }
 
     pub fn active_effect_amp(&self, effect_id: i32, now_ms: i64) -> Option<i32> {
@@ -1439,15 +1446,18 @@ async fn run_single_session(
                                     // All TEXT packets from the Minecraft server go into Server Chat (system=false)!
                                     st.push_chat(false, &txt.source_name, &plain, parsed.segments);
                                     if let Some(amt) = parse_money_token(&plain) {
+                                        let now_c = Utc::now().timestamp_millis();
                                         if low.contains("you have") || low.contains("balance") || low.contains("saldo") {
                                             st.autolava.on_balance_detected(amt);
-                                            st.detected_balance = Some((amt, Utc::now().timestamp_millis()));
+                                            st.auto_order.on_balance(amt, now_c);
+                                            st.detected_balance = Some((amt, now_c));
                                         } else if low.contains("sold") || low.contains("terjual") {
                                             st.stats.sold_money += amt;
                                             st.stats.sell_runs += 1;
                                             record_sell = Some(amt);
                                         }
                                     }
+                                    st.auto_order.on_chat(&plain, Utc::now().timestamp_millis());
                                     if low.contains("need to wait") || (low.contains("wait") && low.contains("command")) {
                                         // Server command cooldown hit right after /pay -> auto-retry once after 1.6s!
                                         let now_c = Utc::now().timestamp_millis();
@@ -2881,11 +2891,19 @@ async fn run_single_session(
                                 st.sprinting = false;
                             }
 
-                            // Auto-jump if Walk-To hits a climbable 1-block ledge directly ahead!
+                            // Auto-jump ONLY if Walk-To hits a genuinely climbable 1-block solid ledge directly ahead
+                            // (NEVER jump at passable grass/foliage or 1.5-block unclimbable fences/walls/panes!)
                             if used_goto && horiz_coll && st.on_ground && st.quarry.state != "running" {
                                 let step_x = st.pos_x + fx * 0.65;
                                 let step_z = st.pos_z + fz * 0.65;
-                                if !collides_horizontal_h(&st.world, step_x, feet_y + 1.02, step_z, body_height) {
+                                let sx_i = step_x.floor() as i32;
+                                let sy_i = (feet_y + 0.15).floor() as i32;
+                                let sz_i = step_z.floor() as i32;
+                                let climbable_ledge = st.world.is_standable_solid(sx_i, sy_i, sz_i)
+                                    && st.world.is_full_horizontal_solid(sx_i, sy_i, sz_i);
+                                if climbable_ledge
+                                    && !collides_horizontal_h(&st.world, step_x, feet_y + 1.02, step_z, body_height)
+                                {
                                     st.want_jump = true;
                                 }
                             }
@@ -3683,74 +3701,177 @@ async fn run_single_session(
                                 }
                             }
 
-                            // 2) Auto-Builder (SeaTech EasyPlace V2 Verified Mode + HotbarSwapBack + Supply Chest Restock + Team Mode!)
-                            if let Some((cpos, mat_need, step_r, since_ms)) = st.restock_target.clone() {
-                                let d = ((cpos[0] as f64 + 0.5 - st.pos_x).powi(2)
-                                    + (cpos[1] as f64 + 0.5 - st.pos_y).powi(2)
-                                    + (cpos[2] as f64 + 0.5 - st.pos_z).powi(2))
-                                .sqrt();
-                                if now_ms - since_ms > 15_000 {
-                                    if st.container_open {
+                            // 2A) Shared DonutSMP Auto-Order & Auto-AH State Machine (powers Auto-Lava & Auto-Builder!)
+                            if st.auto_order.is_active() && st.sell_phase == 0 && !st.sell_once_requested {
+                                let target_item = st
+                                    .auto_order
+                                    .job
+                                    .as_ref()
+                                    .map(|j| j.item_id.clone())
+                                    .unwrap_or_default();
+                                let inv_sum = build_auto_order_inv_summary(&st, &target_item);
+                                let gui_views: Vec<GuiSlotView> = st
+                                    .container_slots
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(i, s)| GuiSlotView {
+                                        slot: i,
+                                        empty: s.empty,
+                                        name: s.name.clone(),
+                                        display_name: s.display_name.clone(),
+                                        count: s.count,
+                                        lore: s.lore.clone(),
+                                    })
+                                    .collect();
+                                let can_cmd = now_ms - st.last_cmd_sent_ms >= 1800;
+                                let cont_open = st.container_open;
+                                let sign_open = st.sign_editor.open;
+                                let order_act = st.auto_order.tick(
+                                    now_ms,
+                                    cont_open,
+                                    &gui_views,
+                                    sign_open,
+                                    &inv_sum,
+                                    can_cmd,
+                                );
+
+                                // Live mirror status & market telemetry into Auto-Lava or Auto-Builder!
+                                match st.auto_order.owner {
+                                    OrderOwner::AutoLavaBucket
+                                    | OrderOwner::AutoLavaDirt
+                                    | OrderOwner::AutoLavaFood => {
+                                        st.autolava.state = st.auto_order.phase_label().to_string();
+                                        st.autolava.status_text = st.auto_order.status_text.clone();
+                                        if st.auto_order.owner == OrderOwner::AutoLavaBucket {
+                                            if st.auto_order.last_market_price > 0 {
+                                                st.autolava.stats.last_market_bucket_price = st.auto_order.last_market_price;
+                                            }
+                                            if st.auto_order.active_order_price > 0 {
+                                                st.autolava.stats.order_price = st.auto_order.active_order_price;
+                                            }
+                                            if st.auto_order.ordered_amount > 0 {
+                                                st.autolava.stats.ordered_amount = st.auto_order.ordered_amount;
+                                            }
+                                            st.autolava.stats.delivered_count = st.auto_order.delivered_count;
+                                        }
+                                    }
+                                    OrderOwner::AutoBuilder => {
+                                        st.schematic.state = "restocking".into();
+                                        st.schematic.status_text = st.auto_order.status_text.clone();
+                                    }
+                                    OrderOwner::None => {}
+                                }
+
+                                match order_act {
+                                    AutoOrderAction::SendCommand(cmd) => {
+                                        st.last_cmd_sent_ms = now_ms;
+                                        outgoing.push(packets::encode_command_request(&cmd));
+                                    }
+                                    AutoOrderAction::ClickContainer(slot) => {
+                                        if st.container_open && (slot as usize) < st.container_slots.len().max(54) {
+                                            let req_id = st.next_stack_req_id;
+                                            st.next_stack_req_id += 2;
+                                            st.last_inv_tx_ms = now_ms;
+                                            let (sid, cnt) = st
+                                                .container_slots
+                                                .get(slot as usize)
+                                                .map(|s| (s.stack_id, if s.empty { 1u8 } else { s.count.clamp(1, 64) as u8 }))
+                                                .unwrap_or((0, 1));
+                                            let mut dst_slot = st.selected_hotbar_slot.min(8);
+                                            if st.inventory.get(dst_slot as usize).map(|s| !s.empty).unwrap_or(false) {
+                                                if let Some(empty_i) = st.inventory.iter().take(36).position(|s| s.empty) {
+                                                    dst_slot = empty_i as u8;
+                                                }
+                                            }
+                                            let dst_sid = st.inventory.get(dst_slot as usize).map(|s| s.stack_id).unwrap_or(0);
+                                            outgoing.push(packets::encode_item_stack_move(
+                                                req_id, false, cnt, 7, slot, sid, 12, dst_slot, dst_sid,
+                                            ));
+                                        }
+                                    }
+                                    AutoOrderAction::CloseContainer => {
                                         let wid = st.container_window_id;
                                         st.container_open = false;
                                         st.container_synced = false;
+                                        st.container_slots.clear();
                                         outgoing.push(packets::encode_container_close(wid));
                                     }
-                                    st.restock_target = None;
-                                    if st.schematic.state == "restocking" {
-                                        st.schematic.state = "building".into();
-                                    }
-                                } else if step_r == 0 {
-                                    if d > 3.6 {
-                                        if st.goto_target.is_none() {
-                                            let route = crate::features::pathfinder::find_path_3d(
-                                                &st.world, st.pos_x, st.pos_y, st.pos_z,
-                                                cpos[0] as f64 + 0.5, cpos[1] as f64 + 1.62, cpos[2] as f64 + 0.5, 4096,
+                                    AutoOrderAction::SubmitSign(val) => {
+                                        if st.sign_editor.open {
+                                            let mut lines = st.sign_editor.lines.clone();
+                                            let line_idx = (st.sign_editor.input_line.clamp(0, 3)) as usize;
+                                            lines[line_idx] = val.clone();
+                                            let (sx, sy, sz, is_front) = (
+                                                st.sign_editor.x,
+                                                st.sign_editor.y,
+                                                st.sign_editor.z,
+                                                st.sign_editor.is_front,
                                             );
-                                            if let Some(&first) = route.first() {
-                                                st.goto_target = Some(first);
-                                                st.goto_goal = Some((cpos[0] as f64 + 0.5, cpos[1] as f64 + 1.62, cpos[2] as f64 + 0.5));
-                                                st.path = route;
-                                            } else {
-                                                st.goto_target = Some((cpos[0] as f64 + 0.5, cpos[1] as f64 + 1.62, cpos[2] as f64 + 0.5));
-                                            }
-                                        }
-                                    } else {
-                                        st.goto_target = None;
-                                        st.path.clear();
-                                        let face = pick_open_face(&st.world, cpos, st.pos_x, st.pos_y, st.pos_z);
-                                        let cp = face_click_pos(face);
-                                        aim_at(&mut st, cpos[0] as f64 + cp[0] as f64, cpos[1] as f64 + cp[1] as f64, cpos[2] as f64 + cp[2] as f64);
-                                        let (sl, item) = held_item_v4(&st);
-                                        let brid = st.world.get_runtime_id(cpos[0], cpos[1], cpos[2]).unwrap_or(0);
-                                        outgoing.push(packets::encode_inventory_transaction_use_item(
-                                            0, cpos, face, sl as i32, item,
-                                            [st.pos_x as f32, st.pos_y as f32, st.pos_z as f32], cp, brid,
-                                        ));
-                                        st.restock_target = Some((cpos, mat_need, 1, now_ms));
-                                    }
-                                } else if step_r == 1 {
-                                    if st.container_open && st.container_synced {
-                                        let empty_inv = (0..36).find(|&i| st.inventory[i].empty);
-                                        let match_chest = st.container_slots.iter().enumerate().find(|(_, s)| {
-                                            !s.empty && block_matches(&normalize_block_id(&s.name), &mat_need)
-                                        }).map(|(i, _)| i as u8);
-                                        if let (Some(csl), Some(isl)) = (match_chest, empty_inv) {
-                                            queue_inv_swap(&mut st, "container", csl, "hotbar_and_inventory", isl as u8, &mut outgoing);
-                                        } else {
-                                            let wid = st.container_window_id;
-                                            st.container_open = false;
-                                            st.container_synced = false;
-                                            st.container_slots.clear();
-                                            outgoing.push(packets::encode_container_close(wid));
-                                            st.restock_target = None;
-                                            if st.schematic.state == "restocking" {
-                                                st.schematic.state = "building".into();
-                                            }
+                                            st.sign_editor.lines = lines.clone();
+                                            st.sign_editor.open = false;
+                                            outgoing.push(packets::encode_sign_block_entity_data(sx, sy, sz, &lines, is_front));
                                         }
                                     }
+                                    AutoOrderAction::CancelSign => {
+                                        st.sign_editor.open = false;
+                                    }
+                                    AutoOrderAction::Log(msg) => {
+                                        st.push_chat(true, "AutoOrder", &msg, vec![]);
+                                    }
+                                    AutoOrderAction::Finished { owner, item_id, ok, acquired, spent_est: _, message } => {
+                                        st.push_chat(true, "AutoOrder", &message, vec![]);
+                                        match owner {
+                                            OrderOwner::AutoLavaBucket => {
+                                                if acquired > 0 {
+                                                    st.autolava.stats.buckets_collected += acquired;
+                                                }
+                                                if st.auto_order.orders_placed > st.autolava.stats.orders_placed {
+                                                    st.autolava.stats.orders_placed = st.auto_order.orders_placed;
+                                                }
+                                                if !ok {
+                                                    st.autolava.order_retry_after_ms = now_ms + 12_000;
+                                                }
+                                                st.autolava.state = if ok { "find_lava_sea".into() } else { "order_retry_wait".into() };
+                                                st.autolava.status_text = message;
+                                            }
+                                            OrderOwner::AutoLavaDirt => {
+                                                if ok && acquired > 0 {
+                                                    st.autolava.stats.dirt_stacks_bought += 1;
+                                                } else {
+                                                    st.autolava.dirt_retry_after_ms = now_ms + 25_000;
+                                                }
+                                                st.autolava.status_text = message;
+                                            }
+                                            OrderOwner::AutoLavaFood => {
+                                                if ok && acquired > 0 {
+                                                    st.autolava.stats.food_stacks_bought += 1;
+                                                } else {
+                                                    st.autolava.food_retry_after_ms = now_ms + 25_000;
+                                                }
+                                                st.autolava.status_text = message;
+                                            }
+                                            OrderOwner::AutoBuilder => {
+                                                if st.schematic.state == "restocking" {
+                                                    st.schematic.state = "building".into();
+                                                }
+                                                if !ok {
+                                                    st.autobuild_order_retry_ms = now_ms + 15_000;
+                                                    st.schematic.status_text = format!("Restock {} failed (retrying in 15s): {}", item_id, message);
+                                                } else {
+                                                    st.autobuild_order_retry_ms = 0;
+                                                    st.schematic.status_text = format!("Restocked +{} {} — resuming EasyPlace!", acquired, item_id);
+                                                }
+                                            }
+                                            OrderOwner::None => {}
+                                        }
+                                    }
+                                    AutoOrderAction::Idle => {}
                                 }
-                            } else if st.schematic.state == "building"
+                            }
+
+                            // 2B) Auto-Builder (SeaTech EasyPlace V2 Verified Mode + HotbarSwapBack + Auto-Order/AH + Team Mode!)
+                            if !st.auto_order.is_active()
+                                && (st.schematic.state == "building" || st.schematic.state == "restocking")
                                 && st.break_task.is_none()
                                 && st.pending_place.is_none()
                                 && st.goto_target.is_none()
@@ -3818,8 +3939,44 @@ async fn run_single_session(
                                             }
                                         }
                                     }
-                                    AutoBuildAction::RestockAtChest(cpos, mat) => {
-                                        st.restock_target = Some((cpos, mat, 0, now_ms));
+                                    AutoBuildAction::OrderMaterial { item_name, needed_amount } => {
+                                        if now_ms >= st.autobuild_order_retry_ms {
+                                            let ep = st.schematic.easyplace.clone();
+                                            let (mkt_q, sign_q) = search_query_for_item(&item_name);
+                                            let cur_cnt = build_auto_order_inv_summary(&st, &item_name).target_count;
+                                            let max_ah = if ep.max_price_per_item > 0 {
+                                                ep.max_price_per_item.saturating_mul(64)
+                                            } else {
+                                                0
+                                            };
+                                            let job = OrderJobConfig {
+                                                item_id: item_name.clone(),
+                                                market_query: mkt_q,
+                                                sign_search_query: sign_q,
+                                                desired_amount: needed_amount.clamp(1, 576),
+                                                min_order_amount: 1,
+                                                max_order_amount: 576,
+                                                markup_pct: ep.order_markup_pct,
+                                                price_offset: 0,
+                                                max_price_per_item: ep.max_price_per_item,
+                                                fallback_unit_price: ep.fallback_unit_price.max(10),
+                                                reserve_balance: ep.reserve_balance,
+                                                collect_half_inventory: false,
+                                                max_ah_listing_price: max_ah,
+                                                preferred_ah_stack: needed_amount.min(64).max(1),
+                                                try_ah_first: ep.try_ah_first,
+                                                ah_only: false,
+                                            };
+                                            st.goto_target = None;
+                                            st.path.clear();
+                                            st.auto_order.start_job(OrderOwner::AutoBuilder, job, now_ms, cur_cnt);
+                                            st.push_chat(
+                                                true,
+                                                "AutoBuilder",
+                                                &format!("Auto-restocking {}x {} via DonutSMP market...", needed_amount, item_name),
+                                                vec![],
+                                            );
+                                        }
                                     }
                                     AutoBuildAction::WaitMaterial(_) | AutoBuildAction::Idle => {}
                                     AutoBuildAction::Done => {
@@ -3884,8 +4041,8 @@ async fn run_single_session(
                                 }
                             }
 
-                            // 4) Auto Lava tick (fixed feet_y + empty bucket select + SellAll state trigger + Team Mode)
-                            if st.autolava.running && st.pending_place.is_none() && st.pending_scoop.is_none() {
+                            // 4) Auto Lava tick (full DonutSMP /order buckets + /ah dirt & food + strict source scoop + /sell + Team Mode)
+                            if st.autolava.running && !st.auto_order.is_active() && st.pending_place.is_none() && st.pending_scoop.is_none() {
                                 let inv_snap = st.autolava_inv_snap();
                                 let sell_busy = st.sell_phase > 0 || st.sell_once_requested;
                                 let bx = st.pos_x;
@@ -3902,6 +4059,92 @@ async fn run_single_session(
                                             st.last_cmd_sent_ms = now_ms;
                                             outgoing.push(packets::encode_command_request(&cmd));
                                         }
+                                    }
+                                    AutoLavaStep::OrderBuckets => {
+                                        let ac = st.autolava.config.clone();
+                                        let auto_pocket = if (ac.auto_buy_dirt || ac.auto_buy_food) && st.auto_order.last_balance > 150_000 {
+                                            50_000
+                                        } else {
+                                            0
+                                        };
+                                        let cur_cnt = build_auto_order_inv_summary(&st, "bucket").target_count;
+                                        let job = OrderJobConfig {
+                                            item_id: "bucket".into(),
+                                            market_query: "buckets".into(),
+                                            sign_search_query: "bucket".into(),
+                                            desired_amount: 0, // full usable balance up to max_order_amount
+                                            min_order_amount: 1,
+                                            max_order_amount: ac.max_order_amount,
+                                            markup_pct: ac.order_price_markup_pct,
+                                            price_offset: ac.price_offset,
+                                            max_price_per_item: ac.max_price_per_bucket,
+                                            fallback_unit_price: ac.fallback_price.max(100),
+                                            reserve_balance: ac.reserve_balance.max(auto_pocket),
+                                            collect_half_inventory: ac.collect_half_inventory,
+                                            max_ah_listing_price: 0,
+                                            preferred_ah_stack: 16,
+                                            try_ah_first: false,
+                                            ah_only: false,
+                                        };
+                                        st.goto_target = None;
+                                        st.path.clear();
+                                        st.auto_order.start_job(OrderOwner::AutoLavaBucket, job, now_ms, cur_cnt);
+                                    }
+                                    AutoLavaStep::BuyAhDirt => {
+                                        let ac = st.autolava.config.clone();
+                                        let cur_cnt = build_auto_order_inv_summary(&st, "dirt").target_count;
+                                        let job = OrderJobConfig {
+                                            item_id: "dirt".into(),
+                                            market_query: "dirt".into(),
+                                            sign_search_query: "dirt".into(),
+                                            desired_amount: 64,
+                                            min_order_amount: 1,
+                                            max_order_amount: 64,
+                                            markup_pct: 5.0,
+                                            price_offset: 0,
+                                            max_price_per_item: 0,
+                                            fallback_unit_price: 500,
+                                            reserve_balance: 0,
+                                            collect_half_inventory: false,
+                                            max_ah_listing_price: ac.max_dirt_stack_price,
+                                            preferred_ah_stack: 32,
+                                            try_ah_first: true,
+                                            ah_only: true,
+                                        };
+                                        st.goto_target = None;
+                                        st.path.clear();
+                                        st.auto_order.start_job(OrderOwner::AutoLavaDirt, job, now_ms, cur_cnt);
+                                    }
+                                    AutoLavaStep::BuyAhFood => {
+                                        let ac = st.autolava.config.clone();
+                                        let food_id = if ac.food_item.trim().is_empty() {
+                                            "golden_carrot".to_string()
+                                        } else {
+                                            ac.food_item.clone()
+                                        };
+                                        let (mkt_q, sign_q) = search_query_for_item(&food_id);
+                                        let cur_cnt = build_auto_order_inv_summary(&st, &food_id).target_count;
+                                        let job = OrderJobConfig {
+                                            item_id: food_id,
+                                            market_query: mkt_q,
+                                            sign_search_query: sign_q,
+                                            desired_amount: 64,
+                                            min_order_amount: 1,
+                                            max_order_amount: 64,
+                                            markup_pct: 5.0,
+                                            price_offset: 0,
+                                            max_price_per_item: 0,
+                                            fallback_unit_price: 500,
+                                            reserve_balance: 0,
+                                            collect_half_inventory: false,
+                                            max_ah_listing_price: ac.max_food_stack_price,
+                                            preferred_ah_stack: 32,
+                                            try_ah_first: true,
+                                            ah_only: true,
+                                        };
+                                        st.goto_target = None;
+                                        st.path.clear();
+                                        st.auto_order.start_job(OrderOwner::AutoLavaFood, job, now_ms, cur_cnt);
                                     }
                                     AutoLavaStep::WalkTo(tx, ty, tz) => {
                                         st.goto_target = Some((tx, ty, tz));
@@ -4071,7 +4314,11 @@ async fn run_single_session(
                                         return false;
                                     }
                                     let nm = s.name.to_ascii_lowercase();
-                                    bl.iter().any(|k| !k.trim().is_empty() && nm.contains(&k.trim().to_ascii_lowercase()))
+                                    let dn = s.display_name.to_ascii_lowercase();
+                                    bl.iter().any(|k| {
+                                        let kw = k.trim().to_ascii_lowercase();
+                                        !kw.is_empty() && (nm.contains(&kw) || dn.contains(&kw))
+                                    })
                                 }).map(|(i, _)| i);
                                 if let Some(idx) = match_idx {
                                     st.last_auto_drop_ms = now_ms;
@@ -4452,6 +4699,38 @@ fn find_staging_hotbar_slot(inv: &[InvSlot], return_slot: u8) -> u8 {
         return i as u8;
     }
     if ret == 8 { 7 } else { 8 }
+}
+
+fn build_auto_order_inv_summary(st: &BotState, target_item: &str) -> AutoOrderInvSummary {
+    let mut sum = AutoOrderInvSummary::default();
+    let mut has_bridge = false;
+    let mut has_food = false;
+    for s in st.inventory.iter().take(36) {
+        if s.empty || s.count <= 0 {
+            sum.free_slots += 1;
+            continue;
+        }
+        if item_matches_target(&s.name, &s.display_name, target_item) {
+            sum.target_count += s.count;
+            sum.target_slots += 1;
+        }
+        let nm = s.name.to_ascii_lowercase();
+        if matches!(nm.as_str(), "dirt" | "netherrack" | "cobblestone" | "cobbled_deepslate" | "stone" | "basalt") {
+            has_bridge = true;
+        }
+        if nm.contains("carrot") || nm.contains("beef") || nm.contains("pork") || nm.contains("bread") || nm.contains("apple") {
+            has_food = true;
+        }
+    }
+    if st.auto_order.owner == OrderOwner::AutoLavaBucket {
+        if st.autolava.config.auto_bridge && !has_bridge {
+            sum.reserve_extra_slots += 1;
+        }
+        if st.autolava.config.auto_buy_food && !has_food {
+            sum.reserve_extra_slots += 1;
+        }
+    }
+    sum
 }
 
 /// Filter living farmable/hostile mobs for Mob Grinder & manual Attack (ignores items, XP, arrows, boats, etc.).
