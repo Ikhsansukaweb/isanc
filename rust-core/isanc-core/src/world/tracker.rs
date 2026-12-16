@@ -252,6 +252,15 @@ impl WorldTracker {
             .unwrap_or(false)
     }
 
+    /// True only for full-height horizontally obstructing blocks (excludes low slabs/carpets/farmland/paths
+    /// so walking never snags on floor height transitions).
+    #[inline]
+    pub fn is_full_horizontal_solid(&self, x: i32, y: i32, z: i32) -> bool {
+        self.get_block_info(x, y, z)
+            .map(|b| b.is_solid() && !b.is_low_collision())
+            .unwrap_or(false)
+    }
+
     #[inline]
     pub fn is_lava_source(&self, x: i32, y: i32, z: i32) -> bool {
         self.get_block_info(x, y, z)
@@ -473,9 +482,10 @@ impl WorldTracker {
         let height = (max_y - min_y + 1).max(1) as usize;
         let span = (radius * 2 + 1) as usize;
 
-        // Dense 3D material grid for ultra-fast O(1) neighbor face culling
+        // Dense 3D material & occlusion grids for zero-hole O(1) neighbor face culling
         let total = span * span * height;
         let mut mat_grid = vec![0u8; total];
+        let mut occ_grid = vec![false; total];
         let mut stats = World3DStats::default();
         let mut badge_buckets: HashMap<(u8, i32, i32, i32), (i32, i64, i64, i64)> = HashMap::new();
 
@@ -527,7 +537,9 @@ impl WorldTracker {
                                     continue;
                                 }
                                 let iy = (wy - min_y) as usize;
-                                mat_grid[idx3(ix, iy, iz)] = info.mat_id;
+                                let cell = idx3(ix, iy, iz);
+                                mat_grid[cell] = info.mat_id;
+                                occ_grid[cell] = !info.is_non_occluding() && is_occluding_mat(info.mat_id);
                             }
                         }
                     }
@@ -546,14 +558,16 @@ impl WorldTracker {
             let ix = (dx + radius) as usize;
             let iy = (wy - min_y) as usize;
             let iz = (dz + radius) as usize;
-            mat_grid[idx3(ix, iy, iz)] = if info.is_air() { 0 } else { info.mat_id };
+            let cell = idx3(ix, iy, iz);
+            mat_grid[cell] = if info.is_air() { 0 } else { info.mat_id };
+            occ_grid[cell] = !info.is_air() && !info.is_non_occluding() && is_occluding_mat(info.mat_id);
         }
 
         let max_voxels: usize = match radius {
-            r if r <= 32 => 160_000,
-            r if r <= 64 => 220_000,
-            r if r <= 96 => 280_000,
-            _ => 340_000,
+            r if r <= 32 => 200_000,
+            r if r <= 64 => 280_000,
+            r if r <= 96 => 360_000,
+            _ => 420_000,
         };
 
         let mut voxels = Vec::with_capacity(max_voxels.min(65536));
@@ -564,6 +578,7 @@ impl WorldTracker {
                              iz: usize,
                              mat: u8,
                              mat_grid: &[u8],
+                             occ_grid: &[bool],
                              voxels: &mut Vec<Voxel3D>,
                              stats: &mut World3DStats,
                              badge_buckets: &mut HashMap<(u8, i32, i32, i32), (i32, i64, i64, i64)>| {
@@ -577,12 +592,13 @@ impl WorldTracker {
                 {
                     return false;
                 }
-                let nm = mat_grid[idx3(nx as usize, ny as usize, nz as usize)];
-                if nm == mat && !is_occluding_mat(mat) {
-                    // Same liquid/glass material hides internal seam
+                let nc = idx3(nx as usize, ny as usize, nz as usize);
+                let nm = mat_grid[nc];
+                if nm == mat && matches!(mat, 14 | 15 | 16 | 17) {
+                    // Same liquid/glass/ice material hides internal seam cleanly
                     return true;
                 }
-                is_occluding_mat(nm)
+                occ_grid[nc]
             };
 
             // Face bit order MUST match world_renderer_3d.cpp:
@@ -689,7 +705,7 @@ impl WorldTracker {
                     continue;
                 }
                 emitted[cell] = true;
-                emit_cell(ix, iy, iz, mat, &mat_grid, voxels, stats, badge_buckets);
+                emit_cell(ix, iy, iz, mat, &mat_grid, &occ_grid, voxels, stats, badge_buckets);
             }
         };
 

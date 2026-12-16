@@ -18,6 +18,7 @@ pub mod id {
     pub const ADD_PLAYER: u32 = 12;
     pub const ADD_ENTITY: u32 = 13;
     pub const REMOVE_ENTITY: u32 = 14;
+    pub const MOVE_ENTITY_ABSOLUTE: u32 = 18;
     pub const MOVE_PLAYER: u32 = 19;
     pub const UPDATE_BLOCK: u32 = 21;
     pub const LEVEL_EVENT: u32 = 25;
@@ -194,7 +195,8 @@ pub fn encode_subchunk_request(dimension: i32, origin: [i32; 3], offsets: &[[i8;
 }
 
 /// 20Hz `player_auth_input` packet (1.26.60 wire format) for GrimAC/GeyserMC-clean physics, movement,
-/// block placement (`transaction`), survival breaking (`block_action`), & player-inventory `item_stack_request`.
+/// Sprint, block placement (`transaction`), survival breaking (`block_action`), & player-inventory `item_stack_request`.
+#[allow(clippy::too_many_arguments)]
 pub fn encode_player_auth_input(
     pitch: f32,
     yaw: f32,
@@ -206,6 +208,9 @@ pub fn encode_player_auth_input(
     sneaking: bool,
     start_sneaking: bool,
     stop_sneaking: bool,
+    sprinting: bool,
+    start_sprinting: bool,
+    stop_sprinting: bool,
     horizontal_collision: bool,
     vertical_collision: bool,
     handled_teleport: bool,
@@ -231,6 +236,10 @@ pub fn encode_player_auth_input(
     }
     let start_sneak = start_sneaking && !stop_sneaking;
     let stop_sneak = stop_sneaking && !start_sneaking;
+    // Never sprint simultaneously with sneaking (prevents SimultaneousInput / Sprint flags!)
+    let eff_sprint = sprinting && !sneaking && mv[1] > 0.1;
+    let start_spr = start_sprinting && !stop_sprinting && !sneaking;
+    let stop_spr = stop_sprinting && !start_sprinting;
 
     let mut w = Writer::with_capacity(256);
     w.write_f32_le(pitch);
@@ -240,7 +249,7 @@ pub fn encode_player_auth_input(
     w.write_f32_le(yaw); // head_yaw
 
     // input_data bitset encoded as zigzag32 array in 1.26.60 (protocol.json InputData)
-    let mut flags: Vec<i32> = Vec::new();
+    let mut flags: Vec<i32> = Vec::with_capacity(16);
     if mv[1] > 0.1 { flags.push(10); } // up
     else if mv[1] < -0.1 { flags.push(11); } // down
     if mv[0] > 0.1 { flags.push(12); } // left (Bedrock move_vector.x > 0 is left)
@@ -250,6 +259,15 @@ pub fn encode_player_auth_input(
         flags.push(31); // start_jumping
         flags.push(60); // jump_pressed_raw
         flags.push(61); // jump_current_raw
+    }
+    if eff_sprint {
+        flags.push(7);  // sprint_down
+    }
+    if start_spr {
+        flags.push(25); // start_sprinting (rising edge)
+    }
+    if stop_spr {
+        flags.push(26); // stop_sprinting (falling edge)
     }
     if sneaking {
         flags.push(8);  // sneaking
@@ -444,15 +462,37 @@ pub fn encode_inventory_transaction_use_item(
     click_pos: [f32; 3],
     block_runtime_id: u32,
 ) -> Vec<u8> {
+    encode_inventory_transaction_use_item_hand(
+        action_type,
+        block_pos,
+        face,
+        hotbar_slot,
+        0,
+        held_item,
+        player_pos,
+        click_pos,
+        block_runtime_id,
+    )
+}
+
+/// Encode `inventory_transaction` (packet 30) with explicit `hand` (`0=main_hand`, `1=offhand`).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_inventory_transaction_use_item_hand(
+    action_type: i32,
+    block_pos: [i32; 3],
+    face: u8,
+    hotbar_slot: i32,
+    hand: u8,
+    held_item: ItemV4Ref<'_>,
+    player_pos: [f32; 3],
+    click_pos: [f32; 3],
+    block_runtime_id: u32,
+) -> Vec<u8> {
     let mut w = Writer::with_capacity(96);
-    // TransactionLegacy
     w.write_zigzag32(0); // legacy_request_id
     w.write_bool(false); // legacy_transactions = None
-    // transaction_type = item_use (2)
-    w.write_var_u32(2);
-    // actions = empty
-    w.write_var_u32(0);
-    // TransactionUseItem
+    w.write_var_u32(2); // item_use
+    w.write_var_u32(0); // actions = empty
     w.write_zigzag32(action_type);
     w.write_u8(1); // trigger_type = player_input
     w.write_zigzag32(block_pos[0]);
@@ -460,7 +500,7 @@ pub fn encode_inventory_transaction_use_item(
     w.write_zigzag32(block_pos[2]);
     w.write_u8(face);
     w.write_zigzag32(hotbar_slot);
-    w.write_u8(0); // hand = main_hand
+    w.write_u8(hand); // 0=main_hand, 1=offhand
     write_item_v4(&mut w, held_item);
     w.write_vec3f(player_pos);
     w.write_vec3f(click_pos);
@@ -478,6 +518,16 @@ pub fn encode_inventory_transaction_item_release(
     held_item: ItemV4Ref<'_>,
     head_pos: [f32; 3],
 ) -> Vec<u8> {
+    encode_inventory_transaction_item_release_hand(action_type, hotbar_slot, 0, held_item, head_pos)
+}
+
+pub fn encode_inventory_transaction_item_release_hand(
+    action_type: i32,
+    hotbar_slot: i32,
+    hand: u8,
+    held_item: ItemV4Ref<'_>,
+    head_pos: [f32; 3],
+) -> Vec<u8> {
     let mut w = Writer::with_capacity(64);
     w.write_zigzag32(0); // legacy_request_id
     w.write_bool(false); // legacy_transactions = None
@@ -487,7 +537,7 @@ pub fn encode_inventory_transaction_item_release(
     w.write_zigzag32(hotbar_slot);
     write_item_v4(&mut w, held_item);
     w.write_vec3f(head_pos);
-    w.write_u8(0); // hand = main_hand
+    w.write_u8(hand); // 0=main_hand, 1=offhand
     wrap_packet(id::INVENTORY_TRANSACTION, w.as_slice())
 }
 
@@ -627,6 +677,32 @@ pub fn encode_single_item_stack_request(
     w.into_bytes()
 }
 
+/// Encode a single `ItemStackRequest` Drop action (Bedrock 1.26.60: type_id = 3 `drop`),
+/// suitable for embedding inside `player_auth_input.item_stack_request`.
+pub fn encode_single_item_stack_drop(
+    request_id: i32,
+    count: u8,
+    src_container_id: u8,
+    src_slot: u8,
+    src_stack_id: i32,
+    randomly: bool,
+) -> Vec<u8> {
+    let mut w = Writer::with_capacity(48);
+    w.write_zigzag32(request_id);
+    w.write_var_u32(1); // 1 action
+    w.write_var_u32(3); // type_id = drop
+    w.write_u8(0); // legacy_type_id (1.26.60!)
+    w.write_u8(count.max(1));
+    w.write_u8(src_container_id);
+    w.write_bool(false); // dynamic_container_id = None
+    w.write_u8(src_slot);
+    w.write_i32_le(src_stack_id);
+    w.write_bool(randomly);
+    w.write_var_u32(0); // custom_names
+    w.write_i32_le(0); // cause
+    w.into_bytes()
+}
+
 /// Encode `item_stack_request` packet (147) wrapping one `ItemStackRequest`.
 pub fn encode_item_stack_move(
     request_id: i32,
@@ -646,6 +722,58 @@ pub fn encode_item_stack_move(
     w.write_var_u32(1); // 1 request
     w.write_bytes(&single);
     wrap_packet(id::ITEM_STACK_REQUEST, w.as_slice())
+}
+
+#[derive(Debug, Clone)]
+pub struct DecodedAddEntity {
+    pub unique_id: i64,
+    pub runtime_id: u64,
+    pub entity_type: String,
+    pub position: [f32; 3],
+    pub yaw: f32,
+}
+
+/// Decode `add_entity` (packet 13, Bedrock 1.26.60) for real-time mob/entity tracking (Mob Grinder & Scripting API).
+pub fn decode_add_entity(body: &[u8]) -> Result<DecodedAddEntity> {
+    let mut r = Reader::new(body);
+    let unique_id = r.read_zigzag64()?;
+    let runtime_id = r.read_var_u64()?;
+    let raw_type = r.read_string()?;
+    let position = r.read_vec3f()?;
+    let _velocity = r.read_vec3f()?;
+    let _pitch = r.read_f32_le().unwrap_or(0.0);
+    let yaw = r.read_f32_le().unwrap_or(0.0);
+    let clean_type = raw_type.strip_prefix("minecraft:").unwrap_or(&raw_type).to_ascii_lowercase();
+    Ok(DecodedAddEntity {
+        unique_id,
+        runtime_id,
+        entity_type: clean_type,
+        position,
+        yaw,
+    })
+}
+
+#[derive(Debug, Clone)]
+pub struct DecodedMoveEntityAbsolute {
+    pub runtime_id: u64,
+    pub position: [f32; 3],
+    pub yaw: f32,
+}
+
+/// Decode `move_entity_absolute` (packet 18, Bedrock 1.26.60).
+pub fn decode_move_entity_absolute(body: &[u8]) -> Result<DecodedMoveEntityAbsolute> {
+    let mut r = Reader::new(body);
+    let runtime_id = r.read_var_u64()?;
+    let _flags = r.read_u8()?;
+    let position = r.read_vec3f()?;
+    let _pitch_b = r.read_u8().unwrap_or(0);
+    let yaw_b = r.read_u8().unwrap_or(0);
+    let yaw = (yaw_b as f32) * (360.0 / 256.0);
+    Ok(DecodedMoveEntityAbsolute {
+        runtime_id,
+        position,
+        yaw,
+    })
 }
 
 #[derive(Debug)]

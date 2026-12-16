@@ -1,6 +1,7 @@
 use crate::bot::{BotCmd, BotConfig, BotInstance};
 use crate::features::executor::ScriptExecutor;
 use crate::features::notify::Notifier;
+use crate::features::team::TeamCoordinator;
 use crate::license::offline_licenser::OfflineLicenser;
 use crate::storage::{normalize_friends, DataStore, ProxyEntry};
 use crate::transport::socks5_udp::{test_socks5_udp, Socks5Config};
@@ -17,6 +18,7 @@ pub struct IsancCore {
     pub bots: Arc<RwLock<HashMap<String, Arc<BotInstance>>>>,
     pub notifier: Arc<Notifier>,
     pub executor: Arc<ScriptExecutor>,
+    pub team: Arc<TeamCoordinator>,
 }
 
 impl IsancCore {
@@ -32,6 +34,7 @@ impl IsancCore {
         let bots = Arc::new(RwLock::new(HashMap::new()));
         let notifier = Arc::new(Notifier::new());
         let executor = Arc::new(ScriptExecutor::new());
+        let team = Arc::new(TeamCoordinator::new());
 
         Ok(Self {
             rt,
@@ -41,6 +44,7 @@ impl IsancCore {
             bots,
             notifier,
             executor,
+            team,
         })
     }
 
@@ -93,6 +97,7 @@ impl IsancCore {
             proxy_label,
             Arc::clone(&self.store),
             Arc::clone(&self.notifier),
+            Arc::clone(&self.team),
             self.data_dir.join("auth_cache"),
             own_fn,
         );
@@ -103,6 +108,7 @@ impl IsancCore {
 
     /// Disconnects a bot cleanly while keeping it in the bot list with status `"offline"`.
     pub fn disconnect_bot(&self, bot_id: &str) -> bool {
+        self.team.leave_all(bot_id);
         if let Some(b) = self.bots.read().unwrap().get(bot_id).cloned() {
             {
                 let mut st = b.state.lock().unwrap();
@@ -118,6 +124,7 @@ impl IsancCore {
 
     /// Permanently removes a bot from the list and stops its background task.
     pub fn remove_bot(&self, bot_id: &str) -> bool {
+        self.team.leave_all(bot_id);
         if let Some(b) = self.bots.write().unwrap().remove(bot_id) {
             b.send(BotCmd::Remove);
             true

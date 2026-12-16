@@ -12,6 +12,7 @@ struct BlockStateEntry {
     states: HashMap<String, serde_json::Value>,
 }
 
+/// Complete 64-material 3D/2D world map classification (IDs 0..63 matching `world_renderer_3d.cpp` 8x16 atlas).
 fn classify_mat_3d(raw_name: &str) -> u8 {
     let nm = raw_name.to_ascii_lowercase();
     let nm = nm.strip_prefix("minecraft:").unwrap_or(&nm);
@@ -26,49 +27,87 @@ fn classify_mat_3d(raw_name: &str) -> u8 {
                 | "light_block"
                 | "unknown"
         )
+        || nm.starts_with("light_block_")
     {
         return 0;
     }
+
+    // 1: Grass Block
     if nm == "grass_block" || nm == "grass" {
         return 1;
     }
+    // 3: Farmland / Podzol / Mycelium / Mud
     if matches!(
         nm,
-        "farmland" | "podzol" | "mycelium" | "mud" | "muddy_mangrove_roots"
-    ) {
+        "farmland" | "podzol" | "mycelium" | "mud" | "muddy_mangrove_roots" | "packed_mud"
+    ) || nm.contains("mud_brick")
+    {
         return 3;
     }
+    // 2: Dirt / Path
     if matches!(
         nm,
         "dirt" | "coarse_dirt" | "rooted_dirt" | "dirt_path" | "grass_path"
     ) {
         return 2;
     }
-    if nm.contains("lava") || nm == "fire" || nm == "soul_fire" {
+    // 17: Lava / Fire
+    if nm.contains("lava") || nm == "fire" || nm == "soul_fire" || nm == "campfire" || nm == "soul_campfire" {
         return 17;
     }
-    if nm.contains("water") || nm == "bubble_column" || nm == "kelp" || nm == "seagrass" {
+    // 15: Water / Aquatic
+    if nm.contains("water") || nm == "bubble_column" || nm == "kelp" || nm == "seagrass" || nm == "sea_pickle" {
         return 15;
     }
+    // 14: Glass / Panes
     if nm.contains("glass") || nm.contains("pane") {
         return 14;
     }
+    // 16: Ice
     if nm.contains("ice") {
         return 16;
     }
-    if matches!(nm, "chest" | "trapped_chest" | "ender_chest" | "barrel")
-        || nm.contains("crafting_table")
+    // 18: Chest / Barrel / Storage / Workstations
+    if matches!(
+        nm,
+        "chest"
+            | "trapped_chest"
+            | "ender_chest"
+            | "barrel"
+            | "cartography_table"
+            | "fletching_table"
+            | "loom"
+            | "smithing_table"
+            | "beehive"
+            | "bee_nest"
+            | "jukebox"
+            | "noteblock"
+            | "note_block"
+    ) || nm.contains("crafting_table")
         || nm.contains("lectern")
         || nm.contains("composter")
+        || nm.contains("bookshelf")
     {
         return 18;
     }
-    if nm.contains("hopper") || nm == "cauldron" || nm == "anvil" {
+    // 19: Hopper / Cauldron / Anvil / Metal fixtures
+    if nm.contains("hopper")
+        || nm.contains("cauldron")
+        || nm.contains("anvil")
+        || nm == "grindstone"
+        || nm == "bell"
+        || nm == "chain"
+        || nm == "iron_bars"
+        || nm == "heavy_core"
+        || nm == "lodestone"
+    {
         return 19;
     }
+    // 20: Piston
     if nm.contains("piston") {
         return 20;
     }
+    // 21: Observer / Dispenser / Dropper / Furnace / Crafter
     if matches!(
         nm,
         "observer"
@@ -76,21 +115,32 @@ fn classify_mat_3d(raw_name: &str) -> u8 {
             | "dropper"
             | "crafter"
             | "smoker"
+            | "blast_furnace"
             | "stonecutter"
             | "brewing_stand"
+            | "enchanting_table"
+            | "mob_spawner"
+            | "trial_spawner"
+            | "vault"
     ) || nm.contains("furnace")
     {
         return 21;
     }
+    // 22: Redstone / Rails / Mechanisms
     if nm.contains("redstone")
         || nm.contains("repeater")
         || nm.contains("comparator")
         || nm.contains("rail")
         || nm == "lever"
         || nm == "target"
+        || nm == "daylight_detector"
+        || nm == "daylight_detector_inverted"
+        || nm == "tripwire_hook"
+        || nm == "calibrated_sculk_sensor"
     {
         return 22;
     }
+    // 23: Light Sources (Lantern / Torch / Glowstone / Froglight / Beacon / End Rod)
     if matches!(
         nm,
         "sea_lantern"
@@ -101,89 +151,179 @@ fn classify_mat_3d(raw_name: &str) -> u8 {
             | "pearlescent_froglight"
             | "end_rod"
             | "beacon"
+            | "conduit"
+            | "jack_o_lantern"
+            | "lit_pumpkin"
+            | "glow_lichen"
     ) || nm.contains("lantern")
         || nm.contains("torch")
+        || nm.contains("candle")
+        || nm.contains("copper_bulb")
     {
         return 23;
     }
-    if nm.contains("shulker_box")
-        || nm.contains("purpur")
-        || nm.contains("amethyst")
-        || nm.contains("purple_")
-        || nm.contains("magenta_")
-    {
+    // 47: Sculk / Deep Dark
+    if nm.contains("sculk") {
+        return 47;
+    }
+    // 48: Amethyst / Purpur / Geode
+    if nm.contains("amethyst") || nm.contains("purpur") {
+        return 48;
+    }
+    // 34: Shulker / Purple / Magenta
+    if nm.contains("shulker_box") || nm.contains("purple_") || nm.contains("magenta_") {
         return 34;
     }
-    if matches!(nm, "obsidian" | "crying_obsidian" | "respawn_anchor") {
+    // 29: Obsidian / Crying Obsidian / Respawn Anchor / End Portal
+    if matches!(
+        nm,
+        "obsidian" | "crying_obsidian" | "respawn_anchor" | "end_portal" | "end_gateway" | "portal"
+    ) {
         return 29;
     }
-    if nm == "bedrock" || nm == "reinforced_deepslate" {
+    // 30: Bedrock / Reinforced Deepslate / Netherite
+    if matches!(nm, "bedrock" | "reinforced_deepslate" | "netherite_block") {
         return 30;
     }
-    if matches!(nm, "netherrack" | "crimson_nylium" | "magma" | "nether_wart_block") {
+    // 49: Magma / Crimson / Nether Wart
+    if matches!(nm, "magma" | "crimson_nylium" | "nether_wart_block" | "nether_wart") {
+        return 49;
+    }
+    // 31: Netherrack
+    if nm == "netherrack" {
         return 31;
     }
+    // 32: Nether Bricks
     if nm.contains("nether_brick") {
         return 32;
     }
+    // 33: Soul Sand / Soul Soil
     if nm.contains("soul_sand") || nm.contains("soul_soil") {
         return 33;
     }
-    if nm.contains("diamond_")
-        || nm.contains("lapis_")
+    // 50: Warped / Prismarine / Oxidized Copper
+    if nm.contains("warped_")
         || nm.contains("prismarine")
-        || nm == "warped_nylium"
-        || nm == "warped_wart_block"
+        || nm.contains("oxidized_copper")
+        || nm.contains("weathered_copper")
+        || nm.contains("cyan_")
     {
+        return 50;
+    }
+    // 26: Diamond / Lapis
+    if nm.contains("diamond_") || nm.contains("lapis_") {
         return 26;
     }
+    // 27: Emerald / Slime / Lime / Green
     if nm.contains("emerald_")
         || nm == "slime"
+        || nm == "slime_block"
         || nm.contains("lime_")
-        || nm.contains("green_concrete")
-        || nm.contains("green_wool")
+        || nm.contains("green_")
     {
         return 27;
     }
+    // 28: Ores & Raw Blocks
     if nm.contains("_ore")
         || nm == "ancient_debris"
         || nm == "raw_iron_block"
         || nm == "raw_gold_block"
+        || nm == "raw_copper_block"
     {
         return 28;
     }
+    // 51: Cherry / Pink / Coral
+    if nm.contains("cherry_") || nm.contains("pink_") || nm.contains("coral") || nm == "spore_blossom" {
+        return 51;
+    }
+    // 52: Bamboo / Moss / Azalea / Cactus
+    if nm.contains("bamboo") || nm.contains("moss") || nm.contains("azalea") || nm == "cactus" || nm == "melon_block" || nm == "melon" {
+        return 52;
+    }
+    // 13: Crops / Sugarcane / Plants / Vines
     if nm.contains("sugar_cane")
         || nm.contains("reeds")
-        || nm.contains("bamboo")
-        || nm == "cactus"
         || nm.contains("wheat")
         || nm.contains("carrot")
         || nm.contains("potato")
         || nm.contains("beetroot")
-        || nm.contains("melon")
         || nm.contains("vine")
         || nm.contains("fern")
         || nm.contains("tallgrass")
         || nm.contains("short_grass")
-        || nm.contains("moss")
         || nm.contains("sapling")
-        || nm.contains("azalea")
         || nm.contains("sweet_berry")
+        || nm.contains("dripleaf")
+        || nm.contains("lily_pad")
+        || nm.contains("waterlily")
+        || nm == "deadbush"
+        || nm == "hanging_roots"
+        || nm == "pitcher_crop"
+        || nm == "torchflower_crop"
     {
         return 13;
     }
+    // 12: Leaves
     if nm.contains("leaves") {
         return 12;
     }
+    // 53: Spruce / Dark Oak / Mangrove Dark Wood
+    if (nm.contains("spruce_") || nm.contains("dark_oak_") || nm.contains("mangrove_"))
+        && (nm.contains("plank") || nm.contains("stair") || nm.contains("slab") || nm.contains("fence") || nm.contains("door") || nm.contains("trapdoor") || nm.contains("sign"))
+    {
+        return 53;
+    }
+    // 54: Birch / Pale Oak Light Wood
+    if (nm.contains("birch_") || nm.contains("pale_oak_"))
+        && (nm.contains("plank") || nm.contains("stair") || nm.contains("slab") || nm.contains("fence") || nm.contains("door") || nm.contains("trapdoor") || nm.contains("sign"))
+    {
+        return 54;
+    }
+    // 11: Logs / Stems / Hyphae / Wood Bark
     if nm.contains("_log")
         || nm.contains("_wood")
         || nm.contains("_stem")
         || nm.contains("_hyphae")
         || nm == "log"
         || nm == "log2"
+        || nm == "wood"
+        || nm == "mangrove_roots"
     {
         return 11;
     }
+    // 55: Stairs (wood or stone stairs clearly visible!)
+    if nm.contains("_stairs") {
+        if nm.contains("deepslate") || nm.contains("blackstone") || nm.contains("basalt") {
+            return 7;
+        }
+        if nm.contains("sandstone") || nm.contains("quartz") || nm.contains("end_stone") {
+            return 8;
+        }
+        if nm.contains("nether_brick") {
+            return 32;
+        }
+        if nm.contains("copper") || nm.contains("red_sandstone") || nm.contains("brick") {
+            return 56;
+        }
+        return 55;
+    }
+    // 57: Fences / Gates / Walls / Ladders / Scaffolding
+    if nm.contains("fence")
+        || nm.contains("_wall")
+        || nm == "ladder"
+        || nm == "scaffolding"
+    {
+        return 57;
+    }
+    // 58: Doors / Trapdoors / Beds / Banners / Signs
+    if nm.contains("door") || nm.contains("bed") || nm.contains("banner") || nm.contains("sign") {
+        return 58;
+    }
+    // 59: Carpets / Snow / Cobweb
+    if nm.contains("carpet") || nm == "snow_layer" || nm == "web" || nm == "cobweb" {
+        return 59;
+    }
+    // 10: Wood Planks & Misc Wood
     if nm.contains("plank")
         || nm.contains("wooden_")
         || nm.contains("oak_")
@@ -193,24 +333,19 @@ fn classify_mat_3d(raw_name: &str) -> u8 {
         || nm.contains("acacia_")
         || nm.contains("dark_oak_")
         || nm.contains("mangrove_")
-        || nm.contains("cherry_")
-        || nm.contains("fence")
-        || nm.contains("trapdoor")
-        || nm.contains("door")
-        || nm.contains("sign")
-        || nm.contains("bookshelf")
+        || nm.contains("crimson_")
     {
         return 10;
     }
-    if nm.contains("sand") || nm.contains("end_stone") {
-        return 8;
-    }
-    if matches!(nm, "gravel" | "clay" | "tuff") {
-        return 9;
-    }
+    // 39: Slabs
     if nm.contains("_slab") {
         return 39;
     }
+    // 56: Bricks / Clay Bricks / Terracotta
+    if nm == "brick_block" || nm == "bricks" || nm.contains("brick_wall") || nm == "terracotta" || nm == "hardened_clay" {
+        return 56;
+    }
+    // 6: Stone Bricks / Smooth Stone / Polished / Chiseled
     if nm.contains("smooth_stone")
         || nm.contains("brick")
         || nm.contains("polished_")
@@ -218,51 +353,93 @@ fn classify_mat_3d(raw_name: &str) -> u8 {
     {
         return 6;
     }
+    // 5: Cobblestone / Mossy Cobble
     if nm.contains("cobblestone") || nm.contains("cobbled_") {
         return 5;
     }
+    // 7: Deepslate / Basalt / Blackstone
     if nm.contains("deepslate") || nm.contains("basalt") || nm.contains("blackstone") {
         return 7;
     }
+    // 60: End Stone / Bone / Sandstone
+    if nm.contains("end_stone") || nm.contains("sandstone") || nm == "bone_block" {
+        return 60;
+    }
+    // 8: Sand / Red Sand
+    if nm.contains("sand") {
+        return 8;
+    }
+    // 9: Gravel / Clay / Tuff / Andesite / Dripstone
+    if matches!(nm, "gravel" | "clay" | "tuff" | "andesite" | "dripstone_block" | "pointed_dripstone")
+        || nm.contains("tuff")
+        || nm.contains("light_gray_")
+        || nm.contains("silver_")
+    {
+        return 9;
+    }
+    // 61: Brown / Granite / Mushroom / Podzol-brown blocks
+    if nm.contains("brown_") || nm.contains("granite") || nm.contains("mushroom") || nm == "soul_lantern" {
+        return 61;
+    }
+    // 24: Iron / Quartz / Calcite / Diorite / Snow / White
     if matches!(
         nm,
-        "iron_block" | "calcite" | "diorite" | "bone_block" | "iron_bars"
+        "iron_block" | "calcite" | "diorite" | "powder_snow" | "snow" | "cake"
     ) || nm.contains("quartz")
         || nm.contains("snow")
         || nm.contains("white_")
     {
         return 24;
     }
+    // 25: Gold / Yellow / Honey / Sponge / Hay / Flowers
     if matches!(
         nm,
         "gold_block"
             | "hay_block"
             | "sponge"
+            | "wet_sponge"
             | "honey_block"
-            | "bee_nest"
-            | "beehive"
+            | "honeycomb_block"
             | "dandelion"
             | "sunflower"
+            | "ochre"
     ) || nm.contains("yellow_")
         || nm.contains("flower")
+        || nm.contains("tulip")
+        || nm.contains("orchid")
+        || nm.contains("allium")
+        || nm.contains("poppy")
+        || nm.contains("bluet")
+        || nm.contains("daisy")
+        || nm.contains("lily_of_the_valley")
+        || nm.contains("cornflower")
+        || nm.contains("rose")
+        || nm.contains("peony")
+        || nm.contains("lilac")
     {
         return 25;
     }
-    if nm.contains("red_")
-        || matches!(nm, "tnt" | "terracotta" | "nether_wart" | "poppy")
-        || nm.contains("crimson_")
-    {
+    // 35: Red Concrete / Wool / TNT / Red blocks
+    if nm.contains("red_") || nm == "tnt" {
         return 35;
     }
-    if nm.contains("blue_") || nm.contains("cyan_") || nm.contains("light_blue_") {
+    // 36: Blue / Light Blue Concrete / Wool
+    if nm.contains("blue_") || nm.contains("light_blue_") {
         return 36;
     }
-    if nm.contains("orange_") || nm.contains("copper") || nm.contains("pumpkin") {
+    // 37: Orange / Copper / Pumpkin / Resin
+    if nm.contains("orange_") || nm.contains("copper") || nm.contains("pumpkin") || nm.contains("resin") {
         return 37;
     }
-    if nm.contains("black_") || nm.contains("gray_") || nm.contains("coal_block") {
+    // 38: Black / Gray / Coal
+    if nm.contains("black_") || nm.contains("gray_") || nm.contains("coal_block") || nm == "tinted_glass" {
         return 38;
     }
+    // 62: End Portal Frame / Command / Misc special
+    if nm.contains("end_portal_frame") || nm.contains("command_block") || nm.contains("structure_block") {
+        return 62;
+    }
+    // 4: Stone / Default fallback
     4
 }
 
@@ -283,14 +460,22 @@ fn is_non_solid_name(nm: &str) -> bool {
             | "tallgrass"
             | "short_grass"
             | "fern"
+            | "large_fern"
             | "deadbush"
             | "seagrass"
             | "kelp"
             | "vine"
+            | "cave_vines"
+            | "twisting_vines"
+            | "weeping_vines"
+            | "glow_lichen"
+            | "hanging_roots"
             | "web"
+            | "cobweb"
             | "torch"
             | "soul_torch"
             | "redstone_torch"
+            | "unlit_redstone_torch"
             | "lever"
             | "rail"
             | "golden_rail"
@@ -299,13 +484,147 @@ fn is_non_solid_name(nm: &str) -> bool {
             | "snow_layer"
             | "redstone_wire"
             | "tripwire"
+            | "tripwire_hook"
             | "light_block"
-    ) || nm.contains("flower")
+            | "ladder"
+            | "scaffolding"
+            | "sugar_cane"
+            | "reeds"
+            | "wheat"
+            | "carrots"
+            | "potatoes"
+            | "beetroot"
+            | "nether_wart"
+            | "sweet_berry_bush"
+            | "powder_snow"
+            | "portal"
+            | "end_portal"
+            | "end_gateway"
+            | "bubble_column"
+    ) || nm.starts_with("light_block_")
+        || nm.contains("flower")
+        || nm.contains("tulip")
+        || nm.contains("orchid")
+        || nm.contains("daisy")
+        || nm.contains("poppy")
+        || nm.contains("dandelion")
+        || nm.contains("allium")
+        || nm.contains("bluet")
+        || nm.contains("peony")
+        || nm.contains("lilac")
         || nm.contains("sapling")
         || nm.contains("button")
         || nm.contains("pressure_plate")
         || nm.contains("carpet")
         || nm.contains("sign")
+        || nm.contains("banner")
+        || nm.contains("coral_fan")
+        || nm.contains("mushroom") && !nm.contains("block") && !nm.contains("stem")
+}
+
+/// Non-occluding blocks (transparent or partial-cube geometry) MUST NOT hide adjacent solid faces on the 3D map.
+fn is_non_occluding_name(nm: &str) -> bool {
+    let nm = nm.strip_prefix("minecraft:").unwrap_or(nm);
+    is_non_solid_name(nm)
+        || nm.contains("glass")
+        || nm.contains("pane")
+        || nm.contains("leaves")
+        || nm.contains("slab")
+        || nm.contains("stairs")
+        || nm.contains("fence")
+        || nm.contains("_wall")
+        || nm.contains("door")
+        || nm.contains("trapdoor")
+        || nm.contains("chest")
+        || nm.contains("hopper")
+        || nm.contains("anvil")
+        || nm.contains("cauldron")
+        || nm.contains("bed")
+        || nm.contains("lantern")
+        || nm.contains("candle")
+        || nm.contains("repeater")
+        || nm.contains("comparator")
+        || nm.contains("ice")
+        || nm.contains("piston")
+        || nm.contains("cactus")
+        || nm.contains("bamboo")
+        || nm.contains("amethyst_cluster")
+        || nm.contains("amethyst_bud")
+        || nm.contains("dripstone")
+        || nm.contains("campfire")
+        || nm.contains("head")
+        || nm.contains("skull")
+        || nm.contains("pot")
+        || nm.contains("shulker")
+        || nm.contains("chain")
+        || nm.contains("bars")
+        || matches!(
+            nm,
+            "farmland"
+                | "dirt_path"
+                | "grass_path"
+                | "soul_sand"
+                | "honey_block"
+                | "slime"
+                | "slime_block"
+                | "enchanting_table"
+                | "brewing_stand"
+                | "lectern"
+                | "stonecutter"
+                | "grindstone"
+                | "bell"
+                | "daylight_detector"
+                | "daylight_detector_inverted"
+                | "end_rod"
+                | "lightning_rod"
+                | "beacon"
+                | "mob_spawner"
+                | "trial_spawner"
+                | "conduit"
+                | "composter"
+                | "lily_pad"
+                | "waterlily"
+                | "cake"
+                | "chorus_plant"
+                | "chorus_flower"
+                | "dragon_egg"
+                | "end_portal_frame"
+                | "sculk_sensor"
+                | "calibrated_sculk_sensor"
+                | "sculk_shrieker"
+                | "decorated_pot"
+                | "heavy_core"
+        )
+}
+
+/// Walkable low-profile blocks (< 0.5625 height or recessed floor surface) that must NOT snag horizontal feet collision.
+fn is_low_collision_name(nm: &str) -> bool {
+    let nm = nm.strip_prefix("minecraft:").unwrap_or(nm);
+    nm.contains("slab")
+        || nm.contains("carpet")
+        || nm.contains("trapdoor")
+        || nm.contains("repeater")
+        || nm.contains("comparator")
+        || nm.contains("bed")
+        || matches!(
+            nm,
+            "farmland"
+                | "dirt_path"
+                | "grass_path"
+                | "soul_sand"
+                | "snow_layer"
+                | "daylight_detector"
+                | "daylight_detector_inverted"
+                | "lily_pad"
+                | "waterlily"
+                | "enchanting_table"
+                | "stonecutter"
+                | "end_portal_frame"
+                | "sculk_sensor"
+                | "calibrated_sculk_sensor"
+                | "campfire"
+                | "soul_campfire"
+        )
 }
 
 fn fnv1a32(data: &[u8]) -> u32 {
@@ -337,14 +656,11 @@ fn compute_block_state_hash(clean_name: &str, states: &HashMap<String, serde_jso
     keys.sort();
 
     let mut buf = Vec::with_capacity(96);
-    // Root compound ("")
     buf.push(10); // TAG_Compound
     write_lnbt_str(&mut buf, "");
-    // name: TAG_String
     buf.push(8);
     write_lnbt_str(&mut buf, "name");
     write_lnbt_str(&mut buf, &full_name);
-    // states: TAG_Compound
     buf.push(10);
     write_lnbt_str(&mut buf, "states");
     for k in keys {
@@ -396,12 +712,13 @@ fn main() {
         .join("node_modules/minecraft-data/minecraft-data/data/bedrock/1.26.60/blockStates.json");
     println!("cargo:rerun-if-changed={}", bs_path.display());
 
-    // Compact binary format (v2 with FNV-1a 32-bit hash):
+    // Compact binary format (v3 with 64 mats + non_occluding + low_collision flags):
     // u32 name_count
     // [u16 len, utf8 bytes] * name_count
     // u32 state_count
     // [u16 name_idx, u8 mat_id, u8 flags, u32 fnv1a_hash] * state_count
-    //   flags: bit0=is_air, bit1=is_solid, bit2=is_lava_source, bit3=is_water, bit4=is_lava
+    //   flags: bit0=is_air, bit1=is_solid, bit2=is_lava_source, bit3=is_water,
+    //          bit4=is_lava, bit5=is_non_occluding, bit6=is_low_collision
     let out_path = out_dir.join("palette_1_26_60.bin");
     let mut w = BufWriter::new(File::create(&out_path).expect("create palette bin"));
 
@@ -440,6 +757,8 @@ fn main() {
                 .and_then(|v| v.get("value").and_then(|x| x.as_i64()).or_else(|| v.as_i64()))
                 .unwrap_or(0);
             let is_lava_source = clean == "lava" && liquid_depth == 0;
+            let is_non_occluding = is_air || is_non_occluding_name(&clean);
+            let is_low_collision = is_low_collision_name(&clean);
             let state_hash = compute_block_state_hash(&clean, &e.states);
 
             let mut flags: u8 = 0;
@@ -458,6 +777,12 @@ fn main() {
             if is_lava {
                 flags |= 1 << 4;
             }
+            if is_non_occluding {
+                flags |= 1 << 5;
+            }
+            if is_low_collision {
+                flags |= 1 << 6;
+            }
             packed_states.push((name_idx, mat_id, flags, state_hash));
         }
 
@@ -475,13 +800,12 @@ fn main() {
             w.write_all(&shash.to_le_bytes()).unwrap();
         }
     } else {
-        // Fallback minimal palette if node_modules removed in future standalone build
         w.write_all(&1u32.to_le_bytes()).unwrap();
         w.write_all(&3u16.to_le_bytes()).unwrap();
         w.write_all(b"air").unwrap();
         w.write_all(&1u32.to_le_bytes()).unwrap();
         w.write_all(&0u16.to_le_bytes()).unwrap();
-        w.write_all(&[0u8, 1u8]).unwrap();
+        w.write_all(&[0u8, (1u8 << 0) | (1u8 << 5)]).unwrap();
         w.write_all(&0u32.to_le_bytes()).unwrap();
     }
     w.flush().unwrap();

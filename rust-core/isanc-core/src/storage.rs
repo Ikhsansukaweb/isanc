@@ -29,6 +29,37 @@ pub struct AppConfig {
     pub discord_webhook_url: String,
     #[serde(default = "default_friends")]
     pub friends: Vec<String>,
+    // Expanded UX, Appearance, Anti-Flag, Network & Automation Settings
+    #[serde(default = "default_ui_scale")]
+    pub ui_scale: f32,
+    #[serde(default = "default_true")]
+    pub enable_animations: bool,
+    #[serde(default = "default_true")]
+    pub enable_intro_anim: bool,
+    #[serde(default = "default_true")]
+    pub sfx_enabled: bool,
+    #[serde(default = "default_sfx_vol")]
+    pub sfx_volume: f32,
+    #[serde(default = "default_true")]
+    pub default_sprint: bool,
+    #[serde(default = "default_rot_speed")]
+    pub rot_speed_deg: f32,
+    #[serde(default = "default_combat_reach")]
+    pub combat_reach: f32,
+    #[serde(default = "default_block_reach")]
+    pub block_reach: f32,
+    #[serde(default = "default_silence_sec")]
+    pub silence_timeout_sec: i32,
+    #[serde(default = "default_transport")]
+    pub transport_pref: String,
+    #[serde(default)]
+    pub team_mode_default: bool,
+    #[serde(default = "default_easyplace_mode")]
+    pub easyplace_mode: String,
+    #[serde(default = "default_autosell_mode")]
+    pub auto_sell_mode_default: String,
+    #[serde(default = "default_true")]
+    pub auto_packet_batch: bool,
 }
 
 fn default_theme_preset() -> i32 { 1 }
@@ -38,6 +69,15 @@ fn default_frame_limit() -> i32 { 60 }
 fn default_true() -> bool { true }
 fn default_max_bots_per_proxy() -> i32 { 2 }
 fn default_render_dist() -> i32 { 96 }
+fn default_ui_scale() -> f32 { 1.0 }
+fn default_sfx_vol() -> f32 { 0.55 }
+fn default_rot_speed() -> f32 { 40.0 }
+fn default_combat_reach() -> f32 { 3.0 }
+fn default_block_reach() -> f32 { 4.35 }
+fn default_silence_sec() -> i32 { 22 }
+fn default_transport() -> String { "auto".into() }
+fn default_easyplace_mode() -> String { "verified".into() }
+fn default_autosell_mode() -> String { "container".into() }
 fn default_friends() -> Vec<String> {
     vec!["Isan1".into(), "Isan3".into(), "Sannbets".into()]
 }
@@ -56,6 +96,21 @@ impl Default for AppConfig {
             render_distance_target: default_render_dist(),
             discord_webhook_url: String::new(),
             friends: default_friends(),
+            ui_scale: default_ui_scale(),
+            enable_animations: true,
+            enable_intro_anim: true,
+            sfx_enabled: true,
+            sfx_volume: default_sfx_vol(),
+            default_sprint: true,
+            rot_speed_deg: default_rot_speed(),
+            combat_reach: default_combat_reach(),
+            block_reach: default_block_reach(),
+            silence_timeout_sec: default_silence_sec(),
+            transport_pref: default_transport(),
+            team_mode_default: false,
+            easyplace_mode: default_easyplace_mode(),
+            auto_sell_mode_default: default_autosell_mode(),
+            auto_packet_batch: true,
         }
     }
 }
@@ -247,6 +302,7 @@ pub struct BotProfile {
     #[serde(default = "default_true")] pub auto_eat: bool,
     #[serde(default)] pub afk: bool,
     #[serde(default)] pub auto_sell: bool,
+    #[serde(default = "default_autosell_mode")] pub auto_sell_mode: String,
     #[serde(default)] pub auto_pay: bool,
     #[serde(default)] pub auto_pay_target: String,
     #[serde(default)] pub pacing: BotPacing,
@@ -631,6 +687,7 @@ mod tests {
             auto_eat: true,
             afk: false,
             auto_sell: true,
+            auto_sell_mode: "container".into(),
             auto_pay: true,
             auto_pay_target: "Sannbets".into(),
             pacing: BotPacing { reconnect_delay_ms: 15000, ..Default::default() },
@@ -656,6 +713,7 @@ mod tests {
             auto_eat: true,
             afk: false,
             auto_sell: false,
+            auto_sell_mode: "container".into(),
             auto_pay: true,
             auto_pay_target: "Isan1".into(),
             pacing: BotPacing::default(),

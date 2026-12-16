@@ -10,7 +10,10 @@ use crate::features::autolava::{AutoLavaEngine, AutoLavaInvSnap, AutoLavaStep};
 use crate::features::mc_text::{parse_mc_text, parse_money_token, ChatSegment};
 use crate::features::notify::{is_friend_or_self, Notifier};
 use crate::features::quarry::{QuarryAction, QuarryEngine};
-use crate::features::schematic::SchematicEngine;
+use crate::features::schematic::{
+    block_matches, normalize_block_id, AutoBuildAction, SchematicEngine,
+};
+use crate::features::team::TeamCoordinator;
 use crate::storage::{BotAutomation, BotPacing, BotSafety, DataStore};
 use crate::transport::nethernet::{probe_nethernet_http, NetherNetIdentity, NetherNetTransport};
 use crate::transport::raknet::RakNetTransport;
@@ -118,6 +121,17 @@ pub struct TrackedPlayer {
     pub yaw: f32,
 }
 
+#[derive(Debug, Clone)]
+pub struct TrackedEntity {
+    pub runtime_id: u64,
+    pub unique_id: i64,
+    pub entity_type: String,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub yaw: f32,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatLogEntry {
@@ -158,6 +172,8 @@ pub enum BotCmd {
     Goto { x: f64, y: f64, z: f64 },
     SelectHotbar(u8),
     SwapSlots { src_zone: String, src_slot: u8, dst_zone: String, dst_slot: u8 },
+    DropSlot { slot: u8, count: u8 },
+    Eat,
     OpenContainer(Option<(i32, i32, i32)>),
     ContainerClick(u8),
     ContainerClose,
@@ -204,6 +220,8 @@ pub struct BotState {
     pub auto_eat: bool,
     pub afk: bool,
     pub auto_sell: bool,
+    pub auto_sell_mode: String, // "container" (Mode 1: /sell GUI) | "sell_axe" (Mode 2: crouch+look up+hold break+offhand eat)
+    pub sell_axe_active: bool,
     pub auto_pay: bool,
     pub auto_pay_target: String,
     // Native Auto-Sell (/sell stay-in-container) & Auto-Pay (/bal -> 2% tax -> /pay) state machines
@@ -230,6 +248,7 @@ pub struct BotState {
     pub armor: Vec<InvSlot>,
     pub offhand: InvSlot,
     pub container_open: bool,
+    pub container_synced: bool,
     pub container_window_id: i8,
     pub container_type: String,
     pub container_slots: Vec<InvSlot>,
@@ -238,6 +257,7 @@ pub struct BotState {
     pub modal_form: ModalFormState,
 
     pub players: HashMap<u64, TrackedPlayer>,
+    pub entities: HashMap<u64, TrackedEntity>,
     pub uuid_to_name: HashMap<String, String>,
     pub skins: SkinStore,
     pub world: WorldTracker,
@@ -265,6 +285,10 @@ pub struct BotState {
     pub hold_right: bool,
     pub hold_sneak: bool,
     pub prev_sneaking: bool,
+    pub hold_sprint: bool,
+    pub sprint_enabled: bool,
+    pub sprinting: bool,
+    pub prev_sprinting: bool,
     pub vel_x: f64,
     pub vel_y: f64,
     pub vel_z: f64,
@@ -279,10 +303,14 @@ pub struct BotState {
     pub last_block_action_ms: i64,
     pub eat_finish_at_ms: i64,
     pub eat_slot: u8,
+    pub eat_hand: u8, // 0=main_hand, 1=offhand
     pub last_auto_eat_ms: i64,
     pub pending_eat_start_ms: i64,
     pub item_names: HashMap<i32, String>,
     pub next_stack_req_id: i32,
+    // Lightweight outbound packet dedupe
+    pub last_sent_hotbar_slot: Option<u8>,
+    pub last_sent_held_nid: i32,
     // Anti-flag Bedrock 1.26.60 + GeyserMC fidelity state
     pub status_effects: HashMap<i32, (i32, i64)>, // effect_id -> (amplifier, expires_at_ms)
     pub teleport_grace_ticks: u8,
@@ -294,6 +322,15 @@ pub struct BotState {
     pub last_inv_tx_ms: i64,
     pub pending_scoop: Option<([i32; 3], i64)>,
     pub fall_distance: f64,
+    // Automation runtime timers & restock state
+    pub last_afk_miner_ms: i64,
+    pub last_auto_place_ms: i64,
+    pub last_auto_drop_ms: i64,
+    pub last_auto_totem_ms: i64,
+    pub next_anti_afk_ms: i64,
+    pub next_cmd_sched_ms: i64,
+    pub anti_afk_phase: u8,
+    pub restock_target: Option<([i32; 3], String, u8, i64)>, // (chest_pos, item_name, step, since_ms)
 }
 
 #[derive(Debug, Clone)]
@@ -304,6 +341,8 @@ pub struct PendingPlace {
     pub hotbar_slot: u8,
     pub ready_at_ms: i64,
     pub restore_rot: Option<(f32, f32)>,
+    pub swap_back_slot: Option<u8>,
+    pub fake_sneak: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -315,6 +354,8 @@ pub struct ActiveBreak {
     pub finish_at_ms: i64,
     pub next_predict_ms: i64,
     pub deadline_ms: i64,
+    /// When true (Sell Axe Hold / AFK Miner), keeps holding continue_break without spamming start/abort!
+    pub continuous_hold: bool,
 }
 
 impl BotState {
@@ -348,6 +389,8 @@ impl BotState {
             auto_eat: true,
             afk: false,
             auto_sell: false,
+            auto_sell_mode: "container".into(),
+            sell_axe_active: false,
             auto_pay: false,
             auto_pay_target: String::new(),
             sell_phase: 0,
@@ -372,12 +415,14 @@ impl BotState {
             armor: vec![InvSlot { empty: true, ..Default::default() }; 4],
             offhand: InvSlot { empty: true, ..Default::default() },
             container_open: false,
+            container_synced: false,
             container_window_id: 0,
             container_type: String::new(),
             container_slots: Vec::new(),
             sign_editor: SignEditorState::default(),
             modal_form: ModalFormState::default(),
             players: HashMap::new(),
+            entities: HashMap::new(),
             uuid_to_name: HashMap::new(),
             skins,
             world: WorldTracker::new(),
@@ -402,6 +447,10 @@ impl BotState {
             hold_right: false,
             hold_sneak: false,
             prev_sneaking: false,
+            hold_sprint: false,
+            sprint_enabled: true,
+            sprinting: false,
+            prev_sprinting: false,
             vel_x: 0.0,
             vel_y: 0.0,
             vel_z: 0.0,
@@ -416,10 +465,13 @@ impl BotState {
             last_block_action_ms: 0,
             eat_finish_at_ms: 0,
             eat_slot: 0,
+            eat_hand: 0,
             last_auto_eat_ms: 0,
             pending_eat_start_ms: 0,
             item_names: HashMap::new(),
             next_stack_req_id: 1,
+            last_sent_hotbar_slot: None,
+            last_sent_held_nid: 0,
             status_effects: HashMap::new(),
             teleport_grace_ticks: 0,
             kb_grace_ticks: 0,
@@ -430,6 +482,14 @@ impl BotState {
             last_inv_tx_ms: 0,
             pending_scoop: None,
             fall_distance: 0.0,
+            last_afk_miner_ms: 0,
+            last_auto_place_ms: 0,
+            last_auto_drop_ms: 0,
+            last_auto_totem_ms: 0,
+            next_anti_afk_ms: 0,
+            next_cmd_sched_ms: 0,
+            anti_afk_phase: 0,
+            restock_target: None,
         }
     }
 
@@ -438,7 +498,9 @@ impl BotState {
         self.connected_at_ms = 0;
         self.ping_ms = -1;
         self.container_open = false;
+        self.container_synced = false;
         self.container_slots.clear();
+        self.entities.clear();
         self.sign_editor.open = false;
         self.modal_form.open = false;
         self.break_task = None;
@@ -457,12 +519,19 @@ impl BotState {
         self.hold_right = false;
         self.hold_sneak = false;
         self.prev_sneaking = false;
+        self.hold_sprint = false;
+        self.sprinting = false;
+        self.prev_sprinting = false;
+        self.sell_axe_active = false;
         self.want_jump = false;
         self.vel_x = 0.0;
         self.vel_y = 0.0;
         self.vel_z = 0.0;
         self.eat_finish_at_ms = 0;
+        self.eat_hand = 0;
         self.pending_eat_start_ms = 0;
+        self.last_sent_hotbar_slot = None;
+        self.last_sent_held_nid = 0;
         self.status_effects.clear();
         self.teleport_grace_ticks = 0;
         self.kb_grace_ticks = 0;
@@ -472,6 +541,7 @@ impl BotState {
         self.sell_phase = 0;
         self.sell_session_open = false;
         self.pay_phase = 0;
+        self.restock_target = None;
     }
 
     pub fn active_effect_amp(&self, effect_id: i32, now_ms: i64) -> Option<i32> {
@@ -625,11 +695,14 @@ impl BotState {
             "pitch": self.pitch,
             "onGround": self.on_ground,
             "sneaking": self.hold_sneak,
+            "sprinting": self.sprinting,
+            "sprintEnabled": self.sprint_enabled,
             "health": self.health,
             "food": self.food,
             "autoEat": self.auto_eat,
             "afk": self.afk,
             "autoSell": self.auto_sell,
+            "autoSellMode": self.auto_sell_mode,
             "autoPay": self.auto_pay,
             "autoPayTarget": self.auto_pay_target,
             "autoReconnect": self.auto_reconnect,
@@ -687,11 +760,19 @@ impl BotInstance {
         proxy_label: String,
         store: Arc<RwLock<DataStore>>,
         notifier: Arc<Notifier>,
+        team: Arc<TeamCoordinator>,
         auth_cache_dir: PathBuf,
         own_bots_fn: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
     ) -> Arc<Self> {
         let username = cfg.username.clone();
-        let state = Arc::new(Mutex::new(BotState::new(id.clone(), cfg, proxy_label)));
+        let default_sprint = store.read().unwrap().app_config.default_sprint;
+        let default_sell_mode = store.read().unwrap().app_config.auto_sell_mode_default.clone();
+        let mut init_st = BotState::new(id.clone(), cfg, proxy_label);
+        init_st.sprint_enabled = default_sprint;
+        if !default_sell_mode.is_empty() {
+            init_st.auto_sell_mode = default_sell_mode;
+        }
+        let state = Arc::new(Mutex::new(init_st));
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let inst = Arc::new(Self {
             id: id.clone(),
@@ -708,6 +789,7 @@ impl BotInstance {
                 proxy_cfg,
                 store,
                 notifier,
+                team,
                 auth_cache_dir,
                 own_bots_fn,
             )
@@ -900,11 +982,12 @@ async fn bot_actor_loop(
     proxy_cfg: Option<Socks5Config>,
     store: Arc<RwLock<DataStore>>,
     notifier: Arc<Notifier>,
+    team: Arc<TeamCoordinator>,
     auth_cache_dir: PathBuf,
     own_bots_fn: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
 ) {
     loop {
-        let cfg = {
+        let (bot_id_str, cfg) = {
             let mut st = state.lock().unwrap();
             st.status = "connecting".into();
             st.error.clear();
@@ -915,7 +998,7 @@ async fn bot_actor_loop(
                 st.config.host, st.config.port, st.config.username
             );
             st.push_chat(true, "System", &msg, vec![]);
-            st.config.clone()
+            (st.id.clone(), st.config.clone())
         };
 
         let run_res = run_single_session(
@@ -925,10 +1008,12 @@ async fn bot_actor_loop(
             proxy_cfg.as_ref(),
             &store,
             &notifier,
+            &team,
             &auth_cache_dir,
             &own_bots_fn,
         )
         .await;
+        team.leave_all(&bot_id_str);
 
         let (want_reconnect, stay_offline, delay_ms) = {
             let mut st = state.lock().unwrap();
@@ -1040,6 +1125,7 @@ async fn run_single_session(
     proxy_cfg: Option<&Socks5Config>,
     store: &Arc<RwLock<DataStore>>,
     notifier: &Arc<Notifier>,
+    team: &Arc<TeamCoordinator>,
     auth_cache_dir: &PathBuf,
     own_bots_fn: &Arc<dyn Fn() -> Vec<String> + Send + Sync>,
 ) -> Result<u8> {
@@ -1080,7 +1166,16 @@ async fn run_single_session(
                 .ensure_bot_default(&identity.display_name, Some(&identity.uuid));
         }
 
-        let nn_probe = probe_nethernet_http(&cfg.host, Some(ip), cfg.port, 3000).await;
+        let transport_pref = store.read().unwrap().app_config.transport_pref.clone();
+        let nn_probe = if transport_pref == "raknet" {
+            crate::transport::nethernet::NetherNetProbeResult {
+                supported: false,
+                base_url: String::new(),
+                info: None,
+            }
+        } else {
+            probe_nethernet_http(&cfg.host, Some(ip), cfg.port, 3000).await
+        };
         let (transport, is_nethernet): (Arc<dyn BedrockTransport>, bool) =
             if nn_probe.supported {
                 let info = nn_probe.info.as_ref().unwrap();
@@ -1266,6 +1361,7 @@ async fn run_single_session(
                                     st.yaw = sg.yaw;
                                     st.world.clear();
                                     st.players.clear();
+                                    st.entities.clear();
                                     st.world.dimension = sg.dimension;
                                     st.world.configure_palette(
                                         sg.block_network_ids_are_hashes,
@@ -1273,7 +1369,7 @@ async fn run_single_session(
                                     );
                                     st.status = "spawned".into();
                                     st.connected_at_ms = Utc::now().timestamp_millis();
-                                    st.teleport_grace_ticks = 10;
+                                    st.teleport_grace_ticks = 4;
                                     st.kb_grace_ticks = 0;
                                     st.status_effects.clear();
                                     st.fall_distance = 0.0;
@@ -1434,7 +1530,7 @@ async fn run_single_session(
                                             st.vel_y = 0.0;
                                             st.vel_z = 0.0;
                                             st.fall_distance = 0.0;
-                                            st.teleport_grace_ticks = 6;
+                                            st.teleport_grace_ticks = 4;
                                             st.pending_handled_teleport = true;
                                             st.desired_yaw = None;
                                             st.desired_pitch = None;
@@ -1452,6 +1548,8 @@ async fn run_single_session(
                             if let Ok(cp) = packets::decode_correct_player_move_prediction(body) {
                                 if cp.prediction_type == 0 {
                                     let mut st = state.lock().unwrap();
+                                    // Adopt server-authoritative position & velocity immediately WITHOUT freezing!
+                                    // (Freezing 3 ticks on every prediction correction caused severe walking stutter/slowdown!)
                                     st.pos_x = cp.position[0] as f64;
                                     st.pos_y = cp.position[1] as f64;
                                     st.pos_z = cp.position[2] as f64;
@@ -1459,7 +1557,6 @@ async fn run_single_session(
                                     st.vel_y = cp.delta[1] as f64;
                                     st.vel_z = cp.delta[2] as f64;
                                     st.on_ground = cp.on_ground;
-                                    st.teleport_grace_ticks = 3;
                                     if cp.on_ground {
                                         st.fall_distance = 0.0;
                                     }
@@ -1509,10 +1606,43 @@ async fn run_single_session(
                                 }
                             }
                         }
+                        id::ADD_ENTITY => {
+                            if let Ok(ent) = packets::decode_add_entity(body) {
+                                let mut st = state.lock().unwrap();
+                                if st.entities.len() < 512 {
+                                    st.entities.insert(
+                                        ent.runtime_id,
+                                        TrackedEntity {
+                                            runtime_id: ent.runtime_id,
+                                            unique_id: ent.unique_id,
+                                            entity_type: ent.entity_type,
+                                            x: ent.position[0] as f64,
+                                            y: ent.position[1] as f64,
+                                            z: ent.position[2] as f64,
+                                            yaw: ent.yaw,
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                        id::MOVE_ENTITY_ABSOLUTE => {
+                            if let Ok(mv) = packets::decode_move_entity_absolute(body) {
+                                let mut st = state.lock().unwrap();
+                                if let Some(ent) = st.entities.get_mut(&mv.runtime_id) {
+                                    ent.x = mv.position[0] as f64;
+                                    ent.y = mv.position[1] as f64;
+                                    ent.z = mv.position[2] as f64;
+                                    ent.yaw = mv.yaw;
+                                }
+                            }
+                        }
                         id::REMOVE_ENTITY => {
                             let mut br = Reader::new(body);
                             if let Ok(eid) = br.read_zigzag64() {
-                                state.lock().unwrap().players.remove(&(eid as u64));
+                                let mut st = state.lock().unwrap();
+                                st.players.remove(&(eid as u64));
+                                st.entities.remove(&(eid as u64));
+                                st.entities.retain(|_, e| e.unique_id != eid);
                             }
                         }
                         id::PLAYER_LIST => {
@@ -1645,6 +1775,7 @@ async fn run_single_session(
                                     }
                                     w if w > 0 && w < 100 => {
                                         st.container_open = true;
+                                        st.container_synced = true;
                                         st.container_window_id = w as i8;
                                         st.container_slots = mapped;
                                     }
@@ -1711,19 +1842,28 @@ async fn run_single_session(
                                     if let Some(y) = md.y { pl.y = y as f64; }
                                     if let Some(z) = md.z { pl.z = z as f64; }
                                     if let Some(yaw) = md.yaw { pl.yaw = yaw; }
+                                } else if let Some(ent) = st.entities.get_mut(&md.runtime_id) {
+                                    if let Some(x) = md.x { ent.x = x as f64; }
+                                    if let Some(y) = md.y { ent.y = y as f64; }
+                                    if let Some(z) = md.z { ent.z = z as f64; }
+                                    if let Some(yaw) = md.yaw { ent.yaw = yaw; }
                                 }
                             }
                         }
                         id::LEVEL_CHUNK => {
                             if let Ok(lc) = packets::decode_level_chunk(body) {
                                 if lc.sub_chunk_count == 0xFFFFFFFE || lc.sub_chunk_count == 0xFFFFFFFF {
-                                    // Server uses SubChunk request mode — request strictly within valid dimension Y bounds
+                                    // Request full valid dimension Y range cleanly so no upper/lower blocks are ever missing!
                                     let (min_sy, max_bound): (i32, i32) = match lc.dimension {
                                         0 => (-4, 20), // Overworld: Y=-64..319 (sy -4..19)
                                         1 => (0, 8),   // Nether: Y=0..127 (sy 0..7)
                                         _ => (0, 16),  // End: Y=0..255 (sy 0..15)
                                     };
-                                    let cnt = lc.highest_subchunk_count.unwrap_or(max_bound - min_sy).clamp(8, max_bound - min_sy);
+                                    let full_span = max_bound - min_sy;
+                                    let cnt = lc
+                                        .highest_subchunk_count
+                                        .map(|h| (h + 2).clamp(12, full_span))
+                                        .unwrap_or(full_span);
                                     let max_sy = (min_sy + cnt).min(max_bound);
                                     let offsets: Vec<[i8; 3]> = (min_sy..max_sy).map(|sy| [0i8, sy as i8, 0i8]).collect();
                                     replies.push(packets::encode_subchunk_request(lc.dimension, [lc.x, 0, lc.z], &offsets));
@@ -1779,6 +1919,7 @@ async fn run_single_session(
                             if let (Ok(wid), Ok(wtype)) = (br.read_u8(), br.read_u8()) {
                                 let mut st = state.lock().unwrap();
                                 st.container_open = true;
+                                st.container_synced = false;
                                 st.container_window_id = wid as i8;
                                 st.container_type = format!("type_{}", wtype);
                                 st.container_slots = vec![InvSlot { empty: true, ..Default::default() }; 54];
@@ -1787,6 +1928,7 @@ async fn run_single_session(
                         id::CONTAINER_CLOSE => {
                             let mut st = state.lock().unwrap();
                             st.container_open = false;
+                            st.container_synced = false;
                             st.container_slots.clear();
                             st.sell_session_open = false;
                             if st.sell_phase >= 2 {
@@ -1995,13 +2137,26 @@ async fn run_single_session(
                             "back" | "backward" => st.hold_back = active,
                             "left" => st.hold_left = active,
                             "right" => st.hold_right = active,
-                            "sneak" => st.hold_sneak = active,
+                            "sneak" => {
+                                st.hold_sneak = active;
+                                if active {
+                                    st.hold_sprint = false;
+                                }
+                            }
+                            "sprint" => {
+                                st.sprint_enabled = active;
+                                st.hold_sprint = active;
+                                if active {
+                                    st.hold_sneak = false;
+                                }
+                            }
                             "stop" => {
                                 st.hold_forward = false;
                                 st.hold_back = false;
                                 st.hold_left = false;
                                 st.hold_right = false;
                                 st.hold_sneak = false;
+                                st.hold_sprint = false;
                                 st.manual_move = None;
                                 st.goto_target = None;
                                 st.goto_goal = None;
@@ -2054,66 +2209,70 @@ async fn run_single_session(
                         }
                     }
                     BotCmd::SelectHotbar(slot) => {
-                        let sl = slot.min(8);
-                        let pkt = {
-                            let mut st = state.lock().unwrap();
-                            st.selected_hotbar_slot = sl;
-                            let rid = st.runtime_entity_id;
-                            if rid != 0 {
-                                let (_, item) = held_item_v4(&st);
-                                Some(packets::encode_mob_equipment(rid, sl, item))
+                        let mut st = state.lock().unwrap();
+                        sync_hotbar_if_changed(&mut st, slot.min(8), &mut outgoing);
+                    }
+                    BotCmd::DropSlot { slot, count } => {
+                        let mut st = state.lock().unwrap();
+                        if (slot as usize) < st.inventory.len() && !st.inventory[slot as usize].empty {
+                            let sl_ref = &st.inventory[slot as usize];
+                            let drop_cnt = if count == 0 {
+                                sl_ref.count.clamp(1, 64) as u8
                             } else {
-                                None
+                                count.min(sl_ref.count.clamp(1, 64) as u8)
+                            };
+                            let sid = sl_ref.stack_id;
+                            let req_id = st.next_stack_req_id;
+                            st.next_stack_req_id += 2;
+                            st.last_inv_tx_ms = Utc::now().timestamp_millis();
+                            let drop_body = packets::encode_single_item_stack_drop(req_id, drop_cnt, 12, slot, sid, false);
+                            if st.container_open {
+                                let mut w = crate::bedrock::codec::Writer::with_capacity(drop_body.len() + 4);
+                                w.write_var_u32(1);
+                                w.write_bytes(&drop_body);
+                                outgoing.push(crate::bedrock::codec::wrap_packet(id::ITEM_STACK_REQUEST, w.as_slice()));
+                            } else {
+                                st.pending_stack_req = Some(drop_body);
                             }
-                        };
-                        outgoing.push(packets::encode_player_hotbar(sl as u32));
-                        if let Some(p) = pkt {
-                            outgoing.push(p);
+                            if drop_cnt as i32 >= st.inventory[slot as usize].count {
+                                st.inventory[slot as usize] = InvSlot { empty: true, ..Default::default() };
+                            } else {
+                                st.inventory[slot as usize].count -= drop_cnt as i32;
+                            }
+                        }
+                    }
+                    BotCmd::Eat => {
+                        let mut st = state.lock().unwrap();
+                        let now_ms = Utc::now().timestamp_millis();
+                        if st.eat_finish_at_ms == 0 && st.pending_eat_start_ms == 0 {
+                            if !st.offhand.empty && is_food_item(&st.offhand.name) {
+                                let ppos = [st.pos_x as f32, st.pos_y as f32, st.pos_z as f32];
+                                let sl = st.selected_hotbar_slot.min(8);
+                                let item = slot_to_item_v4(&st.offhand);
+                                outgoing.push(packets::encode_inventory_transaction_use_item_hand(
+                                    1, [0, 0, 0], 255, sl as i32, 1, item, ppos, [0.0, 0.0, 0.0], 0,
+                                ));
+                                st.eat_hand = 1;
+                                st.eat_slot = sl;
+                                st.eat_finish_at_ms = now_ms + 1850;
+                            } else if let Some(fidx) = find_best_food_slot(&st.inventory) {
+                                let mut hb = fidx;
+                                let mut swapped = false;
+                                if fidx >= 9 {
+                                    let target_hb = (0..9).find(|&i| st.inventory[i].empty).unwrap_or(8);
+                                    queue_inv_swap(&mut st, "hotbar_and_inventory", fidx as u8, "hotbar_and_inventory", target_hb as u8, &mut outgoing);
+                                    hb = target_hb;
+                                    swapped = true;
+                                }
+                                st.eat_hand = 0;
+                                st.eat_slot = hb as u8;
+                                st.pending_eat_start_ms = now_ms + if swapped { 160 } else { 50 };
+                            }
                         }
                     }
                     BotCmd::SwapSlots { src_zone, src_slot, dst_zone, dst_slot } => {
                         let mut st = state.lock().unwrap();
-                        // Strict slot-index bounds check (avoids InvalidSlot / SlotSpoof flags!)
-                        if !valid_zone_slot(&st, &src_zone, src_slot) || !valid_zone_slot(&st, &dst_zone, dst_slot) {
-                            continue;
-                        }
-                        let (src_cid, src_sid, src_cnt) = resolve_zone(&st, &src_zone, src_slot);
-                        let (dst_cid, dst_sid, dst_empty) = resolve_zone_dst(&st, &dst_zone, dst_slot);
-                        if src_sid == 0 && src_zone != "container" && is_zone_slot_empty(&st, &src_zone, src_slot) {
-                            continue;
-                        }
-                        let now_sw = Utc::now().timestamp_millis();
-                        st.last_inv_tx_ms = now_sw;
-                        let req_id = st.next_stack_req_id;
-                        st.next_stack_req_id += 2;
-                        if st.container_open {
-                            outgoing.push(packets::encode_item_stack_move(
-                                req_id,
-                                !dst_empty,
-                                src_cnt.clamp(1, 64) as u8,
-                                src_cid,
-                                src_slot,
-                                src_sid,
-                                dst_cid,
-                                dst_slot,
-                                dst_sid,
-                            ));
-                        } else {
-                            // GeyserMC requires player-inventory moves/swaps inside player_auth_input!
-                            st.pending_stack_req = Some(packets::encode_single_item_stack_request(
-                                req_id,
-                                !dst_empty,
-                                src_cnt.clamp(1, 64) as u8,
-                                src_cid,
-                                src_slot,
-                                src_sid,
-                                dst_cid,
-                                dst_slot,
-                                dst_sid,
-                            ));
-                        }
-                        // Optimistically swap in local snapshot for crisp UI feedback
-                        swap_local_slots(&mut st, &src_zone, src_slot, &dst_zone, dst_slot);
+                        queue_inv_swap(&mut st, &src_zone, src_slot, &dst_zone, dst_slot, &mut outgoing);
                     }
                     BotCmd::OpenContainer(coords_opt) => {
                         let mut st = state.lock().unwrap();
@@ -2243,6 +2402,7 @@ async fn run_single_session(
                     BotCmd::Attack => {
                         let mut st = state.lock().unwrap();
                         let now_atk = Utc::now().timestamp_millis();
+                        let combat_reach = store.read().unwrap().app_config.combat_reach.clamp(2.5, 4.5) as f64;
                         // Single click = 1 clean hit/swing (never auto-starts a multi-second break spam loop).
                         if let Some(bt) = st.break_task.take() {
                             if bt.phase >= 1 {
@@ -2258,25 +2418,34 @@ async fn run_single_session(
 
                         let rid = st.runtime_entity_id;
                         let ppos = [st.pos_x as f32, st.pos_y as f32, st.pos_z as f32];
-                        // Strict Java/Geyser survival combat reach <= 3.0m + clear line-of-sight (avoids Reach / HitThroughWall / InvalidAttack!)
-                        let nearest_ent = st
-                            .players
-                            .values()
-                            .filter_map(|p| {
-                                // Closest point on target 0.6x1.8 hitbox from bot eye
-                                let cx = st.pos_x.clamp(p.x - 0.3, p.x + 0.3);
-                                let cy = st.pos_y.clamp(p.y - 1.62, p.y + 0.18);
-                                let cz = st.pos_z.clamp(p.z - 0.3, p.z + 0.3);
-                                let d = ((cx - st.pos_x).powi(2) + (cy - st.pos_y).powi(2) + (cz - st.pos_z).powi(2)).sqrt();
-                                if d <= 3.0 && has_line_of_sight(&st.world, st.pos_x, st.pos_y, st.pos_z, p.x, p.y - 0.45, p.z) {
-                                    Some((d, p.runtime_id, [p.x as f32, (p.y - 0.45) as f32, p.z as f32]))
-                                } else {
-                                    None
-                                }
-                            })
-                            .min_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+                        // Check nearest player OR mob within survival reach + clear LOS
+                        let mut nearest_ent: Option<(f64, u64, [f32; 3])> = None;
+                        for p in st.players.values() {
+                            let cx = st.pos_x.clamp(p.x - 0.3, p.x + 0.3);
+                            let cy = st.pos_y.clamp(p.y - 1.62, p.y + 0.18);
+                            let cz = st.pos_z.clamp(p.z - 0.3, p.z + 0.3);
+                            let d = ((cx - st.pos_x).powi(2) + (cy - st.pos_y).powi(2) + (cz - st.pos_z).powi(2)).sqrt();
+                            if d <= combat_reach
+                                && has_line_of_sight(&st.world, st.pos_x, st.pos_y, st.pos_z, p.x, p.y - 0.45, p.z)
+                                && nearest_ent.map(|n| d < n.0).unwrap_or(true)
+                            {
+                                nearest_ent = Some((d, p.runtime_id, [p.x as f32, (p.y - 0.45) as f32, p.z as f32]));
+                            }
+                        }
+                        for e in st.entities.values() {
+                            if !is_grindable_mob(&e.entity_type) {
+                                continue;
+                            }
+                            let ty = e.y + 0.9;
+                            let d = ((e.x - st.pos_x).powi(2) + (ty - st.pos_y).powi(2) + (e.z - st.pos_z).powi(2)).sqrt();
+                            if d <= combat_reach
+                                && has_line_of_sight(&st.world, st.pos_x, st.pos_y, st.pos_z, e.x, ty, e.z)
+                                && nearest_ent.map(|n| d < n.0).unwrap_or(true)
+                            {
+                                nearest_ent = Some((d, e.runtime_id, [e.x as f32, ty as f32, e.z as f32]));
+                            }
+                        }
                         if let Some((_, target_rid, tpos)) = nearest_ent {
-                            // Aim toward target chest smoothly (GCD quantized)
                             aim_smooth_or_step(&mut st, tpos[0] as f64, tpos[1] as f64, tpos[2] as f64, true);
                             let (sl, item) = held_item_v4(&st);
                             if rid != 0 {
@@ -2324,6 +2493,7 @@ async fn run_single_session(
                         ));
                         if is_food_item(&held_name) {
                             // Arm automatic eat completion after 1.85s (32 vanilla ticks + RTT)
+                            st.eat_hand = 0;
                             st.eat_slot = sl;
                             st.eat_finish_at_ms = Utc::now().timestamp_millis() + 1850;
                         } else if let Some(((bx, by, bz), face)) = raycast_solid_block(&st, 4.5) {
@@ -2361,6 +2531,17 @@ async fn run_single_session(
                 tick_counter += 1;
                 let now_ms = Utc::now().timestamp_millis();
 
+                // Read live user physics/watchdog settings cleanly
+                let (silence_timeout_ms, rot_speed_deg, combat_reach_cfg, block_reach_cfg) = {
+                    let ac = &store.read().unwrap().app_config;
+                    (
+                        (ac.silence_timeout_sec.clamp(8, 120) as i64) * 1000,
+                        ac.rot_speed_deg.clamp(12.0, 90.0),
+                        ac.combat_reach.clamp(2.5, 4.5) as f64,
+                        ac.block_reach.clamp(3.0, 5.5) as f64,
+                    )
+                };
+
                 // Real-time disconnect & dead-link watchdog (fixes bots stuck "online" when server drops!)
                 if transport.is_closed() {
                     state.lock().unwrap().push_chat(true, "Disconnect", "Connection closed by remote server.", vec![]);
@@ -2370,11 +2551,11 @@ async fn run_single_session(
                 {
                     let st_status = state.lock().unwrap().status.clone();
                     let latest_rx = last_server_rx_ms.max(transport.last_rx_ms());
-                    if st_status == "spawned" && now_ms - latest_rx > 22_000 {
+                    if st_status == "spawned" && now_ms - latest_rx > silence_timeout_ms {
                         state.lock().unwrap().push_chat(
                             true,
                             "Disconnect",
-                            "Disconnected: server timed out (no packets received for 22s).",
+                            &format!("Disconnected: server timed out (no packets received for {}s).", silence_timeout_ms / 1000),
                             vec![],
                         );
                         transport.close().await;
@@ -2414,9 +2595,10 @@ async fn run_single_session(
                         let mut mv_x = 0.0f32;
                         let mut mv_z = 0.0f32;
                         let mut used_goto = false;
+                        let mut goto_rem_dist = 0.0f64;
 
-                        // Smooth GCD-quantized rotation stepping (avoids RotationPattern / KillAura / InvalidRotation)
-                        step_smooth_rotation(&mut st);
+                        // Smooth GCD-quantized rotation stepping (once per tick!)
+                        step_smooth_rotation_speed(&mut st, rot_speed_deg);
 
                         // Expire finished status effects
                         st.status_effects.retain(|_, &mut (_, exp)| exp == 0 || now_ms < exp);
@@ -2457,8 +2639,9 @@ async fn run_single_session(
                                     let dz = gz - st.pos_z;
                                     let dy = gy - st.pos_y;
                                     let dist = (dx * dx + dz * dz).sqrt();
-                                    if dist < 0.36 && dy.abs() < 0.85 {
-                                        // Reached current waypoint -> advance to next A* waypoint!
+                                    let wp_radius = if st.path.len() > 1 { 0.48 } else { 0.34 };
+                                    if dist < wp_radius && dy.abs() < 0.85 {
+                                        // Reached current waypoint -> smoothly flow into next A* waypoint!
                                         if !st.path.is_empty() {
                                             st.path.remove(0);
                                         }
@@ -2466,11 +2649,13 @@ async fn run_single_session(
                                             st.goto_target = Some(next_wp);
                                             let ndx = next_wp.0 - st.pos_x;
                                             let ndz = next_wp.2 - st.pos_z;
-                                            if ndx * ndx + ndz * ndz > 1e-4 {
+                                            let ndist = (ndx * ndx + ndz * ndz).sqrt();
+                                            goto_rem_dist = ndist + (st.path.len().saturating_sub(1) as f64);
+                                            if ndist > 0.02 {
                                                 let tgt_yaw = normalize_yaw((-ndx).atan2(ndz).to_degrees() as f32);
                                                 st.desired_yaw = Some(tgt_yaw);
-                                                step_smooth_rotation(&mut st);
-                                                mv_z = 1.0;
+                                                let ydiff = normalize_yaw(tgt_yaw - st.yaw).abs();
+                                                mv_z = if ydiff > 75.0 { 0.35 } else { 1.0 };
                                                 used_goto = true;
                                             }
                                             if st.on_ground && (next_wp.1 - st.pos_y) > 0.35 {
@@ -2483,13 +2668,14 @@ async fn run_single_session(
                                             st.vel_z *= 0.546;
                                         }
                                     } else {
+                                        goto_rem_dist = dist + (st.path.len().saturating_sub(1) as f64);
                                         let tgt_yaw = normalize_yaw((-dx).atan2(dz).to_degrees() as f32);
                                         st.desired_yaw = Some(tgt_yaw);
-                                        step_smooth_rotation(&mut st);
-                                        mv_z = 1.0;
+                                        let ydiff = normalize_yaw(tgt_yaw - st.yaw).abs();
+                                        mv_z = if ydiff > 75.0 { 0.35 } else { 1.0 };
                                         used_goto = true;
                                         // Automatically jump when climbing a 1-block step up!
-                                        if st.on_ground && dy > 0.35 && dist < 1.45 {
+                                        if st.on_ground && dy > 0.35 && dist < 1.55 {
                                             st.want_jump = true;
                                         }
                                     }
@@ -2499,10 +2685,7 @@ async fn run_single_session(
                             st.want_jump = false;
                         }
 
-                        // === Full Bedrock 1.26.60 + GeyserMC Physics Simulation ===
-                        // Covers: Speed, AirStrafe, NoSlow, SneakSpeed, EdgeMovement, IceSpeed, SoulSand,
-                        // HoneySpeed, SlimePhysics, Cobweb, LiquidSpeed/WaterWalk/Jesus, FastLadder/Climb,
-                        // AntiKB/VelocityGrace, Status Effects (Speed/Slowness/JumpBoost/Levitation/SlowFalling/DolphinsGrace)
+                        // === Full Bedrock 1.26.60 + GeyserMC Physics Simulation (Walk 4.317 m/s & Sprint 5.612 m/s) ===
                         let mut horiz_coll = false;
                         let mut jumping = false;
                         if chunk_ready && !in_tp_grace {
@@ -2542,11 +2725,9 @@ async fn run_single_session(
                             // Active potion/status effect multipliers (decoded from MOB_EFFECT packet 28)
                             let mut effect_spd = 1.0f64;
                             if let Some(amp) = st.active_effect_amp(1, now_ms) {
-                                // Speed
                                 effect_spd *= 1.0 + 0.20 * (amp + 1) as f64;
                             }
                             if let Some(amp) = st.active_effect_amp(2, now_ms) {
-                                // Slowness
                                 effect_spd *= (1.0 - 0.15 * (amp + 1) as f64).max(0.10);
                             }
                             let jump_boost_amp = st.active_effect_amp(8, now_ms);
@@ -2554,9 +2735,22 @@ async fn run_single_session(
                             let has_slow_falling = st.active_effect_amp(27, now_ms).is_some();
                             let has_dolphins_grace = st.active_effect_amp(29, now_ms).is_some();
 
-                            // Horizontal velocity & drag
+                            // Authentic vanilla Sprint eligibility (never sprints while sneaking, eating, low hunger, or submerged)
+                            let wants_sprint = st.hold_sprint
+                                || (used_goto && st.sprint_enabled && st.quarry.state != "running" && goto_rem_dist > 1.25);
+                            let can_sprint = mv_z > 0.5
+                                && !st.hold_sneak
+                                && !is_eating
+                                && !ui_blocking_move
+                                && !in_water
+                                && !in_lava
+                                && !in_web
+                                && !on_climbable
+                                && st.food > 6.0;
+                            st.sprinting = wants_sprint && can_sprint;
+
+                            // Horizontal acceleration (exact vanilla order: accel -> sprint-jump boost -> move -> drag!)
                             let rad = (st.yaw as f64).to_radians();
-                            // yaw=0 faces +Z (South); Left is +X (cos, sin), Forward is (-sin, cos)
                             let fx = -rad.sin();
                             let fz = rad.cos();
                             let lx = rad.cos();
@@ -2564,12 +2758,13 @@ async fn run_single_session(
                             let has_input = mv_x.abs() > 0.01 || mv_z.abs() > 0.01;
 
                             let slow_mult = if is_eating {
-                                0.35 // NoSlow compliance while eating/using item
+                                0.35
                             } else if st.hold_sneak {
-                                0.30 // Bedrock SneakSpeed compliance
+                                0.30
                             } else {
                                 1.0
                             };
+                            let sprint_mult = if st.sprinting { 1.30 } else { 1.0 };
                             let terrain_mult = if in_web {
                                 0.25
                             } else if on_soul_sand || on_honey {
@@ -2592,23 +2787,24 @@ async fn run_single_session(
                                 0.02 * effect_spd * slow_mult
                             } else if st.on_ground {
                                 let slip_ratio = 0.60 / slipperiness;
-                                0.10 * (slip_ratio * slip_ratio * slip_ratio) * effect_spd * slow_mult * terrain_mult
+                                0.098 * sprint_mult * (slip_ratio * slip_ratio * slip_ratio) * effect_spd * slow_mult * terrain_mult
                             } else {
-                                // Exact vanilla AirStrafe acceleration (0.020 walk, reduced while sneaking/eating)
-                                0.020 * slow_mult
+                                (if st.sprinting { 0.0255 } else { 0.0196 }) * slow_mult
                             };
 
                             if has_input {
                                 let len = ((mv_x * mv_x + mv_z * mv_z) as f64).sqrt().max(1.0);
                                 let wish_x = (fx * mv_z as f64 + lx * mv_x as f64) / len;
                                 let wish_z = (fz * mv_z as f64 + lz * mv_x as f64) / len;
-                                st.vel_x = st.vel_x * drag + wish_x * base_accel;
-                                st.vel_z = st.vel_z * drag + wish_z * base_accel;
-                            } else {
-                                st.vel_x *= drag;
-                                st.vel_z *= drag;
-                                if st.vel_x.abs() < 0.003 { st.vel_x = 0.0; }
-                                if st.vel_z.abs() < 0.003 { st.vel_z = 0.0; }
+                                st.vel_x += wish_x * base_accel;
+                                st.vel_z += wish_z * base_accel;
+                            }
+
+                            // Sprint-jump vanilla forward impulse (strictly within vanilla 0.20 boost cap!)
+                            let will_jump_ground = !in_water && !in_lava && !on_climbable && st.want_jump && st.on_ground && levitation_amp.is_none();
+                            if will_jump_ground && st.sprinting {
+                                st.vel_x += fx * 0.175;
+                                st.vel_z += fz * 0.175;
                             }
 
                             if in_web {
@@ -2616,7 +2812,7 @@ async fn run_single_session(
                                 st.vel_z *= 0.25;
                             }
 
-                            // Never clamp away server knockback velocity during kb_grace_ticks (prevents AntiKB flags!)
+                            // Enforce vanilla Bedrock/Geyser horizontal speed caps (Walk=0.2158, Sprint=0.2806, SprintJump=0.355)
                             if !in_kb_grace {
                                 let max_spd = if in_lava {
                                     0.065 * effect_spd
@@ -2624,8 +2820,11 @@ async fn run_single_session(
                                     (if has_dolphins_grace { 0.185 } else { 0.115 }) * effect_spd * slow_mult
                                 } else if on_climbable {
                                     0.15 * slow_mult
+                                } else if st.sprinting {
+                                    let cap = if !st.on_ground || will_jump_ground { 0.355 } else { 0.2806 };
+                                    cap * effect_spd * terrain_mult
                                 } else {
-                                    0.215 * effect_spd * slow_mult * terrain_mult
+                                    0.2158 * effect_spd * slow_mult * terrain_mult
                                 };
                                 let spd = (st.vel_x * st.vel_x + st.vel_z * st.vel_z).sqrt();
                                 if spd > max_spd {
@@ -2636,7 +2835,7 @@ async fn run_single_session(
 
                             if used_goto {
                                 if let Some((gx, gy, gz)) = st.goto_target {
-                                    // Don't brake horizontally while jumping onto a higher step
+                                    // Only brake smoothly when approaching the FINAL waypoint
                                     if (gy - st.pos_y) <= 0.35 && st.path.len() <= 1 && !in_kb_grace {
                                         let rem = ((gx - st.pos_x).powi(2) + (gz - st.pos_z).powi(2)).sqrt();
                                         let cur_s = (st.vel_x * st.vel_x + st.vel_z * st.vel_z).sqrt();
@@ -2650,7 +2849,6 @@ async fn run_single_session(
 
                             if st.vel_x.abs() > 1e-5 {
                                 let nx = st.pos_x + st.vel_x;
-                                // EdgeMovement guard: prevent walking off ledges while sneaking on ground
                                 let edge_block = st.hold_sneak && st.on_ground && !in_kb_grace
                                     && !has_solid_footprint(&st.world, nx, feet_y - 0.08, st.pos_z);
                                 if !edge_block && !collides_horizontal_h(&st.world, nx, feet_y, st.pos_z, body_height) {
@@ -2670,6 +2868,17 @@ async fn run_single_session(
                                     st.vel_z = 0.0;
                                     if !edge_block { horiz_coll = true; }
                                 }
+                            }
+
+                            // Apply vanilla drag AFTER displacement!
+                            st.vel_x *= drag;
+                            st.vel_z *= drag;
+                            if !has_input {
+                                if st.vel_x.abs() < 0.003 { st.vel_x = 0.0; }
+                                if st.vel_z.abs() < 0.003 { st.vel_z = 0.0; }
+                            }
+                            if horiz_coll {
+                                st.sprinting = false;
                             }
 
                             // Auto-jump if Walk-To hits a climbable 1-block ledge directly ahead!
@@ -2758,7 +2967,7 @@ async fn run_single_session(
                             } else if on_climbable {
                                 st.fall_distance = 0.0;
                                 if st.want_jump || (has_input && horiz_coll) {
-                                    st.vel_y = 0.18; // Bedrock ladder/vine climb cap (avoids FastLadder/FastClimb!)
+                                    st.vel_y = 0.18;
                                 } else if st.hold_sneak {
                                     st.vel_y = 0.0;
                                 } else {
@@ -2809,13 +3018,11 @@ async fn run_single_session(
                                             st.vel_y = (st.vel_y - grav) * 0.98;
                                         }
                                     } else {
-                                        // Falling / landing check
                                         if let Some(top_y) = highest_solid_footprint(&st.world, st.pos_x, next_feet - 0.02, st.pos_z) {
                                             let impact_vy = st.vel_y;
                                             st.pos_y = (top_y + 1) as f64 + 1.62;
                                             let landed_blk = st.world.get_block_name(bx_i, top_y, bz_i).to_ascii_lowercase();
                                             if landed_blk.contains("slime") && !st.hold_sneak && impact_vy < -0.20 {
-                                                // SlimePhysics bounce
                                                 st.vel_y = (-impact_vy * 0.80).clamp(0.15, 1.20);
                                                 st.on_ground = false;
                                             } else {
@@ -2841,10 +3048,10 @@ async fn run_single_session(
                                 }
                             }
                         } else {
-                            // Frozen during chunk load / teleport grace
                             st.vel_x = 0.0;
                             st.vel_y = 0.0;
                             st.vel_z = 0.0;
+                            st.sprinting = false;
                         }
 
                         let mut delta = [
@@ -2852,37 +3059,45 @@ async fn run_single_session(
                             (st.pos_y - prev_y) as f32,
                             (st.pos_z - prev_z) as f32,
                         ];
-                        // GeyserMC / GrimAC onGround check requires vertical_collision + negative delta.y (-0.0784)
                         if st.on_ground && !jumping && delta[1] >= 0.0 {
                             delta[1] = -0.0784;
                         }
 
-                        // Survival block_action inside player_auth_input (matches GeyserMC / DonutSMP / BDS 1.26.60):
-                        // Phase 0: wait 2-3 ticks so server gets our aimed (yaw, pitch) before start_break
-                        // Phase 1: send start_break(0) -> continue_break(27) every tick until server breaks it or finish_at_ms
-                        // Phase 2: send predict_break(26) (retrying every 250ms until UPDATE_BLOCK confirms air or deadline_ms -> abort_break(1))
+                        // Survival block_action inside player_auth_input (matches GeyserMC / DonutSMP / BDS 1.26.60)
+                        // Supports continuous_hold=true (Sell Axe Mode 2 / AFK Miner): holds continue_break(27) cleanly without spamming start/abort!
                         let mut blk_actions: Vec<(i32, [i32; 3], i32)> = Vec::new();
                         if let Some((apos, aface)) = st.pending_abort_break.take() {
-                            blk_actions.push((1, apos, aface)); // abort_break cleanly
+                            blk_actions.push((1, apos, aface));
                             st.last_block_action_ms = now_ms;
                         }
                         if let Some(mut bt) = st.break_task.take() {
                             let still_solid = st.world.is_solid(bt.pos[0], bt.pos[1], bt.pos[2]);
                             if !still_solid && bt.phase >= 1 {
-                                blk_actions.push((1, bt.pos, bt.face)); // abort_break cleanly
+                                blk_actions.push((1, bt.pos, bt.face)); // block broke -> abort cleanly
                                 st.last_block_action_ms = now_ms;
                             } else if bt.phase == 0 {
                                 if now_ms >= bt.start_at_ms {
                                     bt.phase = 1;
-                                    blk_actions.push((0, bt.pos, bt.face)); // start_break
+                                    blk_actions.push((0, bt.pos, bt.face)); // start_break ONCE
                                     if st.runtime_entity_id != 0 {
                                         outgoing.push(packets::encode_animate_swing(st.runtime_entity_id));
                                     }
                                 }
                                 st.break_task = Some(bt);
+                            } else if bt.continuous_hold {
+                                // Continuous hold mode (Sell Axe / AFK Miner): HOLD continue_break(27) without spam!
+                                blk_actions.push((27, bt.pos, bt.face));
+                                if tick_counter % 5 == 0 && st.runtime_entity_id != 0 {
+                                    outgoing.push(packets::encode_animate_swing(st.runtime_entity_id));
+                                }
+                                if !st.sell_axe_active && now_ms >= bt.finish_at_ms && now_ms >= bt.next_predict_ms {
+                                    bt.next_predict_ms = now_ms + 300;
+                                    blk_actions.push((26, bt.pos, bt.face));
+                                }
+                                st.break_task = Some(bt);
                             } else if bt.phase == 1 {
                                 if now_ms < bt.finish_at_ms {
-                                    blk_actions.push((27, bt.pos, bt.face)); // continue_break
+                                    blk_actions.push((27, bt.pos, bt.face));
                                     if tick_counter % 6 == 0 && st.runtime_entity_id != 0 {
                                         outgoing.push(packets::encode_animate_swing(st.runtime_entity_id));
                                     }
@@ -2890,49 +3105,45 @@ async fn run_single_session(
                                 } else {
                                     bt.phase = 2;
                                     bt.next_predict_ms = now_ms + 250;
-                                    blk_actions.push((26, bt.pos, bt.face)); // predict_break
+                                    blk_actions.push((26, bt.pos, bt.face));
                                     if st.runtime_entity_id != 0 {
                                         outgoing.push(packets::encode_animate_swing(st.runtime_entity_id));
                                     }
                                     st.break_task = Some(bt);
                                 }
                             } else if now_ms >= bt.deadline_ms {
-                                blk_actions.push((1, bt.pos, bt.face)); // abort_break on timeout
+                                blk_actions.push((1, bt.pos, bt.face));
                                 st.last_block_action_ms = now_ms;
                             } else {
                                 if now_ms >= bt.next_predict_ms {
                                     bt.next_predict_ms = now_ms + 300;
-                                    blk_actions.push((26, bt.pos, bt.face)); // retry predict_break
+                                    blk_actions.push((26, bt.pos, bt.face));
                                     if st.runtime_entity_id != 0 {
                                         outgoing.push(packets::encode_animate_swing(st.runtime_entity_id));
                                     }
                                 } else {
-                                    blk_actions.push((27, bt.pos, bt.face)); // keep continue_break alive
+                                    blk_actions.push((27, bt.pos, bt.face));
                                 }
                                 st.break_task = Some(bt);
                             }
                         }
 
-                        // Execute delayed PendingPlace once head orientation has been sent in player_auth_input
+                        // Execute delayed PendingPlace (with SeaTech EasyPlace fake-sneak + HotbarSwapBack!)
                         let mut post_pai_packets: Vec<Vec<u8>> = Vec::new();
                         let mut post_restore_rot: Option<(f32, f32)> = None;
+                        let mut place_fake_sneak = false;
                         if let Some(pp) = st.pending_place.take() {
                             if now_ms < pp.ready_at_ms {
                                 st.pending_place = Some(pp);
                             } else if st.world.is_solid(pp.ref_pos[0], pp.ref_pos[1], pp.ref_pos[2]) {
+                                place_fake_sneak = pp.fake_sneak;
                                 let sl = pp.hotbar_slot.min(8);
-                                if st.selected_hotbar_slot != sl {
-                                    st.selected_hotbar_slot = sl;
-                                    post_pai_packets.push(packets::encode_player_hotbar(sl as u32));
-                                }
+                                sync_hotbar_if_changed(&mut st, sl, &mut post_pai_packets);
                                 let (hsl, item) = held_item_v4(&st);
                                 if item.network_id != 0 {
                                     let rid = st.runtime_entity_id;
                                     let ppos = [st.pos_x as f32, st.pos_y as f32, st.pos_z as f32];
                                     let ref_rid = st.world.get_runtime_id(pp.ref_pos[0], pp.ref_pos[1], pp.ref_pos[2]).unwrap_or(0);
-                                    if rid != 0 {
-                                        post_pai_packets.push(packets::encode_mob_equipment(rid, hsl, item));
-                                    }
                                     post_pai_packets.push(packets::encode_inventory_transaction_use_item(
                                         0, // click_block
                                         pp.ref_pos,
@@ -2947,6 +3158,9 @@ async fn run_single_session(
                                         post_pai_packets.push(packets::encode_animate_swing(rid));
                                     }
                                     st.last_block_action_ms = now_ms;
+                                    if let Some(ret_slot) = pp.swap_back_slot {
+                                        sync_hotbar_if_changed(&mut st, ret_slot.min(8), &mut post_pai_packets);
+                                    }
                                 }
                                 post_restore_rot = pp.restore_rot;
                             } else {
@@ -2954,60 +3168,89 @@ async fn run_single_session(
                             }
                         }
 
-                        // Execute delayed AutoLava scoop after smooth rotation reaches target (avoids GhostHand/WallInteract/NoSwing!)
+                        // Execute delayed AutoLava scoop (equips empty bucket BEFORE scooping!)
                         if let Some((spos, ready_at)) = st.pending_scoop.take() {
                             if now_ms < ready_at || st.desired_yaw.is_some() {
                                 st.pending_scoop = Some((spos, ready_at));
                             } else {
-                                let (sl, item) = held_item_v4(&st);
-                                let ppos = [st.pos_x as f32, st.pos_y as f32, st.pos_z as f32];
-                                let block_rid = st.world.get_runtime_id(spos[0], spos[1], spos[2]).unwrap_or(0);
-                                post_pai_packets.push(packets::encode_inventory_transaction_use_item(
-                                    0, spos, 1, sl as i32, item, ppos, [0.5, 0.5, 0.5], block_rid,
-                                ));
-                                if st.runtime_entity_id != 0 {
-                                    post_pai_packets.push(packets::encode_animate_swing(st.runtime_entity_id));
+                                // Ensure empty bucket is in hotbar & selected!
+                                let mut bucket_hb = (0..9).find(|&i| {
+                                    !st.inventory[i].empty && st.inventory[i].name.eq_ignore_ascii_case("bucket")
+                                });
+                                if bucket_hb.is_none() {
+                                    if let Some(bag_idx) = (9..36).find(|&i| {
+                                        !st.inventory[i].empty && st.inventory[i].name.eq_ignore_ascii_case("bucket")
+                                    }) {
+                                        let dst_hb = (0..9)
+                                            .find(|&i| st.inventory[i].empty || st.inventory[i].name.eq_ignore_ascii_case("lava_bucket"))
+                                            .unwrap_or(8);
+                                        queue_inv_swap(&mut st, "hotbar_and_inventory", bag_idx as u8, "hotbar_and_inventory", dst_hb as u8, &mut post_pai_packets);
+                                        st.pending_scoop = Some((spos, now_ms + 160));
+                                    }
                                 }
-                                let air_rid = st.world.air_runtime_id();
-                                st.world.set_block(spos[0], spos[1], spos[2], air_rid);
+                                if let Some(b_sl) = bucket_hb.take() {
+                                    sync_hotbar_if_changed(&mut st, b_sl as u8, &mut post_pai_packets);
+                                    let (sl, item) = held_item_v4(&st);
+                                    let ppos = [st.pos_x as f32, st.pos_y as f32, st.pos_z as f32];
+                                    let block_rid = st.world.get_runtime_id(spos[0], spos[1], spos[2]).unwrap_or(0);
+                                    post_pai_packets.push(packets::encode_inventory_transaction_use_item(
+                                        0, spos, 1, sl as i32, item, ppos, [0.5, 0.5, 0.5], block_rid,
+                                    ));
+                                    if st.runtime_entity_id != 0 {
+                                        post_pai_packets.push(packets::encode_animate_swing(st.runtime_entity_id));
+                                    }
+                                    let air_rid = st.world.air_runtime_id();
+                                    st.world.set_block(spos[0], spos[1], spos[2], air_rid);
+                                }
                             }
                         }
 
-                        // Execute delayed Auto-Eat start (gives server 150ms to commit hotbar swap before use_item -> avoids SlotSpoof!)
+                        // Execute delayed Auto-Eat start (supports main hand AND offhand!)
                         if st.pending_eat_start_ms > 0 && now_ms >= st.pending_eat_start_ms {
                             st.pending_eat_start_ms = 0;
-                            let sl = st.eat_slot.min(8);
-                            st.selected_hotbar_slot = sl;
-                            let rid = st.runtime_entity_id;
                             let ppos = [st.pos_x as f32, st.pos_y as f32, st.pos_z as f32];
-                            let (hsl, item) = held_item_v4(&st);
-                            if item.network_id != 0 {
-                                post_pai_packets.push(packets::encode_player_hotbar(hsl as u32));
-                                if rid != 0 {
-                                    post_pai_packets.push(packets::encode_mob_equipment(rid, hsl, item));
+                            if st.eat_hand == 1 {
+                                if !st.offhand.empty && is_food_item(&st.offhand.name) {
+                                    let sl = st.selected_hotbar_slot.min(8);
+                                    let item = slot_to_item_v4(&st.offhand);
+                                    post_pai_packets.push(packets::encode_inventory_transaction_use_item_hand(
+                                        1, [0, 0, 0], 255, sl as i32, 1, item, ppos, [0.0, 0.0, 0.0], 0,
+                                    ));
+                                    let eat_ms = rand::thread_rng().gen_range(1800..=1950);
+                                    st.eat_finish_at_ms = now_ms + eat_ms;
                                 }
-                                post_pai_packets.push(packets::encode_inventory_transaction_use_item(
-                                    1, [0, 0, 0], 255, hsl as i32, item, ppos, [0.0, 0.0, 0.0], 0,
-                                ));
-                                // Authentic Bedrock food consume duration (~1.80-1.95s -> avoids FastEat!)
-                                let eat_ms = rand::thread_rng().gen_range(1800..=1950);
-                                st.eat_finish_at_ms = now_ms + eat_ms;
+                            } else {
+                                let sl = st.eat_slot.min(8);
+                                sync_hotbar_if_changed(&mut st, sl, &mut post_pai_packets);
+                                let (hsl, item) = held_item_v4(&st);
+                                if item.network_id != 0 {
+                                    post_pai_packets.push(packets::encode_inventory_transaction_use_item_hand(
+                                        1, [0, 0, 0], 255, hsl as i32, 0, item, ppos, [0.0, 0.0, 0.0], 0,
+                                    ));
+                                    let eat_ms = rand::thread_rng().gen_range(1800..=1950);
+                                    st.eat_finish_at_ms = now_ms + eat_ms;
+                                }
                             }
                         }
 
-                        // Eat completion (item_release consume) after full vanilla hold
+                        // Eat completion (item_release consume for main hand OR offhand!)
                         if st.eat_finish_at_ms > 0 && now_ms >= st.eat_finish_at_ms {
                             let esl = st.eat_slot.min(8);
+                            let ehand = st.eat_hand;
                             st.eat_finish_at_ms = 0;
                             let ppos = [st.pos_x as f32, st.pos_y as f32, st.pos_z as f32];
-                            if let Some(it) = st.inventory.get(esl as usize) {
+                            if ehand == 1 {
+                                if !st.offhand.empty {
+                                    let item = slot_to_item_v4(&st.offhand);
+                                    outgoing.push(packets::encode_inventory_transaction_item_release_hand(
+                                        1, esl as i32, 1, item, ppos,
+                                    ));
+                                }
+                            } else if let Some(it) = st.inventory.get(esl as usize) {
                                 if !it.empty {
                                     let item = slot_to_item_v4(it);
-                                    outgoing.push(packets::encode_inventory_transaction_item_release(
-                                        1, // consume
-                                        esl as i32,
-                                        item,
-                                        ppos,
+                                    outgoing.push(packets::encode_inventory_transaction_item_release_hand(
+                                        1, esl as i32, 0, item, ppos,
                                     ));
                                 }
                             }
@@ -3017,9 +3260,14 @@ async fn run_single_session(
                         st.pending_handled_teleport = false;
                         let tx_body = st.pending_transaction.take();
                         let stack_req = st.pending_stack_req.take();
-                        let start_sneak = st.hold_sneak && !st.prev_sneaking;
-                        let stop_sneak = !st.hold_sneak && st.prev_sneaking;
-                        st.prev_sneaking = st.hold_sneak;
+                        let eff_sneak = st.hold_sneak || place_fake_sneak;
+                        let start_sneak = eff_sneak && !st.prev_sneaking;
+                        let stop_sneak = !eff_sneak && st.prev_sneaking;
+                        st.prev_sneaking = eff_sneak;
+                        let eff_sprint = st.sprinting && !eff_sneak;
+                        let start_sprint = eff_sprint && !st.prev_sprinting;
+                        let stop_sprint = !eff_sprint && st.prev_sprinting;
+                        st.prev_sprinting = eff_sprint;
 
                         outgoing.push(packets::encode_player_auth_input(
                             st.pitch,
@@ -3029,9 +3277,12 @@ async fn run_single_session(
                             delta,
                             tick_counter,
                             jumping,
-                            st.hold_sneak,
+                            eff_sneak,
                             start_sneak,
                             stop_sneak,
+                            eff_sprint,
+                            start_sprint,
+                            stop_sprint,
                             horiz_coll,
                             st.on_ground,
                             handled_tp,
@@ -3058,9 +3309,6 @@ async fn run_single_session(
                                     rng.gen_range(lo..=hi)
                                 }
                             };
-                            let busy_other = st.quarry.state == "running"
-                                || st.autolava.running
-                                || st.eat_finish_at_ms > 0;
                             let pay_scheduled = st.auto_pay
                                 && !st.auto_pay_target.trim().is_empty()
                                 && !(st.autolava.running && st.autolava.config.profit_pay_pct > 0.0)
@@ -3145,13 +3393,89 @@ async fn run_single_session(
                                 outgoing.push(packets::encode_command_request("/bal"));
                             }
 
-                            // B) Auto-Sell state machine (/sell stay-in-container loop)
-                            if st.pay_phase == 0 && !busy_other && (st.auto_sell || st.sell_once_requested || st.sell_phase > 0) {
-                                // If Auto-Pay is due while inside /sell, confirm any placed items & close container first!
+                            // B) Auto-Sell Mode 2: Sell Axe Hold (crouch + look up + continuous hold break + offhand food hold right-click)
+                            let sell_axe_mode = st.auto_sell && st.auto_sell_mode == "sell_axe";
+                            if sell_axe_mode {
+                                st.sell_axe_active = true;
+                                st.hold_sneak = true;
+                                if (st.pitch - (-89.0)).abs() > 1.5 {
+                                    st.desired_pitch = Some(-89.0);
+                                }
+                                // 1) Equip Sell Axe (or best axe) into hotbar & select it
+                                if let Some(axe_idx) = find_sell_axe_slot(&st.inventory) {
+                                    if axe_idx >= 9 {
+                                        if now_ms - st.last_inv_tx_ms >= 350 && st.pending_stack_req.is_none() {
+                                            let dst_hb = (0..9).find(|&i| st.inventory[i].empty).unwrap_or(0);
+                                            queue_inv_swap(&mut st, "hotbar_and_inventory", axe_idx as u8, "hotbar_and_inventory", dst_hb as u8, &mut outgoing);
+                                        }
+                                    } else {
+                                        sync_hotbar_if_changed(&mut st, axe_idx as u8, &mut outgoing);
+                                    }
+                                }
+                                // 2) Ensure food is equipped in Offhand (ContainerSlotType::Offhand=34, wire slot=1!)
+                                if (st.offhand.empty || !is_food_item(&st.offhand.name))
+                                    && !st.container_open
+                                    && now_ms - st.last_inv_tx_ms >= 420
+                                    && st.pending_stack_req.is_none()
+                                {
+                                    if let Some(fidx) = find_best_food_slot(&st.inventory) {
+                                        queue_inv_swap(&mut st, "hotbar_and_inventory", fidx as u8, "offhand", 1, &mut outgoing);
+                                    }
+                                }
+                                // 3) Hold continuous break block overhead (HOLD continue_break, NOT spam!)
+                                if !st.container_open && st.break_task.is_none() && (st.pitch - (-89.0)).abs() <= 4.0 {
+                                    let overhead = raycast_solid_block(&st, block_reach_cfg).or_else(|| {
+                                        let bx = st.pos_x.floor() as i32;
+                                        let bz = st.pos_z.floor() as i32;
+                                        let eye_y = st.pos_y.floor() as i32;
+                                        for dy in 1..=4 {
+                                            if st.world.is_solid(bx, eye_y + dy, bz) {
+                                                return Some(((bx, eye_y + dy, bz), 0u8)); // bottom face (-Y)
+                                            }
+                                        }
+                                        None
+                                    });
+                                    if let Some(((bx, by, bz), face)) = overhead {
+                                        start_break_task_ext(&mut st, [bx, by, bz], Some(face), now_ms, block_reach_cfg, true, &mut outgoing);
+                                    }
+                                }
+                                // 4) Simultaneously hold right-click to eat food from Offhand (hand=1)
+                                if !st.container_open
+                                    && !st.offhand.empty
+                                    && is_food_item(&st.offhand.name)
+                                    && st.eat_finish_at_ms == 0
+                                    && st.pending_eat_start_ms == 0
+                                    && now_ms - st.last_auto_eat_ms >= 450
+                                    && (st.food < 20.0 || now_ms - st.last_auto_eat_ms >= 2600)
+                                {
+                                    st.last_auto_eat_ms = now_ms;
+                                    st.eat_hand = 1;
+                                    st.eat_slot = st.selected_hotbar_slot.min(8);
+                                    st.pending_eat_start_ms = now_ms + 40;
+                                }
+                            } else if st.sell_axe_active {
+                                // Cleanly release Sell Axe Mode 2 when turned off or switched back to Mode 1
+                                st.sell_axe_active = false;
+                                st.hold_sneak = false;
+                                if let Some(bt) = st.break_task.take() {
+                                    if bt.phase >= 1 {
+                                        st.pending_abort_break = Some((bt.pos, bt.face));
+                                    }
+                                }
+                            }
+
+                            // B2) Auto-Sell Mode 1 state machine (/sell stay-in-container loop)
+                            let busy_for_sell = st.quarry.state == "running"
+                                || (st.autolava.running && !st.sell_once_requested && st.sell_phase == 0)
+                                || st.schematic.state == "building"
+                                || st.eat_finish_at_ms > 0;
+                            let run_container_sell = (!sell_axe_mode && st.auto_sell) || st.sell_once_requested || st.sell_phase > 0;
+                            if st.pay_phase == 0 && !busy_for_sell && run_container_sell {
                                 if pay_due && st.sell_session_open && st.sell_phase == 2 && st.sell_placed_count == 0 {
                                     if st.container_open {
                                         let wid = st.container_window_id;
                                         st.container_open = false;
+                                        st.container_synced = false;
                                         st.container_slots.clear();
                                         outgoing.push(packets::encode_container_close(wid));
                                     }
@@ -3163,7 +3487,7 @@ async fn run_single_session(
                                         0 => {
                                             let has_sellable = st.inventory.iter().take(36).any(|s| !s.empty && !is_protected_sell_item(&s.name));
                                             if has_sellable || st.sell_once_requested {
-                                                if st.container_open && st.sell_session_open && st.container_slots.len() >= 27 {
+                                                if st.container_open && st.container_synced && st.sell_session_open && st.container_slots.len() >= 27 {
                                                     st.sell_phase = 2;
                                                     st.sell_phase_since_ms = now_ms;
                                                     st.sell_next_cont_slot = 0;
@@ -3172,6 +3496,7 @@ async fn run_single_session(
                                                     if st.container_open {
                                                         let wid = st.container_window_id;
                                                         st.container_open = false;
+                                                        st.container_synced = false;
                                                         st.container_slots.clear();
                                                         outgoing.push(packets::encode_container_close(wid));
                                                     }
@@ -3185,8 +3510,8 @@ async fn run_single_session(
                                             }
                                         }
                                         1 => {
-                                            // Waiting for /sell container to open and populate slots
-                                            if st.container_open && st.container_slots.len() >= 27 {
+                                            // Wait until server sends INVENTORY_CONTENT (container_synced == true!)
+                                            if st.container_open && st.container_synced && st.container_slots.len() >= 27 {
                                                 st.sell_session_open = true;
                                                 st.sell_phase = 2;
                                                 st.sell_phase_since_ms = now_ms;
@@ -3201,20 +3526,20 @@ async fn run_single_session(
                                             }
                                         }
                                         2 => {
-                                            // Moving sellable items from inventory (0..36) into /sell container (0..confirm_slot-1)
                                             if !st.container_open || st.container_slots.len() < 27 {
                                                 st.sell_phase = 0;
                                                 st.sell_session_open = false;
                                                 st.sell_placed_count = 0;
                                                 st.sell_next_cont_slot = 0;
                                             } else {
-                                                let confirm_slot = (st.container_slots.len().saturating_sub(1)).min(53) as u8;
-                                                while (st.sell_next_cont_slot as usize) < (confirm_slot as usize)
+                                                let confirm_slot = find_sell_confirm_slot(&st.container_slots);
+                                                let max_put = confirm_slot.min(st.container_slots.len().saturating_sub(1) as u8);
+                                                while st.sell_next_cont_slot < max_put
                                                     && !st.container_slots[st.sell_next_cont_slot as usize].empty
                                                 {
                                                     st.sell_next_cont_slot += 1;
                                                 }
-                                                let next_inv = if st.sell_next_cont_slot < confirm_slot && !pay_due {
+                                                let next_inv = if st.sell_next_cont_slot < max_put && !pay_due {
                                                     st.inventory
                                                         .iter()
                                                         .take(36)
@@ -3244,18 +3569,19 @@ async fn run_single_session(
                                                     st.sell_next_ms = now_ms
                                                         + rand_range(st.pacing.sell_move_min_ms, st.pacing.sell_move_max_ms);
                                                 } else {
-                                                    let full = st.sell_next_cont_slot >= confirm_slot;
+                                                    let full = st.sell_next_cont_slot >= max_put;
+                                                    let stay_in_gui = st.auto_sell && !sell_axe_mode && !st.autolava.running;
                                                     let idle_flush = st.sell_placed_count > 0
-                                                        && (now_ms - st.sell_last_moved_ms >= 1500 || pay_due || !st.auto_sell);
+                                                        && (now_ms - st.sell_last_moved_ms >= 1400 || pay_due || !stay_in_gui);
                                                     if st.sell_placed_count > 0 && (full || idle_flush) {
                                                         st.sell_phase = 3;
                                                         st.sell_phase_since_ms = now_ms;
                                                         st.sell_next_ms = now_ms
                                                             + rand_range(st.pacing.sell_pre_confirm_min_ms, st.pacing.sell_pre_confirm_max_ms);
-                                                    } else if !st.auto_sell {
-                                                        // Manual SellOnce finished with nothing left
+                                                    } else if !stay_in_gui {
                                                         let wid = st.container_window_id;
                                                         st.container_open = false;
+                                                        st.container_synced = false;
                                                         st.container_slots.clear();
                                                         outgoing.push(packets::encode_container_close(wid));
                                                         st.sell_session_open = false;
@@ -3269,9 +3595,8 @@ async fn run_single_session(
                                             }
                                         }
                                         3 => {
-                                            // Click bottom-right confirm/accept slot in /sell container!
                                             if st.container_open && st.container_slots.len() >= 27 {
-                                                let confirm_slot = (st.container_slots.len().saturating_sub(1)).min(53) as u8;
+                                                let confirm_slot = find_sell_confirm_slot(&st.container_slots);
                                                 let (sid, cnt) = st
                                                     .container_slots
                                                     .get(confirm_slot as usize)
@@ -3288,13 +3613,14 @@ async fn run_single_session(
                                                 ));
                                                 let sold_n = st.sell_placed_count.max(1);
                                                 st.stats.sold_stacks += sold_n;
+                                                st.stats.sell_runs += 1;
                                                 for s in 0..(confirm_slot as usize).min(st.container_slots.len()) {
                                                     st.container_slots[s] = InvSlot { empty: true, ..Default::default() };
                                                 }
                                                 st.push_chat(
                                                     true,
                                                     "AutoSell",
-                                                    &format!("Confirmed sell batch ({} stacks).", sold_n),
+                                                    &format!("Confirmed sell batch ({} stacks, slot #{}).", sold_n, confirm_slot),
                                                     vec![],
                                                 );
                                                 st.sell_placed_count = 0;
@@ -3309,14 +3635,15 @@ async fn run_single_session(
                                             }
                                         }
                                         _ => {
-                                            // Post-confirm cooldown: stay in /sell if AutoSell ON and no Pay due, else close cleanly
-                                            if st.auto_sell && !pay_due && st.container_open && st.container_slots.len() >= 27 {
+                                            let stay_in_gui = st.auto_sell && !sell_axe_mode && !st.autolava.running;
+                                            if stay_in_gui && !pay_due && st.container_open && st.container_slots.len() >= 27 {
                                                 st.sell_phase = 2;
                                                 st.sell_last_moved_ms = now_ms;
                                             } else {
                                                 if st.container_open {
                                                     let wid = st.container_window_id;
                                                     st.container_open = false;
+                                                    st.container_synced = false;
                                                     st.container_slots.clear();
                                                     outgoing.push(packets::encode_container_close(wid));
                                                 }
@@ -3333,6 +3660,7 @@ async fn run_single_session(
                         // Periodic 250ms automation & safety tick
                         if do_auto_tick {
                             last_auto_tick_ms = now_ms;
+                            let bot_id_local = st.id.clone();
 
                             // 1) Safety Shield stranger check (respects Global Friends + .Geyser prefix + own bots)
                             let rad = st.safety.stranger_radius.max(4) as f64;
@@ -3355,13 +3683,158 @@ async fn run_single_session(
                                 }
                             }
 
-                            // 2) Quarry / Auto Area Mine (Zigzag Lane-by-Lane, Layer-by-Layer, 3x3 Drill)
+                            // 2) Auto-Builder (SeaTech EasyPlace V2 Verified Mode + HotbarSwapBack + Supply Chest Restock + Team Mode!)
+                            if let Some((cpos, mat_need, step_r, since_ms)) = st.restock_target.clone() {
+                                let d = ((cpos[0] as f64 + 0.5 - st.pos_x).powi(2)
+                                    + (cpos[1] as f64 + 0.5 - st.pos_y).powi(2)
+                                    + (cpos[2] as f64 + 0.5 - st.pos_z).powi(2))
+                                .sqrt();
+                                if now_ms - since_ms > 15_000 {
+                                    if st.container_open {
+                                        let wid = st.container_window_id;
+                                        st.container_open = false;
+                                        st.container_synced = false;
+                                        outgoing.push(packets::encode_container_close(wid));
+                                    }
+                                    st.restock_target = None;
+                                    if st.schematic.state == "restocking" {
+                                        st.schematic.state = "building".into();
+                                    }
+                                } else if step_r == 0 {
+                                    if d > 3.6 {
+                                        if st.goto_target.is_none() {
+                                            let route = crate::features::pathfinder::find_path_3d(
+                                                &st.world, st.pos_x, st.pos_y, st.pos_z,
+                                                cpos[0] as f64 + 0.5, cpos[1] as f64 + 1.62, cpos[2] as f64 + 0.5, 4096,
+                                            );
+                                            if let Some(&first) = route.first() {
+                                                st.goto_target = Some(first);
+                                                st.goto_goal = Some((cpos[0] as f64 + 0.5, cpos[1] as f64 + 1.62, cpos[2] as f64 + 0.5));
+                                                st.path = route;
+                                            } else {
+                                                st.goto_target = Some((cpos[0] as f64 + 0.5, cpos[1] as f64 + 1.62, cpos[2] as f64 + 0.5));
+                                            }
+                                        }
+                                    } else {
+                                        st.goto_target = None;
+                                        st.path.clear();
+                                        let face = pick_open_face(&st.world, cpos, st.pos_x, st.pos_y, st.pos_z);
+                                        let cp = face_click_pos(face);
+                                        aim_at(&mut st, cpos[0] as f64 + cp[0] as f64, cpos[1] as f64 + cp[1] as f64, cpos[2] as f64 + cp[2] as f64);
+                                        let (sl, item) = held_item_v4(&st);
+                                        let brid = st.world.get_runtime_id(cpos[0], cpos[1], cpos[2]).unwrap_or(0);
+                                        outgoing.push(packets::encode_inventory_transaction_use_item(
+                                            0, cpos, face, sl as i32, item,
+                                            [st.pos_x as f32, st.pos_y as f32, st.pos_z as f32], cp, brid,
+                                        ));
+                                        st.restock_target = Some((cpos, mat_need, 1, now_ms));
+                                    }
+                                } else if step_r == 1 {
+                                    if st.container_open && st.container_synced {
+                                        let empty_inv = (0..36).find(|&i| st.inventory[i].empty);
+                                        let match_chest = st.container_slots.iter().enumerate().find(|(_, s)| {
+                                            !s.empty && block_matches(&normalize_block_id(&s.name), &mat_need)
+                                        }).map(|(i, _)| i as u8);
+                                        if let (Some(csl), Some(isl)) = (match_chest, empty_inv) {
+                                            queue_inv_swap(&mut st, "container", csl, "hotbar_and_inventory", isl as u8, &mut outgoing);
+                                        } else {
+                                            let wid = st.container_window_id;
+                                            st.container_open = false;
+                                            st.container_synced = false;
+                                            st.container_slots.clear();
+                                            outgoing.push(packets::encode_container_close(wid));
+                                            st.restock_target = None;
+                                            if st.schematic.state == "restocking" {
+                                                st.schematic.state = "building".into();
+                                            }
+                                        }
+                                    }
+                                }
+                            } else if st.schematic.state == "building"
+                                && st.break_task.is_none()
+                                && st.pending_place.is_none()
+                                && st.goto_target.is_none()
+                                && !st.container_open
+                            {
+                                let take_inv = st.schematic.easyplace.take_from_inventory;
+                                let inv_limit = if take_inv { 36 } else { 9 };
+                                let available: std::collections::HashSet<String> = st
+                                    .inventory
+                                    .iter()
+                                    .take(inv_limit)
+                                    .filter(|s| !s.empty && s.count > 0)
+                                    .map(|s| normalize_block_id(&s.name))
+                                    .collect();
+                                let bx = st.pos_x;
+                                let by = st.pos_y;
+                                let bz = st.pos_z;
+                                let team_ref = team.as_ref();
+                                let act = {
+                                    let BotState { ref mut schematic, ref world, .. } = *st;
+                                    schematic.tick(now_ms, &bot_id_local, world, bx, by, bz, &available, Some(team_ref))
+                                };
+                                match act {
+                                    AutoBuildAction::WalkTo(tx, ty, tz) => {
+                                        let route = crate::features::pathfinder::find_path_3d(
+                                            &st.world, st.pos_x, st.pos_y, st.pos_z, tx, ty, tz, 4096,
+                                        );
+                                        if let Some(&first) = route.first() {
+                                            st.goto_target = Some(first);
+                                            st.goto_goal = Some((tx, ty, tz));
+                                            st.path = route;
+                                        } else {
+                                            st.goto_target = Some((tx, ty, tz));
+                                        }
+                                    }
+                                    AutoBuildAction::BreakWrong(pos) => {
+                                        if let Some(best_pick) = find_best_tool_in_hotbar(&st.inventory, "pickaxe") {
+                                            sync_hotbar_if_changed(&mut st, best_pick, &mut outgoing);
+                                        }
+                                        start_break_task_ext(&mut st, pos, None, now_ms, block_reach_cfg, false, &mut outgoing);
+                                    }
+                                    AutoBuildAction::PlaceVerified(solved) => {
+                                        let ret_slot = st.schematic.easyplace.return_hotbar_slot.min(8);
+                                        let swap_back = st.schematic.easyplace.auto_swap_back;
+                                        if let Some(idx) = find_item_for_block(&st.inventory, &solved.block_name, take_inv) {
+                                            if idx >= 9 {
+                                                // SeaTech HotbarSwapBack staging: pull from bag into non-clobbering hotbar slot!
+                                                let stage_hb = find_staging_hotbar_slot(&st.inventory, ret_slot);
+                                                queue_inv_swap(&mut st, "hotbar_and_inventory", idx as u8, "hotbar_and_inventory", stage_hb, &mut outgoing);
+                                                st.schematic.cancel_pending_verify();
+                                            } else {
+                                                queue_place_block_easyplace(
+                                                    &mut st,
+                                                    solved.ref_pos,
+                                                    solved.face,
+                                                    solved.click_pos,
+                                                    solved.aim_yaw,
+                                                    solved.aim_pitch,
+                                                    idx as u8,
+                                                    now_ms,
+                                                    if swap_back && idx as u8 != ret_slot { Some(ret_slot) } else { None },
+                                                    solved.need_sneak,
+                                                    block_reach_cfg,
+                                                );
+                                            }
+                                        }
+                                    }
+                                    AutoBuildAction::RestockAtChest(cpos, mat) => {
+                                        st.restock_target = Some((cpos, mat, 0, now_ms));
+                                    }
+                                    AutoBuildAction::WaitMaterial(_) | AutoBuildAction::Idle => {}
+                                    AutoBuildAction::Done => {
+                                        team.leave("autobuild", &bot_id_local);
+                                        st.push_chat(true, "AutoBuilder", "Auto-Builder completed all blocks!", vec![]);
+                                    }
+                                }
+                            }
+
+                            // 3) Quarry / Auto Area Mine (Zigzag Lane-by-Lane, Layer-by-Layer, 3x3 Drill, Team Mode)
                             if st.quarry.state == "running"
                                 && st.break_task.is_none()
                                 && st.pending_place.is_none()
                                 && st.goto_target.is_none()
                             {
-                                // Auto-select best pickaxe in hotbar if not already holding one
                                 let cur_sl = st.selected_hotbar_slot.min(8) as usize;
                                 let holding_pick = st
                                     .inventory
@@ -3370,16 +3843,9 @@ async fn run_single_session(
                                     .unwrap_or(false);
                                 if !holding_pick {
                                     if let Some(best_pick) = find_best_tool_in_hotbar(&st.inventory, "pickaxe") {
-                                        st.selected_hotbar_slot = best_pick;
-                                        outgoing.push(packets::encode_player_hotbar(best_pick as u32));
-                                        let rid = st.runtime_entity_id;
-                                        if rid != 0 {
-                                            let (_, item) = held_item_v4(&st);
-                                            outgoing.push(packets::encode_mob_equipment(rid, best_pick, item));
-                                        }
+                                        sync_hotbar_if_changed(&mut st, best_pick, &mut outgoing);
                                     }
                                 }
-                                // Sync held pickaxe durability for HUD & safety
                                 let sl = st.selected_hotbar_slot.min(8) as usize;
                                 if let Some((d_cur, d_max, d_pct)) = st.inventory.get(sl).and_then(|h| {
                                     if h.max_durability > 0 { Some((h.durability, h.max_durability, h.durability_percent)) } else { None }
@@ -3398,7 +3864,7 @@ async fn run_single_session(
                                         st.goto_target = Some((tx, ty, tz));
                                     }
                                     QuarryAction::BreakBlock(x, y, z) => {
-                                        start_break_task(&mut st, [x, y, z], None, now_ms, &mut outgoing);
+                                        start_break_task_ext(&mut st, [x, y, z], None, now_ms, block_reach_cfg, false, &mut outgoing);
                                     }
                                     QuarryAction::PlaceBridge(x, y, z) => {
                                         if let Some(blk_sl) = find_building_block_in_hotbar(&st.inventory) {
@@ -3411,25 +3877,31 @@ async fn run_single_session(
                                         st.push_chat(true, "Quarry", &format!("Quarry paused: {}", reason), vec![]);
                                     }
                                     QuarryAction::Complete => {
+                                        team.leave("quarry", &bot_id_local);
                                         st.push_chat(true, "Quarry", "Quarry completed.", vec![]);
                                     }
                                     QuarryAction::None => {}
                                 }
                             }
 
-                            // 3) Auto Lava tick
-                            if st.autolava.running && st.pending_place.is_none() {
+                            // 4) Auto Lava tick (fixed feet_y + empty bucket select + SellAll state trigger + Team Mode)
+                            if st.autolava.running && st.pending_place.is_none() && st.pending_scoop.is_none() {
                                 let inv_snap = st.autolava_inv_snap();
+                                let sell_busy = st.sell_phase > 0 || st.sell_once_requested;
                                 let bx = st.pos_x;
                                 let by = st.pos_y;
                                 let bz = st.pos_z;
+                                let team_ref = team.as_ref();
                                 let step = {
                                     let BotState { ref mut autolava, ref world, .. } = *st;
-                                    autolava.tick(now_ms, world, bx, by, bz, inv_snap)
+                                    autolava.tick(now_ms, &bot_id_local, world, bx, by, bz, inv_snap, sell_busy, Some(team_ref))
                                 };
                                 match step {
                                     AutoLavaStep::SendCommand(cmd) => {
-                                        outgoing.push(packets::encode_command_request(&cmd));
+                                        if now_ms - st.last_cmd_sent_ms >= 1750 {
+                                            st.last_cmd_sent_ms = now_ms;
+                                            outgoing.push(packets::encode_command_request(&cmd));
+                                        }
                                     }
                                     AutoLavaStep::WalkTo(tx, ty, tz) => {
                                         st.goto_target = Some((tx, ty, tz));
@@ -3453,10 +3925,13 @@ async fn run_single_session(
                                         }
                                     }
                                     AutoLavaStep::SellAll => {
-                                        outgoing.push(packets::encode_command_request("/sell"));
+                                        // Trigger real Auto-Sell Mode 1 state machine (no raw /sell spam!)
+                                        st.sell_once_requested = true;
+                                        st.sell_next_ms = 0;
                                     }
                                     AutoLavaStep::PayHalfProfit(amt) => {
-                                        if !st.auto_pay_target.is_empty() && amt > 0 {
+                                        if !st.auto_pay_target.is_empty() && amt > 0 && now_ms - st.last_cmd_sent_ms >= 1750 {
+                                            st.last_cmd_sent_ms = now_ms;
                                             outgoing.push(packets::encode_command_request(&format!(
                                                 "/pay {} {}",
                                                 st.auto_pay_target, amt
@@ -3467,41 +3942,246 @@ async fn run_single_session(
                                 }
                             }
 
-                            // 3.5) Auto-Eat check every ~3s when hungry or injured
+                            // 5) Auto-Totem (FIXED: uses Bedrock Offhand container=34, wire slot=1!)
+                            if st.automation.auto_totem.enabled
+                                && !st.sell_axe_active
+                                && !st.container_open
+                                && st.pending_stack_req.is_none()
+                                && now_ms - st.last_auto_totem_ms >= st.automation.auto_totem.interval_ms.max(300) as i64
+                                && (st.offhand.empty || !st.offhand.name.to_ascii_lowercase().contains("totem"))
+                            {
+                                if let Some(tidx) = st.inventory.iter().take(36).position(|s| {
+                                    !s.empty && s.name.to_ascii_lowercase().contains("totem")
+                                }) {
+                                    st.last_auto_totem_ms = now_ms;
+                                    queue_inv_swap(&mut st, "hotbar_and_inventory", tidx as u8, "offhand", 1, &mut outgoing);
+                                    st.push_chat(true, "AutoTotem", &format!("Equipped totem to offhand from slot #{}.", tidx), vec![]);
+                                }
+                            }
+
+                            // 6) AFK Miner (continuous crosshair hold-break + low-durability auto pickaxe swap!)
+                            if st.automation.afk_miner.enabled
+                                && !st.sell_axe_active
+                                && !st.container_open
+                                && st.quarry.state != "running"
+                                && st.schematic.state != "building"
+                                && st.break_task.is_none()
+                                && now_ms - st.last_afk_miner_ms >= st.automation.afk_miner.interval_ms.max(200) as i64
+                            {
+                                let sl = st.selected_hotbar_slot.min(8) as usize;
+                                let min_dur = st.safety.min_durability_stop.max(1);
+                                let low_dur = st.inventory.get(sl).map(|s| {
+                                    !s.empty && s.max_durability > 0 && s.durability <= min_dur
+                                }).unwrap_or(false);
+                                let mut can_mine = !low_dur;
+                                if low_dur && st.safety.auto_switch_pickaxe {
+                                    if let Some(healthy) = (0..9).find(|&i| {
+                                        let s = &st.inventory[i];
+                                        !s.empty && s.name.to_ascii_lowercase().contains("pickaxe")
+                                            && (s.max_durability <= 0 || s.durability > min_dur)
+                                    }) {
+                                        sync_hotbar_if_changed(&mut st, healthy as u8, &mut outgoing);
+                                        can_mine = true;
+                                    } else if let Some(bag_pick) = (9..36).find(|&i| {
+                                        let s = &st.inventory[i];
+                                        !s.empty && s.name.to_ascii_lowercase().contains("pickaxe")
+                                            && (s.max_durability <= 0 || s.durability > min_dur)
+                                    }) {
+                                        queue_inv_swap(&mut st, "hotbar_and_inventory", bag_pick as u8, "hotbar_and_inventory", sl as u8, &mut outgoing);
+                                        can_mine = false; // wait 1 tick for swap
+                                    }
+                                }
+                                if can_mine {
+                                    if let Some(((bx, by, bz), face)) = raycast_solid_block(&st, block_reach_cfg) {
+                                        st.last_afk_miner_ms = now_ms;
+                                        start_break_task_ext(&mut st, [bx, by, bz], Some(face), now_ms, block_reach_cfg, true, &mut outgoing);
+                                    }
+                                }
+                            }
+
+                            // 7) Mob Grinder (tracks live mobs from ADD_ENTITY/MOVE_ENTITY + strict LOS & combat reach!)
+                            if st.automation.mob_grinder.enabled
+                                && !st.sell_axe_active
+                                && !st.container_open
+                                && now_ms - st.last_attack_ms >= st.next_attack_delay_ms
+                            {
+                                let max_r = (st.automation.mob_grinder.range as f64).min(combat_reach_cfg).clamp(2.0, 4.5);
+                                let best_mob = st
+                                    .entities
+                                    .values()
+                                    .filter(|e| is_grindable_mob(&e.entity_type))
+                                    .filter_map(|e| {
+                                        let ty = e.y + 0.9;
+                                        let d = ((e.x - st.pos_x).powi(2) + (ty - st.pos_y).powi(2) + (e.z - st.pos_z).powi(2)).sqrt();
+                                        if d <= max_r && has_line_of_sight(&st.world, st.pos_x, st.pos_y, st.pos_z, e.x, ty, e.z) {
+                                            Some((d, e.runtime_id, [e.x as f32, ty as f32, e.z as f32]))
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                    .min_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+                                if let Some((_, mob_rid, tpos)) = best_mob {
+                                    st.last_attack_ms = now_ms;
+                                    let lo = st.automation.mob_grinder.min_interval_ms.max(520) as i64;
+                                    let hi = st.automation.mob_grinder.max_interval_ms.max(lo as i32) as i64;
+                                    st.next_attack_delay_ms = if hi <= lo { lo } else { rand::thread_rng().gen_range(lo..=hi) };
+                                    if let Some(sw_sl) = find_best_tool_in_hotbar(&st.inventory, "sword") {
+                                        sync_hotbar_if_changed(&mut st, sw_sl, &mut outgoing);
+                                    }
+                                    aim_smooth_or_step(&mut st, tpos[0] as f64, tpos[1] as f64, tpos[2] as f64, true);
+                                    let rid = st.runtime_entity_id;
+                                    let ppos = [st.pos_x as f32, st.pos_y as f32, st.pos_z as f32];
+                                    let (sl, item) = held_item_v4(&st);
+                                    if rid != 0 {
+                                        outgoing.push(packets::encode_animate_swing(rid));
+                                    }
+                                    outgoing.push(packets::encode_inventory_transaction_use_item_on_entity(
+                                        mob_rid, 1, sl as i32, item, ppos, tpos,
+                                    ));
+                                }
+                            }
+
+                            // 8) Auto Place
+                            if st.automation.auto_place.enabled
+                                && !st.sell_axe_active
+                                && !st.container_open
+                                && st.pending_place.is_none()
+                                && now_ms - st.last_auto_place_ms >= st.automation.auto_place.interval_ms.max(250) as i64
+                            {
+                                let sl = st.automation.auto_place.hotbar_slot.clamp(0, 8) as u8;
+                                if !st.inventory[sl as usize].empty {
+                                    if let Some((ref_pos, face, is_fb)) = find_place_target_in_front(&st) {
+                                        st.last_auto_place_ms = now_ms;
+                                        let restore = if is_fb { Some((st.yaw, st.pitch)) } else { None };
+                                        queue_place_block_ext(&mut st, ref_pos, face, sl, now_ms, restore);
+                                    }
+                                }
+                            }
+
+                            // 9) Auto Drop (Bedrock ItemStackRequest Drop action type_id=3!)
+                            if st.automation.auto_drop.enabled
+                                && !st.container_open
+                                && st.pending_stack_req.is_none()
+                                && !st.automation.auto_drop.blacklist.is_empty()
+                                && now_ms - st.last_auto_drop_ms >= st.automation.auto_drop.interval_ms.max(400) as i64
+                            {
+                                let bl = st.automation.auto_drop.blacklist.clone();
+                                let match_idx = st.inventory.iter().take(36).enumerate().find(|(_, s)| {
+                                    if s.empty || is_protected_sell_item(&s.name) {
+                                        return false;
+                                    }
+                                    let nm = s.name.to_ascii_lowercase();
+                                    bl.iter().any(|k| !k.trim().is_empty() && nm.contains(&k.trim().to_ascii_lowercase()))
+                                }).map(|(i, _)| i);
+                                if let Some(idx) = match_idx {
+                                    st.last_auto_drop_ms = now_ms;
+                                    let cnt = st.inventory[idx].count.clamp(1, 64) as u8;
+                                    let sid = st.inventory[idx].stack_id;
+                                    let req_id = st.next_stack_req_id;
+                                    st.next_stack_req_id += 2;
+                                    st.last_inv_tx_ms = now_ms;
+                                    st.pending_stack_req = Some(packets::encode_single_item_stack_drop(
+                                        req_id, cnt, 12, idx as u8, sid, false,
+                                    ));
+                                    st.inventory[idx] = InvSlot { empty: true, ..Default::default() };
+                                }
+                            }
+
+                            // 10) Anti-AFK Pro (humanized anti-flag micro-movements when idle)
+                            if (st.automation.anti_afk_pro.enabled || st.afk)
+                                && !st.sell_axe_active
+                                && !st.container_open
+                                && st.quarry.state != "running"
+                                && st.schematic.state != "building"
+                                && !st.autolava.running
+                                && st.goto_target.is_none()
+                                && now_ms >= st.next_anti_afk_ms
+                            {
+                                let iv_sec = st.automation.anti_afk_pro.interval_sec.max(10) as i64;
+                                let jitter = rand::thread_rng().gen_range(0..=3000i64);
+                                st.next_anti_afk_ms = now_ms + iv_sec * 1000 + jitter;
+                                st.anti_afk_phase = st.anti_afk_phase.wrapping_add(1);
+                                let mode = st.automation.anti_afk_pro.mode.as_str();
+                                match mode {
+                                    "look_spin" => {
+                                        let ny = normalize_yaw(st.yaw + 38.0);
+                                        let np = if st.anti_afk_phase % 2 == 0 { 6.0 } else { -6.0 };
+                                        st.desired_yaw = Some(ny);
+                                        st.desired_pitch = Some(np);
+                                    }
+                                    "pulse_only" => {
+                                        let delta_y = if st.anti_afk_phase % 2 == 0 { 4.5 } else { -4.5 };
+                                        st.desired_yaw = Some(normalize_yaw(st.yaw + delta_y));
+                                    }
+                                    _ => {
+                                        // "strafe_jump"
+                                        let dir_x = if st.anti_afk_phase % 2 == 0 { 1.0 } else { -1.0 };
+                                        st.manual_move = Some((dir_x, 0.0, now_ms + 180));
+                                        let delta_y = if st.anti_afk_phase % 2 == 0 { 9.0 } else { -9.0 };
+                                        st.desired_yaw = Some(normalize_yaw(st.yaw + delta_y));
+                                    }
+                                }
+                                if st.automation.anti_afk_pro.jump && st.on_ground {
+                                    st.want_jump = true;
+                                }
+                                if st.automation.anti_afk_pro.swing && st.runtime_entity_id != 0 {
+                                    outgoing.push(packets::encode_animate_swing(st.runtime_entity_id));
+                                }
+                            }
+
+                            // 11) Command Scheduler (strict >=1750ms command cooldown!)
+                            if st.automation.command_scheduler.enabled
+                                && !st.automation.command_scheduler.command.trim().is_empty()
+                                && now_ms >= st.next_cmd_sched_ms
+                                && now_ms - st.last_cmd_sent_ms >= 1750
+                            {
+                                let cmd = st.automation.command_scheduler.command.trim().to_string();
+                                let iv = st.automation.command_scheduler.interval_sec.max(10) as i64;
+                                let jit = st.automation.command_scheduler.jitter_sec.clamp(0, 600) as i64;
+                                let extra = if jit > 0 { rand::thread_rng().gen_range(-jit..=jit) } else { 0 };
+                                st.next_cmd_sched_ms = now_ms + (iv + extra).max(10) * 1000;
+                                st.last_cmd_sent_ms = now_ms;
+                                if cmd.starts_with('/') {
+                                    outgoing.push(packets::encode_command_request(&cmd));
+                                } else {
+                                    let uname = st.config.username.clone();
+                                    let xuid = st.xuid.clone();
+                                    outgoing.push(packets::encode_text_chat(&uname, &cmd, &xuid));
+                                }
+                                st.push_chat(true, "Scheduler", &format!("Executed scheduled: {}", cmd), vec![]);
+                            }
+
+                            // 12) Auto-Eat check every ~3s when hungry or injured
                             if st.auto_eat
+                                && !st.sell_axe_active
                                 && !st.container_open
                                 && st.eat_finish_at_ms == 0
                                 && st.pending_eat_start_ms == 0
                                 && now_ms - st.last_auto_eat_ms >= 3000
                                 && (st.food < 16.0 || (st.health < 16.0 && st.food < 20.0))
                             {
-                                if let Some(fidx) = find_best_food_slot(&st.inventory) {
+                                if !st.offhand.empty && is_food_item(&st.offhand.name) {
+                                    st.last_auto_eat_ms = now_ms;
+                                    st.eat_hand = 1;
+                                    st.eat_slot = st.selected_hotbar_slot.min(8);
+                                    st.pending_eat_start_ms = now_ms + 50;
+                                } else if let Some(fidx) = find_best_food_slot(&st.inventory) {
                                     st.last_auto_eat_ms = now_ms;
                                     let mut hb = fidx;
                                     let mut swapped = false;
                                     if fidx >= 9 {
-                                        // Move food into an empty hotbar slot (or slot 8)
                                         let target_hb = (0..9).find(|&i| st.inventory[i].empty).unwrap_or(8);
-                                        let (src_cid, src_sid, src_cnt) = resolve_zone(&st, "hotbar_and_inventory", fidx as u8);
-                                        let (dst_cid, dst_sid, dst_empty) = resolve_zone_dst(&st, "hotbar_and_inventory", target_hb as u8);
-                                        let req_id = st.next_stack_req_id;
-                                        st.next_stack_req_id += 2;
-                                        st.pending_stack_req = Some(packets::encode_single_item_stack_request(
-                                            req_id, !dst_empty, src_cnt.clamp(1, 64) as u8,
-                                            src_cid, fidx as u8, src_sid, dst_cid, target_hb as u8, dst_sid,
-                                        ));
-                                        swap_local_slots(&mut st, "hotbar_and_inventory", fidx as u8, "hotbar_and_inventory", target_hb as u8);
+                                        queue_inv_swap(&mut st, "hotbar_and_inventory", fidx as u8, "hotbar_and_inventory", target_hb as u8, &mut outgoing);
                                         hb = target_hb;
                                         swapped = true;
                                     }
+                                    st.eat_hand = 0;
                                     st.eat_slot = hb as u8;
-                                    // Delay use_item by 160ms if we just swapped from bag -> prevents SlotSpoof/ItemDesync!
                                     st.pending_eat_start_ms = now_ms + if swapped { 160 } else { 50 };
                                 }
                             }
 
-                            // 4) Sync clean transport-level ping (NEVER send unsolicited NETWORK_STACK_LATENCY
-                            //    to GeyserMC/Java servers, which triggers fake KeepAlive disconnects!)
+                            // 13) Sync clean transport-level ping
                             if now_ms - last_ping_sent_ms >= 2000 {
                                 last_ping_sent_ms = now_ms;
                                 if let Some(rtt) = transport.rtt_ms() {
@@ -3651,6 +4331,11 @@ fn is_food_item(name: &str) -> bool {
 
 fn is_protected_sell_item(raw_name: &str) -> bool {
     let n = raw_name.to_ascii_lowercase();
+    // Allow selling lava_bucket (needed by Auto-Lava & Auto-Sell!), protect empty/water/milk buckets
+    let protected_bucket = matches!(
+        n.as_str(),
+        "bucket" | "water_bucket" | "milk_bucket" | "powder_snow_bucket"
+    );
     n.contains("pickaxe")
         || n.contains("axe")
         || n.contains("shovel")
@@ -3670,11 +4355,140 @@ fn is_protected_sell_item(raw_name: &str) -> bool {
         || n.contains("leggings")
         || n.contains("boots")
         || n.contains("shulker_box")
-        || n.contains("bucket")
+        || protected_bucket
         || n.contains("compass")
         || n.contains("clock")
         || n.contains("spyglass")
         || is_food_item(&n)
+}
+
+/// Smart confirm-slot finder for `/sell` GUI containers (handles 27-slot and 54-slot layouts).
+fn find_sell_confirm_slot(slots: &[InvSlot]) -> u8 {
+    let len = slots.len();
+    if len == 0 {
+        return 53;
+    }
+    let last = len.saturating_sub(1).min(53);
+    let bottom_start = len.saturating_sub(9);
+    // Prefer bottom-row confirm / accept / sell / emerald / lime glass buttons
+    for idx in (bottom_start..=last).rev() {
+        let s = &slots[idx];
+        if s.empty {
+            continue;
+        }
+        let d = s.display_name.to_ascii_lowercase();
+        let n = s.name.to_ascii_lowercase();
+        if d.contains("confirm")
+            || d.contains("accept")
+            || d.contains("sell")
+            || n.contains("emerald")
+            || n.contains("lime_stained_glass")
+            || n.contains("green_stained_glass")
+            || n.contains("lime_wool")
+            || n.contains("green_wool")
+        {
+            return idx as u8;
+        }
+    }
+    last as u8
+}
+
+/// Find Sell Axe (preferring custom "sell" axe display/lore name, fallback to best axe in inventory).
+fn find_sell_axe_slot(inv: &[InvSlot]) -> Option<usize> {
+    let is_axe = |s: &InvSlot| -> bool {
+        let n = s.name.to_ascii_lowercase();
+        !s.empty && n.contains("axe") && !n.contains("pickaxe")
+    };
+    if let Some((i, _)) = inv.iter().take(36).enumerate().find(|(_, s)| {
+        if !is_axe(s) {
+            return false;
+        }
+        let d = s.display_name.to_ascii_lowercase();
+        let lore_has = s.lore.iter().any(|l| l.to_ascii_lowercase().contains("sell"));
+        d.contains("sell") || lore_has
+    }) {
+        return Some(i);
+    }
+    let tier = |n: &str| -> i32 {
+        if n.contains("netherite") { 6 }
+        else if n.contains("diamond") { 5 }
+        else if n.contains("gold") { 4 }
+        else if n.contains("iron") { 3 }
+        else if n.contains("stone") { 2 }
+        else if n.contains("wood") { 1 }
+        else { 0 }
+    };
+    inv.iter()
+        .take(36)
+        .enumerate()
+        .filter(|(_, s)| is_axe(s))
+        .max_by_key(|(_, s)| tier(&s.name.to_ascii_lowercase()))
+        .map(|(i, _)| i)
+}
+
+/// Find inventory slot matching a schematic block material (prefers hotbar 0..9 first, then bag 9..36).
+fn find_item_for_block(inv: &[InvSlot], target_block: &str, include_bag: bool) -> Option<usize> {
+    let tgt = normalize_block_id(target_block);
+    if let Some(i) = (0..9.min(inv.len())).find(|&i| {
+        !inv[i].empty && inv[i].count > 0 && block_matches(&normalize_block_id(&inv[i].name), &tgt)
+    }) {
+        return Some(i);
+    }
+    if include_bag {
+        return (9..36.min(inv.len())).find(|&i| {
+            !inv[i].empty && inv[i].count > 0 && block_matches(&normalize_block_id(&inv[i].name), &tgt)
+        });
+    }
+    None
+}
+
+/// SeaTech EasyPlace `HotbarSwapBack` staging slot picker: avoids clobbering `return_slot` or tools.
+fn find_staging_hotbar_slot(inv: &[InvSlot], return_slot: u8) -> u8 {
+    let ret = return_slot.min(8) as usize;
+    if let Some(i) = (0..9.min(inv.len())).find(|&i| i != ret && inv[i].empty) {
+        return i as u8;
+    }
+    if let Some(i) = (0..9.min(inv.len())).find(|&i| i != ret && !is_protected_sell_item(&inv[i].name)) {
+        return i as u8;
+    }
+    if ret == 8 { 7 } else { 8 }
+}
+
+/// Filter living farmable/hostile mobs for Mob Grinder & manual Attack (ignores items, XP, arrows, boats, etc.).
+fn is_grindable_mob(entity_type: &str) -> bool {
+    let t = entity_type
+        .trim_start_matches("minecraft:")
+        .to_ascii_lowercase();
+    if t.is_empty() {
+        return false;
+    }
+    const IGNORED: &[&str] = &[
+        "item", "xp_orb", "xp_bottle", "arrow", "thrown_trident", "snowball", "egg",
+        "ender_pearl", "fireball", "small_fireball", "wither_skull", "splash_potion",
+        "lingering_potion", "area_effect_cloud", "armor_stand", "painting", "leash_knot",
+        "boat", "chest_boat", "minecart", "chest_minecart", "hopper_minecart", "tnt_minecart",
+        "tnt", "falling_block", "lightning_bolt", "fishing_hook", "eye_of_ender_signal",
+        "fireworks_rocket", "npc", "player", "marker", "interaction", "text_display",
+        "block_display", "item_display", "end_crystal",
+    ];
+    !IGNORED.iter().any(|&ig| t == ig || t.ends_with(&format!(":{}", ig)))
+}
+
+/// Deduplicated hotbar select + mob_equipment sync (lightweight packet management!).
+fn sync_hotbar_if_changed(st: &mut BotState, slot: u8, outgoing: &mut Vec<Vec<u8>>) {
+    let sl = slot.min(8);
+    st.selected_hotbar_slot = sl;
+    let nid = st.inventory.get(sl as usize).map(|s| if s.empty { 0 } else { s.network_id }).unwrap_or(0);
+    if st.last_sent_hotbar_slot == Some(sl) && st.last_sent_held_nid == nid {
+        return;
+    }
+    st.last_sent_hotbar_slot = Some(sl);
+    st.last_sent_held_nid = nid;
+    outgoing.push(packets::encode_player_hotbar(sl as u32));
+    if st.runtime_entity_id != 0 {
+        let (_, item) = held_item_v4(st);
+        outgoing.push(packets::encode_mob_equipment(st.runtime_entity_id, sl, item));
+    }
 }
 
 fn find_best_food_slot(inv: &[InvSlot]) -> Option<usize> {
@@ -3748,9 +4562,9 @@ fn quantize_gcd_rot(deg: f32) -> f32 {
     (deg / GCD_STEP).round() * GCD_STEP
 }
 
-/// Smoothly step bot yaw/pitch toward `desired_yaw`/`desired_pitch` at max ~36°/tick with GCD alignment.
-fn step_smooth_rotation(st: &mut BotState) {
-    let max_step = 36.0f32;
+/// Smoothly step bot yaw/pitch toward `desired_yaw`/`desired_pitch` at `max_step` deg/tick with GCD alignment.
+fn step_smooth_rotation_speed(st: &mut BotState, max_step: f32) {
+    let max_step = max_step.clamp(8.0, 90.0);
     if let Some(ty) = st.desired_yaw {
         let diff = normalize_yaw(ty - st.yaw);
         if diff.abs() <= max_step {
@@ -3777,6 +4591,10 @@ fn step_smooth_rotation(st: &mut BotState) {
     } else {
         st.pitch = st.pitch.clamp(-89.5, 89.5);
     }
+}
+
+fn step_smooth_rotation(st: &mut BotState) {
+    step_smooth_rotation_speed(st, 36.0);
 }
 
 /// Aim smoothly (or step immediately if `immediate_step`) toward `(tx, ty, tz)`.
@@ -3958,13 +4776,27 @@ fn start_break_task(
     now_ms: i64,
     outgoing: &mut Vec<Vec<u8>>,
 ) {
-    // Strict survival BlockReach <= 4.5m (GeyserMC / Java compatible)
+    start_break_task_ext(st, pos, face_opt, now_ms, 4.5, false, outgoing);
+}
+
+fn start_break_task_ext(
+    st: &mut BotState,
+    pos: [i32; 3],
+    face_opt: Option<u8>,
+    now_ms: i64,
+    max_reach: f64,
+    continuous_hold: bool,
+    outgoing: &mut Vec<Vec<u8>>,
+) {
+    // Strict survival BlockReach (GeyserMC / Java compatible)
     let reach = ((pos[0] as f64 + 0.5 - st.pos_x).powi(2)
         + (pos[1] as f64 + 0.5 - st.pos_y).powi(2)
         + (pos[2] as f64 + 0.5 - st.pos_z).powi(2))
     .sqrt();
-    if reach > 4.5 {
-        st.push_chat(true, "Break", &format!("Target ({},{},{}) is out of reach ({:.1}m > 4.5m).", pos[0], pos[1], pos[2], reach), vec![]);
+    if reach > max_reach {
+        if !continuous_hold {
+            st.push_chat(true, "Break", &format!("Target ({},{},{}) is out of reach ({:.1}m > {:.1}m).", pos[0], pos[1], pos[2], reach, max_reach), vec![]);
+        }
         return;
     }
     if !st.world.is_solid(pos[0], pos[1], pos[2]) {
@@ -3976,18 +4808,20 @@ fn start_break_task(
     let aim_y = pos[1] as f64 + cpos[1] as f64;
     let aim_z = pos[2] as f64 + cpos[2] as f64;
 
-    // GhostHand / WallInteract check: verify clear line-of-sight to the targeted face
-    if !has_line_of_sight(&st.world, st.pos_x, st.pos_y, st.pos_z, aim_x, aim_y, aim_z) {
+    if !continuous_hold && !has_line_of_sight(&st.world, st.pos_x, st.pos_y, st.pos_z, aim_x, aim_y, aim_z) {
         return;
     }
 
-    let (dyaw, dpitch) = aim_smooth_or_step(st, aim_x, aim_y, aim_z, true);
+    let (dyaw, dpitch) = if continuous_hold && st.sell_axe_active {
+        (0.0, 0.0)
+    } else {
+        aim_smooth_or_step(st, aim_x, aim_y, aim_z, true)
+    };
     let bname = st.world.get_block_name(pos[0], pos[1], pos[2]);
     let sl = st.selected_hotbar_slot.min(8);
     let hname = st.inventory.get(sl as usize).map(|s| s.name.clone()).unwrap_or_default();
     let mut est_ms = estimate_break_duration_ms(&bname, &hname) as f64;
 
-    // Account for Haste (3), Mining Fatigue (4), airborne (5x), and head underwater (5x) to avoid FastBreak/SpeedMine flags!
     if let Some(haste) = st.active_effect_amp(3, now_ms) {
         est_ms /= 1.0 + 0.20 * (haste + 1) as f64;
     }
@@ -4008,15 +4842,11 @@ fn start_break_task(
     }
     let est_ms = (est_ms.ceil() as i64).clamp(150, 35_000);
 
-    // Wait for smooth rotation alignment + minimum 160ms inter-block break cooldown (avoids Nuker/FastBreak!)
     let turn_ticks = ((dyaw.max(dpitch) / 36.0).ceil() as i64).max(1);
     let aim_wait = if dyaw > 4.0 || dpitch > 4.0 { (turn_ticks * 55).clamp(110, 360) } else { 50 };
     let cd_wait = (st.last_block_action_ms + 160 - now_ms).max(0);
     let start_at = now_ms + aim_wait.max(cd_wait);
-    if st.runtime_entity_id != 0 {
-        let (_, item) = held_item_v4(st);
-        outgoing.push(packets::encode_mob_equipment(st.runtime_entity_id, sl, item));
-    }
+    sync_hotbar_if_changed(st, sl, outgoing);
     st.break_task = Some(ActiveBreak {
         pos,
         face: face as i32,
@@ -4025,6 +4855,7 @@ fn start_break_task(
         finish_at_ms: start_at + est_ms,
         next_predict_ms: start_at + est_ms,
         deadline_ms: start_at + est_ms + 3000,
+        continuous_hold,
     });
 }
 
@@ -4040,7 +4871,6 @@ fn queue_place_block_ext(
     now_ms: i64,
     restore_rot: Option<(f32, f32)>,
 ) {
-    // Strict InvalidFace / AirPlace / BlockReach / BlockClip validation
     if face > 5 || !st.world.is_solid(ref_pos[0], ref_pos[1], ref_pos[2]) {
         return;
     }
@@ -4060,7 +4890,6 @@ fn queue_place_block_ext(
     let (dyaw, dpitch) = aim_smooth_or_step(st, aim_x, aim_y, aim_z, true);
     let turn_ticks = ((dyaw.max(dpitch) / 36.0).ceil() as i64).max(1);
     let rot_wait = if dyaw > 4.0 || dpitch > 4.0 { (turn_ticks * 55).clamp(110, 360) } else { 50 };
-    // Enforce >= 180ms inter-place cooldown (avoids FastPlace / Scaffold / Tower flags!)
     let cd_wait = (st.last_block_action_ms + 180 - now_ms).max(0);
     let wait_ms = rot_wait.max(cd_wait);
     st.pending_place = Some(PendingPlace {
@@ -4070,6 +4899,57 @@ fn queue_place_block_ext(
         hotbar_slot: hotbar_slot.min(8),
         ready_at_ms: now_ms + wait_ms,
         restore_rot,
+        swap_back_slot: None,
+        fake_sneak: false,
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn queue_place_block_easyplace(
+    st: &mut BotState,
+    ref_pos: [i32; 3],
+    face: u8,
+    click_pos: [f32; 3],
+    aim_yaw: f32,
+    aim_pitch: f32,
+    hotbar_slot: u8,
+    now_ms: i64,
+    swap_back_slot: Option<u8>,
+    fake_sneak: bool,
+    max_reach: f64,
+) {
+    if face > 5 || !st.world.is_solid(ref_pos[0], ref_pos[1], ref_pos[2]) {
+        return;
+    }
+    let dst = offset_by_face(ref_pos, face);
+    if st.world.is_solid(dst[0], dst[1], dst[2]) || overlaps_bot_body(st, dst[0], dst[1], dst[2]) {
+        return;
+    }
+    let aim_x = ref_pos[0] as f64 + click_pos[0] as f64;
+    let aim_y = ref_pos[1] as f64 + click_pos[1] as f64;
+    let aim_z = ref_pos[2] as f64 + click_pos[2] as f64;
+    let reach = ((aim_x - st.pos_x).powi(2) + (aim_y - st.pos_y).powi(2) + (aim_z - st.pos_z).powi(2)).sqrt();
+    if reach > max_reach {
+        return;
+    }
+    let dyaw = normalize_yaw(aim_yaw - st.yaw).abs();
+    let dpitch = (aim_pitch - st.pitch).abs();
+    st.desired_yaw = Some(normalize_yaw(aim_yaw));
+    st.desired_pitch = Some(aim_pitch.clamp(-89.5, 89.5));
+    step_smooth_rotation(st);
+    let turn_ticks = ((dyaw.max(dpitch) / 36.0).ceil() as i64).max(1);
+    let rot_wait = if dyaw > 4.0 || dpitch > 4.0 { (turn_ticks * 55).clamp(110, 360) } else { 55 };
+    let cd_wait = (st.last_block_action_ms + 180 - now_ms).max(0);
+    let wait_ms = rot_wait.max(cd_wait);
+    st.pending_place = Some(PendingPlace {
+        ref_pos,
+        face,
+        click_pos,
+        hotbar_slot: hotbar_slot.min(8),
+        ready_at_ms: now_ms + wait_ms,
+        restore_rot: None,
+        swap_back_slot,
+        fake_sneak,
     });
 }
 
@@ -4103,12 +4983,13 @@ fn overlaps_bot_body(st: &BotState, bx: i32, by: i32, bz: i32) -> bool {
 
 fn collides_horizontal_h(world: &WorldTracker, x: f64, feet_y: f64, z: f64, body_height: f64) -> bool {
     let r = 0.299;
-    let y_samples = [feet_y + 0.08, feet_y + body_height * 0.5, feet_y + body_height - 0.06];
+    // Start at feet_y + 0.18 and check is_full_horizontal_solid so carpets/slabs/paths/farmland/soulsand never snag walking!
+    let y_samples = [feet_y + 0.18, feet_y + body_height * 0.5, feet_y + body_height - 0.06];
     let corners = [(x - r, z - r), (x + r, z - r), (x - r, z + r), (x + r, z + r)];
     for &ys in &y_samples {
         let by = ys.floor() as i32;
         for &(cx, cz) in &corners {
-            if world.is_solid(cx.floor() as i32, by, cz.floor() as i32) {
+            if world.is_full_horizontal_solid(cx.floor() as i32, by, cz.floor() as i32) {
                 return true;
             }
         }
@@ -4242,6 +5123,76 @@ fn zone_to_container_id(zone: &str) -> u8 {
     }
 }
 
+/// CRITICAL Bedrock 1.26.60 + GeyserMC wire slot index mapping:
+/// `ContainerSlotType::Offhand (34)` MUST use wire slot `1` (NOT `0`)!
+/// Fixing this makes Auto-Totem and Sell Axe Offhand Food work 100% reliably!
+fn wire_slot_for_zone(zone: &str, slot: u8) -> u8 {
+    match zone {
+        "offhand" => 1,
+        _ => slot,
+    }
+}
+
+/// Queue or immediately send a validated Bedrock ItemStackRequest move/swap between any two zones
+/// (`hotbar_and_inventory`, `armor`, `offhand`, `container`), respecting Offhand wire slot = 1!
+fn queue_inv_swap(
+    st: &mut BotState,
+    src_zone: &str,
+    src_slot: u8,
+    dst_zone: &str,
+    dst_slot: u8,
+    outgoing: &mut Vec<Vec<u8>>,
+) {
+    if !valid_zone_slot(st, src_zone, src_slot) || !valid_zone_slot(st, dst_zone, dst_slot) {
+        return;
+    }
+    if is_zone_slot_empty(st, src_zone, src_slot) {
+        return;
+    }
+    let now_inv = Utc::now().timestamp_millis();
+    if now_inv - st.last_inv_tx_ms < 85 {
+        return;
+    }
+    st.last_inv_tx_ms = now_inv;
+    let (src_cid, src_sid, src_cnt) = resolve_zone(st, src_zone, src_slot);
+    let (dst_cid, dst_sid, dst_empty) = resolve_zone_dst(st, dst_zone, dst_slot);
+    let req_id = st.next_stack_req_id;
+    st.next_stack_req_id += 2;
+    let is_swap = !dst_empty;
+    let src_wire = wire_slot_for_zone(src_zone, src_slot);
+    let dst_wire = wire_slot_for_zone(dst_zone, dst_slot);
+    if st.container_open || src_zone == "container" || dst_zone == "container" {
+        outgoing.push(packets::encode_item_stack_move(
+            req_id,
+            is_swap,
+            src_cnt.clamp(1, 64) as u8,
+            src_cid,
+            src_wire,
+            src_sid,
+            dst_cid,
+            dst_wire,
+            dst_sid,
+        ));
+    } else {
+        st.pending_stack_req = Some(packets::encode_single_item_stack_request(
+            req_id,
+            is_swap,
+            src_cnt.clamp(1, 64) as u8,
+            src_cid,
+            src_wire,
+            src_sid,
+            dst_cid,
+            dst_wire,
+            dst_sid,
+        ));
+    }
+    swap_local_slots(st, src_zone, src_slot, dst_zone, dst_slot);
+    // Invalidate held-item dedupe cache if hotbar changed
+    if (src_zone != "container" && src_slot < 9) || (dst_zone != "container" && dst_slot < 9) {
+        st.last_sent_held_nid = -1;
+    }
+}
+
 fn resolve_zone(st: &BotState, zone: &str, slot: u8) -> (u8, i32, i32) {
     let cid = zone_to_container_id(zone);
     let sl = match zone {
@@ -4367,6 +5318,30 @@ mod anti_flag_tests {
         assert!(valid_zone_slot(&st, "armor", 3));
         assert!(!valid_zone_slot(&st, "armor", 4));
         assert!(!valid_zone_slot(&st, "container", 0)); // container is closed!
+    }
+
+    #[test]
+    fn offhand_wire_slot_and_sell_lava_and_staging_slot() {
+        // Offhand ContainerSlotType=34 MUST map to wire slot 1 in Bedrock 1.26.60 / GeyserMC!
+        assert_eq!(zone_to_container_id("offhand"), 34);
+        assert_eq!(wire_slot_for_zone("offhand", 0), 1);
+        assert_eq!(wire_slot_for_zone("offhand", 1), 1);
+        assert_eq!(wire_slot_for_zone("hotbar_and_inventory", 12), 12);
+
+        // Lava buckets MUST be sellable while empty/water buckets stay protected
+        assert!(!is_protected_sell_item("lava_bucket"));
+        assert!(is_protected_sell_item("bucket"));
+        assert!(is_protected_sell_item("water_bucket"));
+        assert!(is_protected_sell_item("totem_of_undying"));
+
+        // SeaTech HotbarSwapBack staging slot must never clobber return_slot (0)
+        let mut inv = vec![InvSlot { empty: true, ..Default::default() }; 36];
+        inv[0] = InvSlot { empty: false, name: "netherite_pickaxe".into(), count: 1, ..Default::default() };
+        assert_eq!(find_staging_hotbar_slot(&inv, 0), 1);
+        assert!(is_grindable_mob("minecraft:zombie"));
+        assert!(is_grindable_mob("minecraft:blaze"));
+        assert!(!is_grindable_mob("minecraft:item"));
+        assert!(!is_grindable_mob("minecraft:xp_orb"));
     }
 }
 

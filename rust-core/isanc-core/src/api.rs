@@ -1,6 +1,8 @@
 use crate::bot::{BotCmd, BotConfig};
 use crate::features::autolava::AutoLavaConfig;
+use crate::features::executor::ScriptContext;
 use crate::features::quarry::QuarryConfig;
+use crate::features::schematic::EasyPlaceConfig;
 use crate::manager::IsancCore;
 use crate::storage::{normalize_friends, BotAutomation, BotPacing, BotProfile, BotSafety, ProxyEntry};
 use base64::engine::general_purpose::STANDARD;
@@ -112,6 +114,21 @@ pub fn dispatch(core: &IsancCore, method: &str, raw_path: &str, body_str: &str) 
             if let Some(v) = body.get("maxBotsPerProxy").and_then(|x| x.as_i64()) { c.max_bots_per_proxy = v as i32; }
             if let Some(v) = body.get("renderDistanceTarget").and_then(|x| x.as_i64()) { c.render_distance_target = v as i32; }
             if let Some(v) = body.get("discordWebhookUrl").and_then(|x| x.as_str()) { c.discord_webhook_url = v.to_string(); }
+            if let Some(v) = body.get("uiScale").and_then(|x| x.as_f64()) { c.ui_scale = (v as f32).clamp(0.75, 1.50); }
+            if let Some(v) = body.get("enableAnimations").and_then(|x| x.as_bool()) { c.enable_animations = v; }
+            if let Some(v) = body.get("enableIntroAnim").and_then(|x| x.as_bool()) { c.enable_intro_anim = v; }
+            if let Some(v) = body.get("sfxEnabled").and_then(|x| x.as_bool()) { c.sfx_enabled = v; }
+            if let Some(v) = body.get("sfxVolume").and_then(|x| x.as_f64()) { c.sfx_volume = (v as f32).clamp(0.0, 1.0); }
+            if let Some(v) = body.get("defaultSprint").and_then(|x| x.as_bool()) { c.default_sprint = v; }
+            if let Some(v) = body.get("rotSpeedDeg").and_then(|x| x.as_f64()) { c.rot_speed_deg = (v as f32).clamp(12.0, 90.0); }
+            if let Some(v) = body.get("combatReach").and_then(|x| x.as_f64()) { c.combat_reach = (v as f32).clamp(2.5, 4.5); }
+            if let Some(v) = body.get("blockReach").and_then(|x| x.as_f64()) { c.block_reach = (v as f32).clamp(3.0, 5.5); }
+            if let Some(v) = body.get("silenceTimeoutSec").and_then(|x| x.as_i64()) { c.silence_timeout_sec = (v as i32).clamp(8, 120); }
+            if let Some(v) = body.get("transportPref").and_then(|x| x.as_str()) { c.transport_pref = v.to_string(); }
+            if let Some(v) = body.get("teamModeDefault").and_then(|x| x.as_bool()) { c.team_mode_default = v; }
+            if let Some(v) = body.get("easyplaceMode").and_then(|x| x.as_str()) { c.easyplace_mode = v.to_string(); }
+            if let Some(v) = body.get("autoSellModeDefault").and_then(|x| x.as_str()) { c.auto_sell_mode_default = v.to_string(); }
+            if let Some(v) = body.get("autoPacketBatch").and_then(|x| x.as_bool()) { c.auto_packet_batch = v; }
             if let Some(arr) = body.get("friends").and_then(|x| x.as_array()) {
                 let list: Vec<String> = arr.iter().filter_map(|x| x.as_str().map(String::from)).collect();
                 c.friends = normalize_friends(&list);
@@ -119,6 +136,9 @@ pub fn dispatch(core: &IsancCore, method: &str, raw_path: &str, body_str: &str) 
             st.save_app_config();
             return ok_json(json!({ "ok": true, "config": st.app_config }));
         }
+    }
+    if path == "/api/team/status" && method == "GET" {
+        return ok_json(json!({ "ok": true, "groups": core.team.snapshot() }));
     }
     if path == "/api/settings/discord/test" && method == "POST" {
         let url = body
@@ -235,6 +255,12 @@ pub fn dispatch(core: &IsancCore, method: &str, raw_path: &str, body_str: &str) 
             .get("autoSell")
             .and_then(|v| v.as_bool())
             .unwrap_or_else(|| existing_prof.as_ref().map(|p| p.auto_sell).unwrap_or(false));
+        let auto_sell_mode = body
+            .get("autoSellMode")
+            .and_then(|v| v.as_str())
+            .map(String::from)
+            .filter(|s| s == "container" || s == "sell_axe")
+            .unwrap_or_else(|| existing_prof.as_ref().map(|p| p.auto_sell_mode.clone()).unwrap_or_else(|| "container".into()));
         let auto_pay = body
             .get("autoPay")
             .and_then(|v| v.as_bool())
@@ -285,6 +311,7 @@ pub fn dispatch(core: &IsancCore, method: &str, raw_path: &str, body_str: &str) 
                 auto_eat,
                 afk: existing_prof.as_ref().map(|p| p.afk).unwrap_or(false),
                 auto_sell,
+                auto_sell_mode: auto_sell_mode.clone(),
                 auto_pay,
                 auto_pay_target: auto_pay_target.clone(),
                 pacing: existing_prof.as_ref().map(|p| p.pacing.clone()).unwrap_or_default(),
@@ -311,6 +338,7 @@ pub fn dispatch(core: &IsancCore, method: &str, raw_path: &str, body_str: &str) 
                 if let Some(bot) = core.bots.read().unwrap().get(&id).cloned() {
                     let mut bs = bot.state.lock().unwrap();
                     bs.auto_sell = auto_sell;
+                    bs.auto_sell_mode = auto_sell_mode;
                     bs.auto_pay = auto_pay;
                     bs.auto_pay_target = auto_pay_target;
                     bs.auto_eat = auto_eat;
@@ -391,6 +419,12 @@ pub fn dispatch(core: &IsancCore, method: &str, raw_path: &str, body_str: &str) 
                 auto_eat: body.get("autoEat").and_then(|v| v.as_bool()).unwrap_or(true),
                 afk: body.get("afk").and_then(|v| v.as_bool()).unwrap_or(false),
                 auto_sell: body.get("autoSell").and_then(|v| v.as_bool()).unwrap_or(false),
+                auto_sell_mode: body
+                    .get("autoSellMode")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| *s == "container" || *s == "sell_axe")
+                    .unwrap_or("container")
+                    .to_string(),
                 auto_pay: body.get("autoPay").and_then(|v| v.as_bool()).unwrap_or(false),
                 auto_pay_target: body.get("autoPayTarget").and_then(|v| v.as_str()).unwrap_or("").trim().to_string(),
                 pacing: BotPacing::default(),
@@ -577,24 +611,32 @@ pub fn dispatch(core: &IsancCore, method: &str, raw_path: &str, body_str: &str) 
         }
     }
     if path == "/api/scripts/run" && method == "POST" {
-        let script_name = body.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let script_name = body.get("name").and_then(|v| v.as_str()).unwrap_or("inline.rhai").to_string();
         let bot_id = body.get("botId").and_then(|v| v.as_str()).unwrap_or("").to_string();
-        let Some(safe) = Path::new(&script_name).file_name().and_then(|s| s.to_str()) else {
-            return err_json(400, "Nama script tidak valid");
-        };
-        let Ok(code) = fs::read_to_string(core.data_dir.join("scripts").join(safe)) else {
-            return err_json(404, "File script tidak ditemukan");
+        let code = if let Some(inline) = body.get("code").or_else(|| body.get("content")).and_then(|v| v.as_str()) {
+            inline.to_string()
+        } else {
+            let Some(safe) = Path::new(&script_name).file_name().and_then(|s| s.to_str()) else {
+                return err_json(400, "Invalid script filename");
+            };
+            let Ok(disk_code) = fs::read_to_string(core.data_dir.join("scripts").join(safe)) else {
+                return err_json(404, "Script file not found");
+            };
+            disk_code
         };
         let bot_opt = core.bots.read().unwrap().get(&bot_id).cloned();
         let bot_name = bot_opt
             .as_ref()
             .map(|b| b.state.lock().unwrap().config.username.clone())
             .unwrap_or_else(|| bot_id.clone());
-        core.executor.start_script(script_name, bot_name, code, move |msg| {
-            if let Some(ref b) = bot_opt {
-                b.send(BotCmd::Chat(msg));
-            }
-        });
+        let ctx = ScriptContext {
+            bot: bot_opt,
+            team: std::sync::Arc::clone(&core.team),
+            notifier: std::sync::Arc::clone(&core.notifier),
+            store: std::sync::Arc::clone(&core.store),
+            rt: core.rt.handle().clone(),
+        };
+        core.executor.start_script(script_name, bot_name, code, ctx);
         return ok_json(json!({ "ok": true }));
     }
     if path == "/api/scripts/stop" && method == "POST" {
@@ -758,6 +800,16 @@ pub fn dispatch(core: &IsancCore, method: &str, raw_path: &str, body_str: &str) 
                 "attack" => bot.send(BotCmd::Attack),
                 "place" => bot.send(BotCmd::Place),
                 "interact" => bot.send(BotCmd::Interact),
+                "eat" => bot.send(BotCmd::Eat),
+                "drop" => {
+                    let sl = body.get("slot").and_then(|v| v.as_u64()).unwrap_or(0) as u8;
+                    let cnt = body.get("count").and_then(|v| v.as_u64()).unwrap_or(0) as u8;
+                    bot.send(BotCmd::DropSlot { slot: sl, count: cnt });
+                }
+                "sprint" => {
+                    let active = body.get("enabled").or_else(|| body.get("active")).and_then(|v| v.as_bool()).unwrap_or(true);
+                    bot.send(BotCmd::MoveHold { direction: "sprint".into(), active });
+                }
                 "hotbar" => {
                     let sl = body.get("slot").and_then(|v| v.as_u64()).unwrap_or(0) as u8;
                     bot.send(BotCmd::SelectHotbar(sl));
@@ -846,8 +898,13 @@ pub fn dispatch(core: &IsancCore, method: &str, raw_path: &str, body_str: &str) 
                     bot.state.lock().unwrap().afk = body.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
                 }
                 "autosell" => {
-                    let en = body.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
                     let mut st = bot.state.lock().unwrap();
+                    if let Some(m) = body.get("mode").and_then(|v| v.as_str()) {
+                        if m == "container" || m == "sell_axe" {
+                            st.auto_sell_mode = m.to_string();
+                        }
+                    }
+                    let en = body.get("enabled").and_then(|v| v.as_bool()).unwrap_or(st.auto_sell);
                     st.auto_sell = en;
                     st.sell_next_ms = 0;
                     if !en {
@@ -856,12 +913,16 @@ pub fn dispatch(core: &IsancCore, method: &str, raw_path: &str, body_str: &str) 
                         st.sell_placed_count = 0;
                         st.sell_next_cont_slot = 0;
                     }
-                    st.push_chat(
-                        true,
-                        "AutoSell",
-                        if en { "Auto-Sell enabled (continuous /sell container)." } else { "Auto-Sell disabled." },
-                        vec![],
-                    );
+                    let msg = if en {
+                        if st.auto_sell_mode == "sell_axe" {
+                            "Auto-Sell enabled (Mode 2: Sell Axe Hold + Crouch + Look Up + Offhand Eat)."
+                        } else {
+                            "Auto-Sell enabled (Mode 1: /sell GUI container)."
+                        }
+                    } else {
+                        "Auto-Sell disabled."
+                    };
+                    st.push_chat(true, "AutoSell", msg, vec![]);
                 }
                 "autopay" => {
                     let mut st = bot.state.lock().unwrap();
@@ -913,21 +974,38 @@ pub fn dispatch(core: &IsancCore, method: &str, raw_path: &str, body_str: &str) 
                     let act = body.get("action").and_then(|v| v.as_str()).unwrap_or("start");
                     let mut st = bot.state.lock().unwrap();
                     match act {
-                        "pause" => st.quarry.pause("Dijeda manual"),
+                        "pause" => st.quarry.pause("Paused manually"),
                         "resume" => st.quarry.resume(),
-                        "stop" => st.quarry.stop(),
+                        "stop" => {
+                            core.team.leave("quarry", bot_id);
+                            st.quarry.stop();
+                        }
                         _ => {
                             let cfg = serde_json::from_value::<QuarryConfig>(body.clone()).unwrap_or_default();
                             let (bx, by, bz, yaw) = (st.pos_x, st.pos_y, st.pos_z, st.yaw);
-                            st.quarry.start(cfg, bx, by, bz, yaw);
+                            let (slot, total) = if cfg.team_mode {
+                                core.team.join("quarry", bot_id)
+                            } else {
+                                core.team.leave("quarry", bot_id);
+                                (0, 1)
+                            };
+                            st.quarry.start_team(cfg, bx, by, bz, yaw, slot, total);
                         }
                     }
                 }
                 "autolava/start" => {
                     let cfg = serde_json::from_value::<AutoLavaConfig>(body.clone()).ok();
-                    bot.state.lock().unwrap().autolava.start(cfg);
+                    let mut st = bot.state.lock().unwrap();
+                    let tm = cfg.as_ref().map(|c| c.team_mode).unwrap_or(st.autolava.config.team_mode);
+                    if tm {
+                        core.team.join("autolava", bot_id);
+                    } else {
+                        core.team.leave("autolava", bot_id);
+                    }
+                    st.autolava.start(cfg);
                 }
                 "autolava/stop" => {
+                    core.team.leave("autolava", bot_id);
                     bot.state.lock().unwrap().autolava.stop();
                 }
                 "autolava/config" => {
@@ -949,14 +1027,45 @@ pub fn dispatch(core: &IsancCore, method: &str, raw_path: &str, body_str: &str) 
                 "schematic/origin" => {
                     let mut st = bot.state.lock().unwrap();
                     let x = body.get("x").and_then(|v| v.as_i64()).unwrap_or(st.pos_x.floor() as i64) as i32;
-                    let y = body.get("y").and_then(|v| v.as_i64()).unwrap_or(st.pos_y.floor() as i64) as i32;
+                    let y = body.get("y").and_then(|v| v.as_i64()).unwrap_or((st.pos_y - 1.62).floor() as i64) as i32;
                     let z = body.get("z").and_then(|v| v.as_i64()).unwrap_or(st.pos_z.floor() as i64) as i32;
                     let anc = body.get("cornerAnchor").and_then(|v| v.as_str()).map(String::from);
                     st.schematic.set_origin(x, y, z, anc);
                 }
-                "schematic/start" => bot.state.lock().unwrap().schematic.start(),
+                "schematic/config" => {
+                    if let Ok(cfg) = serde_json::from_value::<EasyPlaceConfig>(body.clone()) {
+                        bot.state.lock().unwrap().schematic.update_config(cfg);
+                    }
+                }
+                "schematic/chest" => {
+                    let act = body.get("action").and_then(|v| v.as_str()).unwrap_or("add");
+                    let mut st = bot.state.lock().unwrap();
+                    if act == "clear" {
+                        st.schematic.clear_supply_chests();
+                    } else {
+                        let x = body.get("x").and_then(|v| v.as_i64()).unwrap_or(st.pos_x.floor() as i64) as i32;
+                        let y = body.get("y").and_then(|v| v.as_i64()).unwrap_or((st.pos_y - 1.62).floor() as i64) as i32;
+                        let z = body.get("z").and_then(|v| v.as_i64()).unwrap_or(st.pos_z.floor() as i64) as i32;
+                        st.schematic.add_supply_chest(x, y, z);
+                    }
+                }
+                "schematic/start" => {
+                    let mut st = bot.state.lock().unwrap();
+                    if let Some(tm) = body.get("teamMode").and_then(|v| v.as_bool()) {
+                        st.schematic.easyplace.team_mode = tm;
+                    }
+                    if st.schematic.easyplace.team_mode {
+                        core.team.join("autobuild", bot_id);
+                    } else {
+                        core.team.leave("autobuild", bot_id);
+                    }
+                    st.schematic.start();
+                }
                 "schematic/pause" => bot.state.lock().unwrap().schematic.pause(),
-                "schematic/stop" => bot.state.lock().unwrap().schematic.stop(),
+                "schematic/stop" => {
+                    core.team.leave("autobuild", bot_id);
+                    bot.state.lock().unwrap().schematic.stop();
+                }
                 "schematic/scan" | "schematic/materials" => {
                     let mats = bot.state.lock().unwrap().schematic.material_summary();
                     return ok_json(json!({ "ok": true, "materials": mats }));

@@ -1,3 +1,4 @@
+use crate::features::team::TeamCoordinator;
 use crate::world::WorldTracker;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -5,14 +6,16 @@ use std::collections::HashSet;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AutoLavaConfig {
-    #[serde(default = "def_markup")]
+    #[serde(default = "def_markup", alias = "priceMarkupPct")]
     pub order_price_markup_pct: f64,
     #[serde(default = "def_tax")]
     pub order_tax_pct: f64,
-    #[serde(default = "def_search_r")]
+    #[serde(default = "def_search_r", alias = "scanRadius")]
     pub lava_search_radius: i32,
     #[serde(default = "def_profit_share")]
     pub profit_pay_pct: f64,
+    #[serde(default = "def_true", alias = "enableAutoBridge")]
+    pub auto_bridge: bool,
     #[serde(default = "def_true")]
     pub auto_buy_dirt: bool,
     #[serde(default = "def_true")]
@@ -23,32 +26,21 @@ pub struct AutoLavaConfig {
     pub min_food_count: i32,
     #[serde(default = "def_min_dirt")]
     pub min_bridge_blocks: i32,
+    #[serde(default = "def_rtp_cmd")]
+    pub rtp_command: String,
+    #[serde(default)]
+    pub team_mode: bool,
 }
 
-fn def_markup() -> f64 {
-    5.0
-}
-fn def_tax() -> f64 {
-    2.0
-}
-fn def_search_r() -> i32 {
-    96
-}
-fn def_profit_share() -> f64 {
-    50.0
-}
-fn def_true() -> bool {
-    true
-}
-fn def_food_item() -> String {
-    "golden_carrot".into()
-}
-fn def_min_food() -> i32 {
-    16
-}
-fn def_min_dirt() -> i32 {
-    32
-}
+fn def_markup() -> f64 { 5.0 }
+fn def_tax() -> f64 { 2.0 }
+fn def_search_r() -> i32 { 96 }
+fn def_profit_share() -> f64 { 50.0 }
+fn def_true() -> bool { true }
+fn def_food_item() -> String { "golden_carrot".into() }
+fn def_min_food() -> i32 { 16 }
+fn def_min_dirt() -> i32 { 32 }
+fn def_rtp_cmd() -> String { "/rtp nether".into() }
 
 impl Default for AutoLavaConfig {
     fn default() -> Self {
@@ -57,11 +49,14 @@ impl Default for AutoLavaConfig {
             order_tax_pct: 2.0,
             lava_search_radius: 96,
             profit_pay_pct: 50.0,
+            auto_bridge: true,
             auto_buy_dirt: true,
             auto_buy_food: true,
             food_item: "golden_carrot".into(),
             min_food_count: 16,
             min_bridge_blocks: 32,
+            rtp_command: "/rtp nether".into(),
+            team_mode: false,
         }
     }
 }
@@ -103,6 +98,9 @@ pub struct AutoLavaSnapshot {
     pub running: bool,
     pub state: String,
     pub status_text: String,
+    pub team_mode: bool,
+    pub team_slot: usize,
+    pub team_total: usize,
     pub stats: AutoLavaStats,
     pub inventory: AutoLavaInvSnap,
 }
@@ -128,7 +126,10 @@ pub struct AutoLavaEngine {
     pub skipped_sources: HashSet<(i32, i32, i32)>,
     pub last_action_ms: i64,
     pub last_rtp_ms: i64,
+    pub last_sell_trigger_ms: i64,
     pub cycle_start_balance: i64,
+    pub team_slot: usize,
+    pub team_total: usize,
 }
 
 impl Default for AutoLavaEngine {
@@ -149,7 +150,10 @@ impl AutoLavaEngine {
             skipped_sources: HashSet::new(),
             last_action_ms: 0,
             last_rtp_ms: 0,
+            last_sell_trigger_ms: 0,
             cycle_start_balance: 0,
+            team_slot: 0,
+            team_total: 1,
         }
     }
 
@@ -159,8 +163,9 @@ impl AutoLavaEngine {
         }
         self.running = true;
         self.state = "check_balance".into();
-        self.status_text = "Memulai siklus Auto Lava (/bal)...".into();
+        self.status_text = "Starting Auto-Lava cycle (/bal)...".into();
         self.skipped_sources.clear();
+        self.last_sell_trigger_ms = 0;
     }
 
     pub fn stop(&mut self) {
@@ -184,7 +189,7 @@ impl AutoLavaEngine {
         self.stats.delivered_count += count;
         if self.running && self.state == "wait_delivery" {
             self.status_text = format!(
-                "Order terisi {}/{}",
+                "Order filled {}/{}",
                 self.stats.delivered_count,
                 self.stats.ordered_amount.max(1)
             );
@@ -192,29 +197,47 @@ impl AutoLavaEngine {
     }
 
     /// Strict lava source finder — ONLY returns blocks where `is_lava_source(x,y,z)` is true
-    /// (liquid_depth == 0), NEVER flowing lava! Prefers lava sea clusters over isolated 1-block pools.
+    /// (liquid_depth == 0), NEVER flowing lava! Uses accurate `feet_y = bot_y - 1.62`,
+    /// respects Team Mode angular sectors & shared claims so teammates spread across the lava sea!
     pub fn find_nearest_lava_source(
         &self,
         world: &WorldTracker,
         bot_x: f64,
         bot_y: f64,
         bot_z: f64,
+        bot_id: &str,
+        team: Option<&TeamCoordinator>,
     ) -> Option<(i32, i32, i32)> {
+        let feet_y = bot_y - 1.62;
         let bx = bot_x.floor() as i32;
-        let by = bot_y.floor() as i32;
+        let by = feet_y.floor() as i32;
         let bz = bot_z.floor() as i32;
         let radius = self.config.lava_search_radius.clamp(16, 128);
 
-        // Pass 1: Reachable nearby source (radius 5) for instant scoop
+        let (pref_x, pref_z) = if self.config.team_mode && self.team_total > 1 {
+            let angle = (self.team_slot as f64 / self.team_total as f64) * std::f64::consts::TAU;
+            (angle.cos(), angle.sin())
+        } else {
+            (0.0, 0.0)
+        };
+
+        // Pass 1: Reachable nearby source (radius 4) for instant scoop
         let mut best_near: Option<((i32, i32, i32), f64)> = None;
         for dy in -3..=2 {
-            for dz in -5..=5 {
-                for dx in -5..=5 {
+            for dz in -4..=4 {
+                for dx in -4..=4 {
                     let x = bx + dx;
                     let y = by + dy;
                     let z = bz + dz;
                     if self.skipped_sources.contains(&(x, y, z)) {
                         continue;
+                    }
+                    if self.config.team_mode {
+                        if let Some(tc) = team {
+                            if tc.is_claimed_by_other("autolava", bot_id, (x, y, z)) {
+                                continue;
+                            }
+                        }
                     }
                     if !world.is_lava_source(x, y, z) {
                         continue;
@@ -227,9 +250,9 @@ impl AutoLavaEngine {
                         continue;
                     }
                     let d2 = ((x as f64 + 0.5 - bot_x).powi(2))
-                        + ((y as f64 + 0.5 - (bot_y + 1.2)).powi(2))
+                        + ((y as f64 + 0.85 - bot_y).powi(2))
                         + ((z as f64 + 0.5 - bot_z).powi(2));
-                    if d2 <= 22.0 && best_near.map(|(_, bd)| d2 < bd).unwrap_or(true) {
+                    if d2 <= 19.36 && best_near.map(|(_, bd)| d2 < bd).unwrap_or(true) {
                         best_near = Some(((x, y, z), d2));
                     }
                 }
@@ -242,7 +265,7 @@ impl AutoLavaEngine {
         // Pass 2: Wide lava sea scan across loaded chunks (step 2 for speed)
         let mut best_sea: Option<((i32, i32, i32), f64)> = None;
         let min_y = (by - 28).max(4);
-        let max_y = (by + 12).min(110);
+        let max_y = (by + 12).min(115);
         let mut dz = -radius;
         while dz <= radius {
             let mut dx = -radius;
@@ -253,8 +276,14 @@ impl AutoLavaEngine {
                     if self.skipped_sources.contains(&(x, y, z)) {
                         continue;
                     }
+                    if self.config.team_mode {
+                        if let Some(tc) = team {
+                            if tc.is_claimed_by_other("autolava", bot_id, (x, y, z)) {
+                                continue;
+                            }
+                        }
+                    }
                     if world.is_lava_source(x, y, z) && !world.is_solid(x, y + 1, z) {
-                        // Prefer sea (at least 2 adjacent lava sources)
                         let sea_bonus = [
                             world.is_lava_source(x + 1, y, z),
                             world.is_lava_source(x - 1, y, z),
@@ -264,11 +293,16 @@ impl AutoLavaEngine {
                         .iter()
                         .filter(|&&b| b)
                         .count();
-                        let dist = ((dx * dx + dz * dz) as f64).sqrt()
-                            + ((y - by).abs() as f64 * 1.8)
-                            - (sea_bonus as f64 * 6.0);
-                        if best_sea.map(|(_, bd)| dist < bd).unwrap_or(true) {
-                            best_sea = Some(((x, y, z), dist));
+                        let hdist = ((dx * dx + dz * dz) as f64).sqrt().max(1.0);
+                        let sector_bonus = if self.config.team_mode && self.team_total > 1 {
+                            let dot = (dx as f64 / hdist) * pref_x + (dz as f64 / hdist) * pref_z;
+                            dot * 18.0
+                        } else {
+                            0.0
+                        };
+                        let score = hdist + ((y - by).abs() as f64 * 1.6) - (sea_bonus as f64 * 6.0) - sector_bonus;
+                        if best_sea.map(|(_, bd)| score < bd).unwrap_or(true) {
+                            best_sea = Some(((x, y, z), score));
                         }
                         break;
                     }
@@ -280,89 +314,127 @@ impl AutoLavaEngine {
         best_sea.map(|(p, _)| p)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn tick(
         &mut self,
         now_ms: i64,
+        bot_id: &str,
         world: &WorldTracker,
         bot_x: f64,
         bot_y: f64,
         bot_z: f64,
         inv_snap: AutoLavaInvSnap,
+        sell_in_progress: bool,
+        team: Option<&TeamCoordinator>,
     ) -> AutoLavaStep {
         self.inv = inv_snap;
         if !self.running {
             return AutoLavaStep::Idle;
         }
-        if now_ms - self.last_action_ms < 220 {
+        if self.config.team_mode {
+            if let Some(tc) = team {
+                let (s, t) = tc.slot_of("autolava", bot_id);
+                self.team_slot = s;
+                self.team_total = t.max(1);
+            }
+        } else {
+            self.team_slot = 0;
+            self.team_total = 1;
+        }
+
+        if sell_in_progress {
+            self.state = "sell_lava".into();
+            self.status_text = format!("Selling {} lava buckets...", self.inv.lava_buckets);
+            return AutoLavaStep::Idle;
+        }
+        if now_ms - self.last_action_ms < 260 {
             return AutoLavaStep::Idle;
         }
         self.last_action_ms = now_ms;
 
-        // If inventory full of lava buckets or no empty buckets + have lava -> sell!
+        // If inventory full of lava buckets or no empty buckets + have lava -> sell ONCE cleanly!
         if (self.inv.free_slots == 0 && self.inv.lava_buckets > 0)
-            || (self.inv.empty_buckets == 0 && self.inv.lava_buckets >= 10)
+            || (self.inv.empty_buckets == 0 && self.inv.lava_buckets >= 6)
         {
-            self.state = "sell_lava".into();
-            self.status_text = format!("Menjual {} lava bucket (/sell)...", self.inv.lava_buckets);
-            return AutoLavaStep::SellAll;
+            if now_ms - self.last_sell_trigger_ms >= 3500 {
+                self.last_sell_trigger_ms = now_ms;
+                self.state = "sell_lava".into();
+                self.stats.lava_sold += self.inv.lava_buckets;
+                self.status_text = format!("Selling {} lava buckets (/sell)...", self.inv.lava_buckets);
+                return AutoLavaStep::SellAll;
+            }
+            return AutoLavaStep::Idle;
         }
 
         // Need empty buckets?
         if self.inv.empty_buckets == 0 {
             if self.state == "check_balance" {
                 self.state = "check_market_order".into();
-                self.status_text = "Cek saldo /bal untuk order bucket...".into();
+                self.status_text = "Checking /bal for bucket order...".into();
                 return AutoLavaStep::SendCommand("/bal".into());
             }
             if self.state == "check_market_order" {
                 self.state = "wait_delivery".into();
-                self.status_text = "Cek harga market /order buckets (+5%)...".into();
+                self.status_text = "Checking /order buckets...".into();
                 return AutoLavaStep::SendCommand("/order buckets".into());
             }
-            self.status_text = "Waiting for buckets from /order".into();
+            self.status_text = "Waiting for empty buckets".into();
             return AutoLavaStep::Idle;
         }
 
         // We have empty buckets -> find lava source (NEVER flowing lava!)
-        if let Some((lx, ly, lz)) = self.find_nearest_lava_source(world, bot_x, bot_y, bot_z) {
+        if let Some((lx, ly, lz)) = self.find_nearest_lava_source(world, bot_x, bot_y, bot_z, bot_id, team) {
             let d = ((lx as f64 + 0.5 - bot_x).powi(2)
-                + (ly as f64 + 0.5 - (bot_y + 1.2)).powi(2)
+                + (ly as f64 + 0.85 - bot_y).powi(2)
                 + (lz as f64 + 0.5 - bot_z).powi(2))
             .sqrt();
-            if d <= 4.3 {
+            if d <= 4.35 {
+                if self.config.team_mode {
+                    if let Some(tc) = team {
+                        tc.claim_block("autolava", bot_id, (lx, ly, lz), 4000);
+                    }
+                }
                 self.state = "scoop_lava".into();
-                self.status_text = format!("Mengambil lava source ({}, {}, {})", lx, ly, lz);
+                self.status_text = format!("Scooping lava source ({}, {}, {})", lx, ly, lz);
                 self.stats.lava_scooped += 1;
                 return AutoLavaStep::ScoopSource(lx, ly, lz);
             }
 
-            // Walk / bridge safely toward lava sea edge (stay 2 blocks back from lava)
+            // Walk / bridge safely toward lava sea edge using FEET Y (NOT eye Y!)
+            let feet_y = (bot_y - 1.62 + 0.05).floor() as i32;
             let dx = (lx as f64 + 0.5 - bot_x).signum() as i32;
             let dz = (lz as f64 + 0.5 - bot_z).signum() as i32;
             let nx = bot_x.floor() as i32 + dx;
-            let ny = bot_y.floor() as i32;
             let nz = bot_z.floor() as i32 + dz;
 
-            if !world.is_solid(nx, ny - 1, nz) && self.inv.bridge_blocks > 0 {
+            if self.config.auto_bridge && !world.is_solid(nx, feet_y - 1, nz) && self.inv.bridge_blocks > 0 {
                 self.state = "bridge_to_lava".into();
-                self.status_text = format!("Bridging menuju laut lava ({}, {}, {})", lx, ly, lz);
+                self.status_text = format!("Bridging to lava sea ({}, {}, {})", lx, ly, lz);
                 self.stats.blocks_bridged += 1;
-                return AutoLavaStep::BridgeAt(nx, ny - 1, nz);
+                return AutoLavaStep::BridgeAt(nx, feet_y - 1, nz);
             }
 
+            // Stop 2 blocks back from the lava block itself so bot never steps into lava!
+            let stand_x = (lx as f64 + 0.5) - (dx as f64) * 2.0;
+            let stand_z = (lz as f64 + 0.5) - (dz as f64) * 2.0;
             self.state = "find_lava_sea".into();
-            self.status_text = format!("Menuju sumber lava ({}, {}, {}) jarak {:.1}m", lx, ly, lz, d);
-            return AutoLavaStep::WalkTo(nx as f64 + 0.5, ny as f64, nz as f64 + 0.5);
+            self.status_text = format!("Moving to lava source ({},{},{}) {:.1}m", lx, ly, lz, d);
+            return AutoLavaStep::WalkTo(stand_x, feet_y as f64, stand_z);
         }
 
-        // No lava source found in loaded radius -> /rtp nether (cooldown 8s)
+        // No lava source found in loaded radius -> RTP command (cooldown 8s)
         if now_ms - self.last_rtp_ms >= 8000 {
             self.last_rtp_ms = now_ms;
             self.stats.rtp_count += 1;
             self.skipped_sources.clear();
             self.state = "rtp_nether".into();
-            self.status_text = format!("Mencari laut lava baru (/rtp nether #{})...", self.stats.rtp_count);
-            return AutoLavaStep::SendCommand("/rtp nether".into());
+            let rtp = if self.config.rtp_command.trim().is_empty() {
+                "/rtp nether".to_string()
+            } else {
+                self.config.rtp_command.clone()
+            };
+            self.status_text = format!("Searching new lava sea ({} #{})...", rtp, self.stats.rtp_count);
+            return AutoLavaStep::SendCommand(rtp);
         }
 
         AutoLavaStep::Idle
@@ -373,6 +445,9 @@ impl AutoLavaEngine {
             running: self.running,
             state: self.state.clone(),
             status_text: self.status_text.clone(),
+            team_mode: self.config.team_mode,
+            team_slot: self.team_slot,
+            team_total: self.team_total.max(1),
             stats: self.stats.clone(),
             inventory: self.inv.clone(),
         }

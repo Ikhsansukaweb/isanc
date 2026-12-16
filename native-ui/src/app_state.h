@@ -104,14 +104,33 @@ struct BotAutomation {
 struct SchematicInfo {
     std::string fileName;
     std::string state = "idle";
+    std::string statusText;
     int totalBlocks = 0;
     int builtBlocks = 0;
+    int wrongBlocks = 0;
+    int currentLayerY = 0;
+    int totalLayers = 0;
     int rotation = 0;
     int width = 0, height = 0, length = 0;
     bool hasOrigin = false;
     int originX = 0, originY = 0, originZ = 0;
     std::string cornerAnchor = "nw";
     int chestCount = 0;
+    int teamSlot = 0;
+    int teamTotal = 1;
+    std::string missingMaterial;
+    // EasyPlace V2 config mirrored from server
+    std::string epMode = "verified";
+    bool epAutoSelect = true;
+    bool epTakeFromInv = true;
+    bool epAutoSwapBack = true;
+    int epReturnSlot = 0;
+    bool epBlockWrongFacing = true;
+    bool epClearWrong = true;
+    bool epLayerByLayer = true;
+    bool epTeamMode = false;
+    float epMaxReach = 4.35f;
+    int epPlaceDelayMs = 210;
 };
 
 struct QuarryInfo {
@@ -130,6 +149,9 @@ struct QuarryInfo {
     int tunnelStep = 0;
     int tunnelLength = 0;
     bool hasArea = false;
+    bool teamMode = false;
+    int teamSlot = 0;
+    int teamTotal = 1;
     int durCurrent = 0, durMax = 0, durPct = 0;
 };
 
@@ -137,6 +159,9 @@ struct AutoLavaInfo {
     bool running = false;
     std::string state = "idle";
     std::string statusText = "Idle";
+    bool teamMode = false;
+    int teamSlot = 0;
+    int teamTotal = 1;
     int64_t balance = 0;
     int64_t lastMarketBucketPrice = 0;
     int64_t orderPrice = 0;
@@ -224,12 +249,15 @@ struct BotSnapshot {
     float yaw = 0, pitch = 0;
     bool onGround = true;
     bool sneaking = false;
+    bool sprinting = false;
+    bool sprintEnabled = true;
     double health = 20.0;
     double food = 20.0;
 
     bool autoEat = true;
     bool afk = false;
     bool autoSell = false;
+    std::string autoSellMode = "container";
     bool autoPay = false;
     std::string autoPayTarget;
     bool autoReconnect = true;
@@ -420,6 +448,22 @@ struct AppConfigData {
     int maxBotsPerProxy = 2;
     int renderDistanceTarget = 96;
     std::string discordWebhookUrl;
+    // Extended responsive UI, audio, physics & automation settings
+    float uiScale = 1.0f;
+    bool enableAnimations = true;
+    bool enableIntroAnim = true;
+    bool sfxEnabled = true;
+    float sfxVolume = 0.55f;
+    bool defaultSprint = true;
+    float rotSpeedDeg = 36.0f;
+    float combatReach = 3.0f;
+    float blockReach = 4.5f;
+    int silenceTimeoutSec = 18;
+    std::string transportPref = "auto";
+    bool teamModeDefault = false;
+    std::string easyplaceMode = "verified";
+    std::string autoSellModeDefault = "container";
+    bool autoPacketBatch = true;
 };
 
 struct BackendSnapshot {
@@ -505,17 +549,29 @@ struct UiState {
 
     // Automation edit buffers
     BotAutomation auto_edit;
+    int auto_sell_mode_idx = 0; // 0:container (/sell GUI), 1:sell_axe (Crouch+LookUp+HoldBreak+OffhandEat)
     char cmd_sched_buf[128] = "/bal";
     char auto_drop_buf[512] = "cobblestone,cobbled_deepslate,dirt,gravel,andesite,diorite,granite,tuff,netherrack,rotten_flesh,bone,arrow";
     int antiafk_mode_idx = 0; // 0:strafe_jump, 1:look_spin, 2:pulse_only
 
-    // Schematic & Quarry inputs
+    // Auto-Builder (EasyPlace Verified) & Quarry inputs
     int schem_file_idx = 0;
     int schem_orig_x = 0, schem_orig_y = -50, schem_orig_z = 0;
     int schem_anchor_idx = 0;
     int schem_rot_idx = 0;
     char schem_chest_bulk[1024] = "";
-    int quarry_mode = 0; // 0:Tunnel 3x2 (Cave), 1:Area Box
+    int ep_mode_idx = 0; // 0:verified, 1:strict, 2:fast
+    bool ep_auto_select = true;
+    bool ep_take_inv = true;
+    bool ep_swap_back = true;
+    int ep_return_slot = 0;
+    bool ep_block_wrong = true;
+    bool ep_clear_wrong = true;
+    bool ep_layer_by_layer = true;
+    bool ep_team_mode = false;
+    float ep_max_reach = 4.35f;
+    int ep_delay_ms = 210;
+    int quarry_mode = 0; // 0:Tunnel 3x3x1, 1:Area Box
     int quarry_tunnel_dir = 0; // 0:Facing, 1:North, 2:South, 3:East, 4:West
     int quarry_tunnel_length = 32;
     int quarry_tunnel_width = 3;
@@ -523,6 +579,7 @@ struct UiState {
     bool quarry_shard_pickaxe = true;
     bool quarry_bridge_holes = true;
     bool quarry_stop_lava = true;
+    bool quarry_team_mode = false;
     int quarry_x1 = 0, quarry_y1 = -50, quarry_z1 = 0;
     int quarry_x2 = 0, quarry_y2 = -40, quarry_z2 = 0;
 
@@ -540,6 +597,7 @@ struct UiState {
     int autolava_max_food_price = 120000;
     bool autolava_pay_half_profit = true;
     int autolava_profit_pay_pct = 50;
+    bool autolava_team_mode = false;
     char autolava_rtp_cmd[64] = "/rtp nether";
 
     // Profile tab edit buffers
@@ -595,13 +653,15 @@ struct UiState {
     char console_search[64] = "";
     bool console_paused = false;
 
-    // Executor
+    // Executor (Rhai User Scripting API)
     char script_code[32768] = "";
-    char script_name[64] = "cobble_afk_guard.js";
+    char script_name[64] = "auto_patrol.rhai";
     char script_new_name[64] = "";
     char script_filter[64] = "";
     int script_target_bot = 0;
     bool script_loaded_once = false;
+    bool show_script_api_docs = true;
+    int script_template_idx = 0;
 
     // Proxy page
     char proxy_input[256] = "";
@@ -614,6 +674,8 @@ struct UiState {
     AppConfigData app_cfg_edit;
     bool app_cfg_synced = false;
     bool theme_dirty = false;
+    bool replay_intro_requested = false;
+    int settings_subtab = 0; // 0:Display & Audio, 1:Physics & Anti-Flag, 2:Automation & Team, 3:Network & Alerts
     float custom_accent_rgb[3] = { 0.024f, 0.714f, 0.831f };
     char discord_url_buf[256] = "";
     bool coords_hidden_runtime = true;

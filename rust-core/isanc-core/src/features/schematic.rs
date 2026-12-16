@@ -1,11 +1,13 @@
+use crate::features::team::TeamCoordinator;
+use crate::world::WorldTracker;
 use flate2::read::GzDecoder;
-use serde::Serialize;
-use std::collections::HashMap;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::Path;
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SchematicOrigin {
     pub x: i32,
@@ -18,15 +20,83 @@ pub struct SchematicOrigin {
 pub struct SchematicStats {
     pub total_blocks: i32,
     pub built_blocks: i32,
+    pub remaining_blocks: i32,
+    pub wrong_blocks: i32,
+    pub current_layer_y: i32,
+    pub total_layers: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EasyPlaceConfig {
+    /// "verified" (default, best SeaTech EasyPlace V2 verified orientation + support + confirm),
+    /// "strict" (extra conservative anti-flag), or "fast" (higher cadence, still verified).
+    #[serde(default = "def_ep_mode")]
+    pub mode: String,
+    #[serde(default = "def_true")]
+    pub auto_select_material: bool,
+    #[serde(default = "def_true")]
+    pub take_from_inventory: bool,
+    #[serde(default = "def_true")]
+    pub auto_swap_back: bool,
+    #[serde(default)]
+    pub return_hotbar_slot: u8,
+    #[serde(default = "def_true")]
+    pub block_wrong_facing: bool,
+    #[serde(default = "def_true")]
+    pub clear_wrong_blocks: bool,
+    #[serde(default = "def_true")]
+    pub layer_by_layer: bool,
+    #[serde(default)]
+    pub team_mode: bool,
+    #[serde(default = "def_reach")]
+    pub max_reach: f32,
+    #[serde(default = "def_delay")]
+    pub place_delay_ms: i32,
+    #[serde(default = "def_rot_margin")]
+    pub rotation_margin: f32,
+}
+
+fn def_ep_mode() -> String { "verified".into() }
+fn def_true() -> bool { true }
+fn def_reach() -> f32 { 4.35 }
+fn def_delay() -> i32 { 210 }
+fn def_rot_margin() -> f32 { 2.5 }
+
+impl Default for EasyPlaceConfig {
+    fn default() -> Self {
+        Self {
+            mode: def_ep_mode(),
+            auto_select_material: true,
+            take_from_inventory: true,
+            auto_swap_back: true,
+            return_hotbar_slot: 0,
+            block_wrong_facing: true,
+            clear_wrong_blocks: true,
+            layer_by_layer: true,
+            team_mode: false,
+            max_reach: 4.35,
+            place_delay_ms: 210,
+            rotation_margin: 2.5,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SchematicSnapshot {
     pub file_name: String,
-    pub state: String, // "idle" | "ready" | "building" | "paused" | "done"
+    pub state: String, // "idle" | "ready" | "building" | "paused" | "restocking" | "done"
+    pub status_text: String,
     pub rotation: i32,
     pub corner_anchor: String,
+    pub width: i32,
+    pub height: i32,
+    pub length: i32,
+    pub easyplace: EasyPlaceConfig,
+    pub team_slot: usize,
+    pub team_total: usize,
+    pub missing_material: String,
     pub stats: SchematicStats,
     pub origin: Option<SchematicOrigin>,
     pub supply_chests: Vec<SchematicOrigin>,
@@ -38,26 +108,79 @@ pub struct SchematicBlock {
     pub y: i32,
     pub z: i32,
     pub name: String,
+    /// Full Java/Bedrock state properties (`facing`, `half`, `axis`, `type`, `open`, etc.)
+    pub props: HashMap<String, String>,
+}
+
+/// Output of SeaTech EasyPlace V2 `StateSolver` adapted for Minecraft Bedrock 1.26.60 + GeyserMC.
+#[derive(Debug, Clone)]
+pub struct SolvedPlacement {
+    pub target_pos: [i32; 3],
+    pub ref_pos: [i32; 3],
+    pub face: u8,
+    pub click_pos: [f32; 3],
+    pub aim_yaw: f32,
+    pub aim_pitch: f32,
+    pub need_sneak: bool,
+    pub block_name: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum AutoBuildAction {
+    Idle,
+    WalkTo(f64, f64, f64),
+    BreakWrong([i32; 3]),
+    PlaceVerified(SolvedPlacement),
+    RestockAtChest([i32; 3], String),
+    WaitMaterial(String),
+    Done,
+}
+
+#[derive(Debug, Clone)]
+struct PendingVerify {
+    pos: [i32; 3],
+    expected_name: String,
+    placed_at_ms: i64,
 }
 
 #[derive(Default)]
 pub struct SchematicEngine {
     pub file_name: String,
     pub state: String,
+    pub status_text: String,
     pub rotation: i32,
     pub corner_anchor: String,
     pub origin: Option<SchematicOrigin>,
     pub supply_chests: Vec<SchematicOrigin>,
     pub blocks: Vec<SchematicBlock>,
-    pub cursor: usize,
     pub size: (i32, i32, i32),
+    pub easyplace: EasyPlaceConfig,
+    pub missing_material: String,
+    pub team_slot: usize,
+    pub team_total: usize,
+
+    // Runtime verified-placement bookkeeping
+    built_count: i32,
+    wrong_count: i32,
+    current_layer_y: i32,
+    total_layers: i32,
+    min_y_rel: i32,
+    max_y_rel: i32,
+    retry_counts: HashMap<[i32; 3], u8>,
+    skipped_until: HashMap<[i32; 3], i64>,
+    pending_verify: Option<PendingVerify>,
+    last_action_ms: i64,
+    last_claimed_pos: Option<(i32, i32, i32)>,
 }
 
 impl SchematicEngine {
     pub fn new() -> Self {
         Self {
             state: "idle".into(),
+            status_text: "No schematic loaded".into(),
             corner_anchor: "nw".into(),
+            easyplace: EasyPlaceConfig::default(),
+            team_total: 1,
             ..Default::default()
         }
     }
@@ -70,7 +193,6 @@ impl SchematicEngine {
         let full = schematics_dir.join(safe_name);
         let raw = fs::read(&full).map_err(|e| format!("Read {}: {}", full.display(), e))?;
 
-        // Decompress if Gzipped (magic 1f 8b)
         let bytes = if raw.len() >= 2 && raw[0] == 0x1F && raw[1] == 0x8B {
             let mut dec = GzDecoder::new(&raw[..]);
             let mut out = Vec::new();
@@ -81,17 +203,42 @@ impl SchematicEngine {
             raw
         };
 
-        let parsed = parse_schematic_nbt(&bytes)?;
+        let mut parsed = parse_schematic_nbt(&bytes)?;
+        // Sort bottom-up (Y ascending), then spatial serpentine so layer-by-layer traversal is smooth
+        parsed.blocks.sort_by_key(|b| (b.y, b.z, b.x));
+        self.min_y_rel = parsed.blocks.iter().map(|b| b.y).min().unwrap_or(0);
+        self.max_y_rel = parsed.blocks.iter().map(|b| b.y).max().unwrap_or(0);
+        self.total_layers = if parsed.blocks.is_empty() {
+            0
+        } else {
+            (self.max_y_rel - self.min_y_rel + 1).max(1)
+        };
         self.file_name = safe_name.to_string();
         self.size = parsed.size;
         self.blocks = parsed.blocks;
-        self.cursor = 0;
+        self.built_count = 0;
+        self.wrong_count = 0;
+        self.current_layer_y = self.min_y_rel;
+        self.retry_counts.clear();
+        self.skipped_until.clear();
+        self.pending_verify = None;
+        self.missing_material.clear();
         self.state = "ready".into();
+        self.status_text = format!(
+            "Loaded {} ({} blocks, {}x{}x{})",
+            self.file_name,
+            self.blocks.len(),
+            self.size.0,
+            self.size.1,
+            self.size.2
+        );
         Ok(self.blocks.len())
     }
 
     pub fn set_rotation(&mut self, rot: i32) {
         self.rotation = ((rot % 360) + 360) % 360;
+        self.retry_counts.clear();
+        self.skipped_until.clear();
     }
 
     pub fn set_origin(&mut self, x: i32, y: i32, z: i32, anchor: Option<String>) {
@@ -99,6 +246,28 @@ impl SchematicEngine {
         if let Some(a) = anchor {
             self.corner_anchor = a;
         }
+        self.retry_counts.clear();
+        self.skipped_until.clear();
+        self.status_text = format!("Origin set ({}, {}, {})", x, y, z);
+    }
+
+    pub fn add_supply_chest(&mut self, x: i32, y: i32, z: i32) {
+        if !self.supply_chests.iter().any(|c| c.x == x && c.y == y && c.z == z) {
+            self.supply_chests.push(SchematicOrigin { x, y, z });
+        }
+    }
+
+    pub fn clear_supply_chests(&mut self) {
+        self.supply_chests.clear();
+    }
+
+    pub fn update_config(&mut self, cfg: EasyPlaceConfig) {
+        self.easyplace = cfg;
+    }
+
+    pub fn cancel_pending_verify(&mut self) {
+        self.pending_verify = None;
+        self.last_action_ms = 0;
     }
 
     pub fn material_summary(&self) -> HashMap<String, usize> {
@@ -110,14 +279,22 @@ impl SchematicEngine {
     }
 
     pub fn start(&mut self) {
-        if !self.blocks.is_empty() {
+        if !self.blocks.is_empty() && self.origin.is_some() {
             self.state = "building".into();
+            self.retry_counts.clear();
+            self.skipped_until.clear();
+            self.pending_verify = None;
+            self.missing_material.clear();
+            self.status_text = format!("EasyPlace [{}] active", self.easyplace.mode);
+        } else if self.origin.is_none() {
+            self.status_text = "Set build origin first!".into();
         }
     }
 
     pub fn pause(&mut self) {
-        if self.state == "building" {
+        if self.state == "building" || self.state == "restocking" {
             self.state = "paused".into();
+            self.status_text = "Paused".into();
         }
     }
 
@@ -127,38 +304,351 @@ impl SchematicEngine {
         } else {
             "ready".into()
         };
-        self.cursor = 0;
+        self.pending_verify = None;
+        self.missing_material.clear();
+        self.last_claimed_pos = None;
+        self.status_text = "Stopped".into();
     }
 
-    pub fn next_world_block(&mut self) -> Option<(i32, i32, i32, String)> {
-        if self.state != "building" {
-            return None;
-        }
+    /// Transform a schematic-local block `(x, y, z)` + directional properties into world space.
+    pub fn to_world_coords(&self, b: &SchematicBlock) -> Option<(i32, i32, i32)> {
         let org = self.origin.as_ref()?;
-        if self.cursor >= self.blocks.len() {
-            self.state = "done".into();
-            return None;
-        }
-        let b = &self.blocks[self.cursor];
-        self.cursor += 1;
         let (rx, rz) = match self.rotation {
             90 => (-b.z, b.x),
             180 => (-b.x, -b.z),
             270 => (b.z, -b.x),
             _ => (b.x, b.z),
         };
-        Some((org.x + rx, org.y + b.y, org.z + rz, b.name.clone()))
+        let (ax, az) = match self.corner_anchor.as_str() {
+            "ne" => (-self.size.0, 0),
+            "sw" => (0, -self.size.2),
+            "se" => (-self.size.0, -self.size.2),
+            _ => (0, 0),
+        };
+        Some((org.x + ax + rx, org.y + b.y, org.z + az + rz))
+    }
+
+    /// Rotate a cardinal direction (`north`/`east`/`south`/`west`) by `self.rotation`.
+    pub fn rotate_facing(&self, facing: &str) -> String {
+        let dirs = ["north", "east", "south", "west"];
+        if let Some(idx) = dirs.iter().position(|&d| d == facing) {
+            let steps = ((self.rotation / 90).rem_euclid(4)) as usize;
+            return dirs[(idx + steps) % 4].to_string();
+        }
+        facing.to_string()
+    }
+
+    pub fn rotate_axis(&self, axis: &str) -> String {
+        if matches!(self.rotation, 90 | 270) {
+            match axis {
+                "x" => "z".into(),
+                "z" => "x".into(),
+                other => other.into(),
+            }
+        } else {
+            axis.into()
+        }
+    }
+
+    /// Core Auto-Builder + SeaTech EasyPlace V2 (Verified Mode) tick!
+    #[allow(clippy::too_many_arguments)]
+    pub fn tick(
+        &mut self,
+        now_ms: i64,
+        bot_id: &str,
+        world: &WorldTracker,
+        bot_x: f64,
+        bot_y: f64,
+        bot_z: f64,
+        available_items: &HashSet<String>,
+        team: Option<&TeamCoordinator>,
+    ) -> AutoBuildAction {
+        if self.state != "building" && self.state != "restocking" {
+            return AutoBuildAction::Idle;
+        }
+        let Some(ref org) = self.origin.clone() else {
+            self.state = "paused".into();
+            self.status_text = "Missing build origin".into();
+            return AutoBuildAction::Idle;
+        };
+
+        // 1) Verify previous placement against live WorldTracker (SeaTech Verified Mode!)
+        if let Some(pv) = self.pending_verify.clone() {
+            let actual = normalize_block_id(world.get_block_name(pv.pos[0], pv.pos[1], pv.pos[2]));
+            if block_matches(&actual, &pv.expected_name) {
+                // Placement confirmed by server!
+                self.pending_verify = None;
+                self.retry_counts.remove(&pv.pos);
+                if let Some(tc) = team {
+                    tc.release_block("autobuild", bot_id, (pv.pos[0], pv.pos[1], pv.pos[2]));
+                }
+            } else if now_ms - pv.placed_at_ms < 520 {
+                // Still awaiting server UPDATE_BLOCK confirmation
+                return AutoBuildAction::Idle;
+            } else {
+                // Server didn't confirm -> retry or temporarily skip
+                self.pending_verify = None;
+                let tries = self.retry_counts.entry(pv.pos).or_insert(0);
+                *tries += 1;
+                if *tries >= 3 {
+                    self.skipped_until.insert(pv.pos, now_ms + 8000);
+                    *tries = 0;
+                }
+                if let Some(tc) = team {
+                    tc.release_block("autobuild", bot_id, (pv.pos[0], pv.pos[1], pv.pos[2]));
+                }
+            }
+        }
+
+        let min_delay = match self.easyplace.mode.as_str() {
+            "strict" => self.easyplace.place_delay_ms.max(260) as i64,
+            "fast" => self.easyplace.place_delay_ms.max(160) as i64,
+            _ => self.easyplace.place_delay_ms.max(200) as i64,
+        };
+        if now_ms - self.last_action_ms < min_delay {
+            return AutoBuildAction::Idle;
+        }
+
+        // Team spatial strip assignment
+        let (slot_idx, slot_total) = if self.easyplace.team_mode {
+            if let Some(tc) = team {
+                tc.slot_of("autobuild", bot_id)
+            } else {
+                (0, 1)
+            }
+        } else {
+            (0, 1)
+        };
+        self.team_slot = slot_idx;
+        self.team_total = slot_total.max(1);
+
+        let split_along_x = self.size.0 >= self.size.2;
+        let span_axis = if split_along_x { self.size.0.max(1) } else { self.size.2.max(1) };
+        let strip_width = ((span_axis as f32) / (self.team_total as f32)).ceil().max(1.0) as i32;
+
+        // 2) Scan schematic blocks bottom-up to compute live progress & pick best next block!
+        let mut built = 0i32;
+        let mut wrong = 0i32;
+        let mut lowest_unfinished_y: Option<i32> = None;
+
+        struct Candidate {
+            world_pos: [i32; 3],
+            block_idx: usize,
+            in_own_strip: bool,
+            has_material: bool,
+            is_wrong_block: bool,
+            dist_sq: f64,
+        }
+
+        let mut candidates: Vec<Candidate> = Vec::new();
+        for (idx, blk) in self.blocks.iter().enumerate() {
+            let Some((wx, wy, wz)) = self.to_world_coords(blk) else {
+                continue;
+            };
+            let cur_name = normalize_block_id(world.get_block_name(wx, wy, wz));
+            let expected = normalize_block_id(&blk.name);
+            if block_matches(&cur_name, &expected) {
+                built += 1;
+                continue;
+            }
+            let is_wrong = world.is_solid(wx, wy, wz);
+            if is_wrong {
+                wrong += 1;
+                if !self.easyplace.clear_wrong_blocks {
+                    continue;
+                }
+            }
+            if lowest_unfinished_y.map(|ly| wy < ly).unwrap_or(true) {
+                lowest_unfinished_y = Some(wy);
+            }
+            if self.easyplace.layer_by_layer {
+                if let Some(ly) = lowest_unfinished_y {
+                    if wy > ly + 1 {
+                        // Layer-by-layer: only consider active layer (plus 1 above for wall continuity)
+                        continue;
+                    }
+                }
+            }
+            if let Some(&until) = self.skipped_until.get(&[wx, wy, wz]) {
+                if now_ms < until {
+                    continue;
+                }
+            }
+            if self.easyplace.team_mode {
+                if let Some(tc) = team {
+                    if tc.is_claimed_by_other("autobuild", bot_id, (wx, wy, wz)) {
+                        continue;
+                    }
+                }
+            }
+
+            let coord_along = if split_along_x { blk.x } else { blk.z };
+            let strip_id = ((coord_along.max(0)) / strip_width) as usize;
+            let in_own_strip = (strip_id % self.team_total) == self.team_slot;
+            let has_mat = is_wrong || has_item_for_block(available_items, &expected);
+            let d2 = (wx as f64 + 0.5 - bot_x).powi(2)
+                + (wy as f64 + 0.5 - (bot_y - 1.0)).powi(2)
+                + (wz as f64 + 0.5 - bot_z).powi(2);
+
+            candidates.push(Candidate {
+                world_pos: [wx, wy, wz],
+                block_idx: idx,
+                in_own_strip,
+                has_material: has_mat,
+                is_wrong_block: is_wrong,
+                dist_sq: d2,
+            });
+        }
+
+        self.built_count = built;
+        self.wrong_count = wrong;
+        if let Some(ly) = lowest_unfinished_y {
+            self.current_layer_y = ly;
+        }
+
+        if built as usize >= self.blocks.len() {
+            self.state = "done".into();
+            self.missing_material.clear();
+            self.status_text = format!("Completed {} blocks!", built);
+            return AutoBuildAction::Done;
+        }
+
+        if candidates.is_empty() {
+            self.status_text = if self.easyplace.team_mode {
+                format!("Team {}/{} waiting on layer Y={}", self.team_slot + 1, self.team_total, self.current_layer_y)
+            } else {
+                format!("Waiting / retrying layer Y={}", self.current_layer_y)
+            };
+            return AutoBuildAction::Idle;
+        }
+
+        // Prefer own team strip first (work-steal others if own strip has no candidates),
+        // then prefer blocks we have material for, then lowest Y, then nearest distance!
+        let has_own = candidates.iter().any(|c| c.in_own_strip && c.has_material);
+        let has_any_mat = candidates.iter().any(|c| c.has_material);
+
+        if !has_any_mat {
+            // Out of materials -> restock from supply chest if configured!
+            let missing_name = self.blocks[candidates[0].block_idx].name.clone();
+            self.missing_material = missing_name.clone();
+            if let Some(chest) = self.supply_chests.iter().min_by(|a, b| {
+                let da = (a.x as f64 - bot_x).powi(2) + (a.z as f64 - bot_z).powi(2);
+                let db = (b.x as f64 - bot_x).powi(2) + (b.z as f64 - bot_z).powi(2);
+                da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+            }) {
+                self.state = "restocking".into();
+                self.status_text = format!("Restocking '{}' from chest ({},{},{})", missing_name, chest.x, chest.y, chest.z);
+                self.last_action_ms = now_ms;
+                return AutoBuildAction::RestockAtChest([chest.x, chest.y, chest.z], missing_name);
+            }
+            self.status_text = format!("Need material: {}", missing_name);
+            return AutoBuildAction::WaitMaterial(missing_name);
+        }
+
+        self.state = "building".into();
+        self.missing_material.clear();
+
+        candidates.sort_by(|a, b| {
+            let a_own = if has_own { a.in_own_strip } else { true };
+            let b_own = if has_own { b.in_own_strip } else { true };
+            b_own
+                .cmp(&a_own)
+                .then(b.has_material.cmp(&a.has_material))
+                .then(a.world_pos[1].cmp(&b.world_pos[1]))
+                .then(a.dist_sq.partial_cmp(&b.dist_sq).unwrap_or(std::cmp::Ordering::Equal))
+        });
+
+        let max_reach = (self.easyplace.max_reach as f64).clamp(2.5, 4.45);
+        let max_reach_sq = max_reach * max_reach;
+
+        // Pass A: Find a reachable candidate right now with valid verified placement (or wrong block to clear)
+        for cand in candidates.iter().filter(|c| c.has_material && c.dist_sq <= max_reach_sq) {
+            if cand.is_wrong_block {
+                if self.easyplace.team_mode {
+                    if let Some(tc) = team {
+                        if !tc.claim_block("autobuild", bot_id, (cand.world_pos[0], cand.world_pos[1], cand.world_pos[2]), 4000) {
+                            continue;
+                        }
+                    }
+                }
+                self.last_action_ms = now_ms;
+                self.status_text = format!("Clearing wrong block ({},{},{})", cand.world_pos[0], cand.world_pos[1], cand.world_pos[2]);
+                return AutoBuildAction::BreakWrong(cand.world_pos);
+            }
+
+            // Don't place inside bot's own body AABB
+            if overlaps_pos(bot_x, bot_y, bot_z, cand.world_pos) {
+                continue;
+            }
+
+            let blk = &self.blocks[cand.block_idx];
+            if let Some(solved) = solve_verified_easyplace(self, world, cand.world_pos, blk, bot_x, bot_y, bot_z, max_reach) {
+                if self.easyplace.team_mode {
+                    if let Some(tc) = team {
+                        if !tc.claim_block("autobuild", bot_id, (cand.world_pos[0], cand.world_pos[1], cand.world_pos[2]), 3500) {
+                            continue;
+                        }
+                    }
+                }
+                self.last_action_ms = now_ms;
+                self.last_claimed_pos = Some((cand.world_pos[0], cand.world_pos[1], cand.world_pos[2]));
+                self.pending_verify = Some(PendingVerify {
+                    pos: cand.world_pos,
+                    expected_name: normalize_block_id(&blk.name),
+                    placed_at_ms: now_ms,
+                });
+                self.status_text = format!(
+                    "EasyPlace [{}] {} @ ({},{},{}) [{}/{}]",
+                    self.easyplace.mode,
+                    blk.name,
+                    cand.world_pos[0],
+                    cand.world_pos[1],
+                    cand.world_pos[2],
+                    self.built_count + 1,
+                    self.blocks.len()
+                );
+                return AutoBuildAction::PlaceVerified(solved);
+            }
+        }
+
+        // Pass B: Nearest actionable block is out of reach (or bot stands inside it) -> walk to a safe vantage point!
+        if let Some(best) = candidates.iter().find(|c| c.has_material) {
+            let [tx, ty, tz] = best.world_pos;
+            let stand = find_stand_near(world, tx, ty, tz, bot_x, bot_z, org.y);
+            self.last_action_ms = now_ms;
+            self.status_text = format!(
+                "Moving to ({},{},{}) for '{}' [Y={}]",
+                tx, ty, tz, self.blocks[best.block_idx].name, ty
+            );
+            return AutoBuildAction::WalkTo(stand.0, stand.1, stand.2);
+        }
+
+        AutoBuildAction::Idle
     }
 
     pub fn snapshot(&self) -> SchematicSnapshot {
+        let total = self.blocks.len() as i32;
+        let built = self.built_count.min(total);
         SchematicSnapshot {
             file_name: self.file_name.clone(),
             state: self.state.clone(),
+            status_text: self.status_text.clone(),
             rotation: self.rotation,
             corner_anchor: self.corner_anchor.clone(),
+            width: self.size.0,
+            height: self.size.1,
+            length: self.size.2,
+            easyplace: self.easyplace.clone(),
+            team_slot: self.team_slot,
+            team_total: self.team_total.max(1),
+            missing_material: self.missing_material.clone(),
             stats: SchematicStats {
-                total_blocks: self.blocks.len() as i32,
-                built_blocks: self.cursor.min(self.blocks.len()) as i32,
+                total_blocks: total,
+                built_blocks: built,
+                remaining_blocks: (total - built).max(0),
+                wrong_blocks: self.wrong_count,
+                current_layer_y: self.current_layer_y,
+                total_layers: self.total_layers,
             },
             origin: self.origin.clone(),
             supply_chests: self.supply_chests.clone(),
@@ -166,12 +656,342 @@ impl SchematicEngine {
     }
 }
 
+/// SeaTech EasyPlace V2 Verified `StateSolver` adapted for Minecraft Bedrock 1.26.60 + GeyserMC!
+/// Computes exact:
+/// - solid support block `ref_pos` & `face` (NEVER air-places!)
+/// - exact Bedrock `click_pos` (`cy > 0.5` for upper slab / top stair / top trapdoor; `cy < 0.5` for bottom)
+/// - exact player `(aim_yaw, aim_pitch)` required for directional blocks (stairs, pistons, observers, chests, furnaces, repeaters, hoppers, logs, doors)
+/// - `need_sneak` when clicking against an interactive container/workstation (SeaTech `shouldFakeSneak`).
+pub fn solve_verified_easyplace(
+    engine: &SchematicEngine,
+    world: &WorldTracker,
+    target: [i32; 3],
+    blk: &SchematicBlock,
+    bot_x: f64,
+    bot_y: f64,
+    bot_z: f64,
+    max_reach: f64,
+) -> Option<SolvedPlacement> {
+    let [tx, ty, tz] = target;
+    let name = normalize_block_id(&blk.name);
+
+    // 1) Collect all valid solid support neighbors `(ref_pos, face)` within reach
+    // face codes: 0=-Y(bottom), 1=+Y(top), 2=-Z(north), 3=+Z(south), 4=-X(west), 5=+X(east)
+    const NEIGHBORS: [([i32; 3], u8); 6] = [
+        ([0, -1, 0], 1), // click top (+Y) of block below
+        ([0, 1, 0], 0),  // click bottom (-Y) of block above
+        ([0, 0, 1], 2),  // click north (-Z) of block to south
+        ([0, 0, -1], 3), // click south (+Z) of block to north
+        ([1, 0, 0], 4),  // click west (-X) of block to east
+        ([-1, 0, 0], 5), // click east (+X) of block to west
+    ];
+
+    let mut supports: Vec<([i32; 3], u8)> = Vec::new();
+    for &(off, face) in &NEIGHBORS {
+        let rp = [tx + off[0], ty + off[1], tz + off[2]];
+        if !world.is_solid(rp[0], rp[1], rp[2]) {
+            continue;
+        }
+        let d = ((rp[0] as f64 + 0.5 - bot_x).powi(2)
+            + (rp[1] as f64 + 0.5 - bot_y).powi(2)
+            + (rp[2] as f64 + 0.5 - bot_z).powi(2))
+        .sqrt();
+        if d <= max_reach {
+            supports.push((rp, face));
+        }
+    }
+    if supports.is_empty() {
+        return None;
+    }
+
+    // 2) Inspect schematic state properties (rotated into world orientation!)
+    let facing_raw = blk.props.get("facing").map(|s| s.as_str()).unwrap_or("");
+    let facing = if !facing_raw.is_empty() {
+        engine.rotate_facing(facing_raw)
+    } else {
+        String::new()
+    };
+    let half = blk.props.get("half").map(|s| s.as_str()).unwrap_or("");
+    let slab_type = blk.props.get("type").map(|s| s.as_str()).unwrap_or("");
+    let axis_raw = blk.props.get("axis").map(|s| s.as_str()).unwrap_or("");
+    let axis = if !axis_raw.is_empty() {
+        engine.rotate_axis(axis_raw)
+    } else {
+        String::new()
+    };
+
+    let want_top_half = half == "top" || slab_type == "top";
+    let want_bot_half = half == "bottom" || slab_type == "bottom";
+
+    // 3) Choose best support face for orientation-sensitive blocks (logs/pillars/hoppers/torches/slabs/stairs)
+    let preferred_faces: Vec<u8> = if !axis.is_empty() && (name.contains("log") || name.contains("pillar") || name.contains("wood") || name.contains("basalt") || name.contains("stem") || name.contains("chain") || name.contains("hay")) {
+        match axis.as_str() {
+            "x" => vec![4, 5],
+            "z" => vec![2, 3],
+            _ => vec![1, 0],
+        }
+    } else if name.contains("hopper") && !facing.is_empty() {
+        // Hopper output points INTO the clicked support block!
+        match facing.as_str() {
+            "down" => vec![1],
+            "north" => vec![3], // click +Z face of north neighbor -> output faces north (-Z)
+            "south" => vec![2], // click -Z face of south neighbor -> output faces south (+Z)
+            "west" => vec![5],  // click +X face of west neighbor -> output faces west (-X)
+            "east" => vec![4],  // click -X face of east neighbor -> output faces east (+X)
+            _ => vec![1],
+        }
+    } else if want_top_half {
+        // Upper slab / upside-down stairs / top trapdoor: underside of block above (face=0) OR upper half of any side face (2..5)
+        vec![0, 2, 3, 4, 5]
+    } else if want_bot_half {
+        // Bottom slab / upright stairs / bottom trapdoor: top of block below (face=1) OR lower half of any side face (2..5)
+        vec![1, 2, 3, 4, 5]
+    } else {
+        vec![1, 2, 3, 4, 5, 0]
+    };
+
+    let chosen = preferred_faces
+        .iter()
+        .find_map(|&pf| supports.iter().find(|&&(_, f)| f == pf).copied())
+        .or_else(|| {
+            if engine.easyplace.block_wrong_facing && (want_top_half || !axis.is_empty()) {
+                None
+            } else {
+                supports.first().copied()
+            }
+        })?;
+
+    let (ref_pos, face) = chosen;
+
+    // 4) Compute exact Bedrock `click_pos` (0..1 within reference block)
+    let click_y: f32 = if face == 0 {
+        0.0
+    } else if face == 1 {
+        1.0
+    } else if want_top_half {
+        0.78
+    } else if want_bot_half {
+        0.22
+    } else {
+        0.50
+    };
+    let click_pos = match face {
+        0 => [0.50, 0.00, 0.50],
+        1 => [0.50, 1.00, 0.50],
+        2 => [0.50, click_y, 0.00],
+        3 => [0.50, click_y, 1.00],
+        4 => [0.00, click_y, 0.50],
+        5 => [1.00, click_y, 0.50],
+        _ => [0.50, 0.50, 0.50],
+    };
+
+    // 5) Compute player aim `(yaw, pitch)` to satisfy EasyPlace block facing!
+    // Default aim: straight at the clicked point on `ref_pos`
+    let cx = ref_pos[0] as f64 + click_pos[0] as f64;
+    let cy = ref_pos[1] as f64 + click_pos[1] as f64;
+    let cz = ref_pos[2] as f64 + click_pos[2] as f64;
+    let dx = cx - bot_x;
+    let dy = cy - bot_y;
+    let dz = cz - bot_z;
+    let horiz = (dx * dx + dz * dz).sqrt().max(1e-4);
+    let mut aim_yaw = ((-dx).atan2(dz).to_degrees() as f32 + 180.0).rem_euclid(360.0) - 180.0;
+    let mut aim_pitch = (-dy).atan2(horiz).to_degrees().clamp(-89.0, 89.0) as f32;
+
+    if !facing.is_empty() && !name.contains("hopper") {
+        // Determine whether vanilla Minecraft places the block facing TOWARD the player (opposite of player yaw)
+        // or AWAY from the player (same as player yaw):
+        // - Stairs, Repeater, Comparator, Door, Fence Gate, Bed: face SAME direction as player looks
+        // - Piston, Observer, Dispenser, Dropper, Furnace, Chest, Barrel, Lectern, Loom, Crafter: face TOWARD player (opposite!)
+        let same_as_player = name.contains("stairs")
+            || name.contains("repeater")
+            || name.contains("comparator")
+            || name.contains("door")
+            || name.contains("fence_gate")
+            || name.contains("bed");
+        let face_toward_player = name.contains("piston")
+            || name.contains("observer")
+            || name.contains("dispenser")
+            || name.contains("dropper")
+            || name.contains("furnace")
+            || name.contains("smoker")
+            || name.contains("chest")
+            || name.contains("barrel")
+            || name.contains("lectern")
+            || name.contains("loom")
+            || name.contains("crafter")
+            || name.contains("stonecutter")
+            || name.contains("carved_pumpkin")
+            || name.contains("jack_o_lantern")
+            || name.contains("beehive")
+            || name.contains("trapdoor");
+
+        if facing == "up" && face_toward_player {
+            // Look straight down so piston/observer/dispenser faces UP toward player
+            aim_pitch = 78.0;
+        } else if facing == "down" && face_toward_player {
+            // Look straight up so piston/observer/dispenser faces DOWN toward player
+            aim_pitch = -78.0;
+        } else if same_as_player {
+            aim_yaw = dir_to_yaw(&facing);
+        } else if face_toward_player {
+            aim_yaw = dir_to_yaw(opposite_dir(&facing));
+        }
+    }
+
+    // 6) SeaTech `shouldFakeSneak`: crouch when placing against interactive containers/workstations so we place instead of opening UI!
+    let ref_name = world.get_block_name(ref_pos[0], ref_pos[1], ref_pos[2]).to_ascii_lowercase();
+    let need_sneak = is_interactive_block(&ref_name);
+
+    Some(SolvedPlacement {
+        target_pos: target,
+        ref_pos,
+        face,
+        click_pos,
+        aim_yaw,
+        aim_pitch,
+        need_sneak,
+        block_name: name,
+    })
+}
+
+fn dir_to_yaw(dir: &str) -> f32 {
+    match dir {
+        "south" => 0.0,
+        "west" => 90.0,
+        "north" => 180.0,
+        "east" => -90.0,
+        _ => 0.0,
+    }
+}
+
+fn opposite_dir(dir: &str) -> &'static str {
+    match dir {
+        "north" => "south",
+        "south" => "north",
+        "east" => "west",
+        "west" => "east",
+        "up" => "down",
+        "down" => "up",
+        _ => "south",
+    }
+}
+
+fn is_interactive_block(nm: &str) -> bool {
+    nm.contains("chest")
+        || nm.contains("barrel")
+        || nm.contains("hopper")
+        || nm.contains("furnace")
+        || nm.contains("smoker")
+        || nm.contains("dispenser")
+        || nm.contains("dropper")
+        || nm.contains("shulker")
+        || nm.contains("crafting_table")
+        || nm.contains("anvil")
+        || nm.contains("door")
+        || nm.contains("trapdoor")
+        || nm.contains("fence_gate")
+        || nm.contains("button")
+        || nm.contains("lever")
+        || nm.contains("repeater")
+        || nm.contains("comparator")
+        || nm.contains("lectern")
+        || nm.contains("crafter")
+        || nm.contains("enchanting")
+        || nm.contains("brewing")
+        || nm.contains("bed")
+}
+
+fn overlaps_pos(bot_x: f64, bot_y: f64, bot_z: f64, pos: [i32; 3]) -> bool {
+    let feet_y = bot_y - 1.62;
+    (pos[0] as f64) < bot_x + 0.32
+        && (pos[0] as f64 + 1.0) > bot_x - 0.32
+        && (pos[2] as f64) < bot_z + 0.32
+        && (pos[2] as f64 + 1.0) > bot_z - 0.32
+        && (pos[1] as f64) < feet_y + 1.80
+        && (pos[1] as f64 + 1.0) > feet_y + 0.02
+}
+
+fn find_stand_near(world: &WorldTracker, tx: i32, ty: i32, tz: i32, bot_x: f64, bot_z: f64, floor_hint: i32) -> (f64, f64, f64) {
+    let mut best: Option<((f64, f64, f64), f64)> = None;
+    for r in 2..=3i32 {
+        for dz in -r..=r {
+            for dx in -r..=r {
+                if dx.abs().max(dz.abs()) != r {
+                    continue;
+                }
+                let sx = tx + dx;
+                let sz = tz + dz;
+                for dy in -2..=2 {
+                    let sy = ty + dy;
+                    if world.is_solid(sx, sy - 1, sz)
+                        && !world.is_solid(sx, sy, sz)
+                        && !world.is_solid(sx, sy + 1, sz)
+                    {
+                        let d2 = (sx as f64 + 0.5 - bot_x).powi(2) + (sz as f64 + 0.5 - bot_z).powi(2);
+                        if best.map(|(_, bd)| d2 < bd).unwrap_or(true) {
+                            best = Some(((sx as f64 + 0.5, sy as f64, sz as f64 + 0.5), d2));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    best.map(|(p, _)| p).unwrap_or((tx as f64 + 2.5, (ty.max(floor_hint)) as f64, tz as f64 + 0.5))
+}
+
+pub fn normalize_block_id(raw: &str) -> String {
+    let s = raw.strip_prefix("minecraft:").unwrap_or(raw).to_ascii_lowercase();
+    // Map common Java <-> Bedrock block name aliases cleanly
+    match s.as_str() {
+        "powered_rail" => "golden_rail".into(),
+        "cobweb" => "web".into(),
+        "bricks" => "brick_block".into(),
+        "nether_bricks" => "nether_brick".into(),
+        "terracotta" => "hardened_clay".into(),
+        "sugar_cane" => "reeds".into(),
+        "lily_pad" => "waterlily".into(),
+        "note_block" => "noteblock".into(),
+        "slime_block" => "slime".into(),
+        "magma_block" => "magma".into(),
+        "redstone_lamp" => "redstone_lamp".into(),
+        "waxed_copper_block" => "waxed_copper".into(),
+        other => other.to_string(),
+    }
+}
+
+pub fn block_matches(world_name: &str, expected_name: &str) -> bool {
+    if world_name == expected_name {
+        return true;
+    }
+    // Bedrock lit/unlit redstone or oak/planks equivalences
+    let w = world_name.trim_start_matches("lit_").trim_start_matches("powered_").trim_start_matches("unpowered_");
+    let e = expected_name.trim_start_matches("lit_").trim_start_matches("powered_").trim_start_matches("unpowered_");
+    w == e
+}
+
+pub fn has_item_for_block(available: &HashSet<String>, expected_block: &str) -> bool {
+    if available.contains(expected_block) {
+        return true;
+    }
+    // Redstone wire uses "redstone" item; repeater/comparator/door/bed/slab aliases
+    let alt = match expected_block {
+        "redstone_wire" => "redstone",
+        "wall_torch" => "torch",
+        "redstone_wall_torch" => "redstone_torch",
+        "soul_wall_torch" => "soul_torch",
+        "tripwire" => "string",
+        "wheat" => "wheat_seeds",
+        _ => expected_block,
+    };
+    available.contains(alt) || available.iter().any(|it| block_matches(it, expected_block))
+}
+
 struct ParsedSchematic {
     size: (i32, i32, i32),
     blocks: Vec<SchematicBlock>,
 }
 
-// Minimal big-endian NBT parser supporting .litematic and Sponge .schem
+// Big-endian NBT parser supporting .litematic (with full Properties!) and Sponge .schem (v2/v3 with [prop=val]!)
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
 enum Nbt {
@@ -191,11 +1011,7 @@ enum Nbt {
 
 impl Nbt {
     fn as_compound(&self) -> Option<&HashMap<String, Nbt>> {
-        if let Nbt::Compound(m) = self {
-            Some(m)
-        } else {
-            None
-        }
+        if let Nbt::Compound(m) = self { Some(m) } else { None }
     }
     fn as_i32(&self) -> Option<i32> {
         match self {
@@ -206,11 +1022,7 @@ impl Nbt {
         }
     }
     fn as_str(&self) -> Option<&str> {
-        if let Nbt::String(s) = self {
-            Some(s.as_str())
-        } else {
-            None
-        }
+        if let Nbt::String(s) = self { Some(s.as_str()) } else { None }
     }
 }
 
@@ -221,38 +1033,27 @@ struct NbtCur<'a> {
 
 impl<'a> NbtCur<'a> {
     fn u8(&mut self) -> Result<u8, String> {
-        if self.pos >= self.data.len() {
-            return Err("NBT EOF".into());
-        }
+        if self.pos >= self.data.len() { return Err("NBT EOF".into()); }
         let v = self.data[self.pos];
         self.pos += 1;
         Ok(v)
     }
     fn i16(&mut self) -> Result<i16, String> {
-        if self.pos + 2 > self.data.len() {
-            return Err("NBT EOF".into());
-        }
+        if self.pos + 2 > self.data.len() { return Err("NBT EOF".into()); }
         let v = i16::from_be_bytes([self.data[self.pos], self.data[self.pos + 1]]);
         self.pos += 2;
         Ok(v)
     }
     fn i32(&mut self) -> Result<i32, String> {
-        if self.pos + 4 > self.data.len() {
-            return Err("NBT EOF".into());
-        }
+        if self.pos + 4 > self.data.len() { return Err("NBT EOF".into()); }
         let v = i32::from_be_bytes([
-            self.data[self.pos],
-            self.data[self.pos + 1],
-            self.data[self.pos + 2],
-            self.data[self.pos + 3],
+            self.data[self.pos], self.data[self.pos + 1], self.data[self.pos + 2], self.data[self.pos + 3],
         ]);
         self.pos += 4;
         Ok(v)
     }
     fn i64(&mut self) -> Result<i64, String> {
-        if self.pos + 8 > self.data.len() {
-            return Err("NBT EOF".into());
-        }
+        if self.pos + 8 > self.data.len() { return Err("NBT EOF".into()); }
         let mut b = [0u8; 8];
         b.copy_from_slice(&self.data[self.pos..self.pos + 8]);
         self.pos += 8;
@@ -260,9 +1061,7 @@ impl<'a> NbtCur<'a> {
     }
     fn string(&mut self) -> Result<String, String> {
         let len = self.i16()? as u16 as usize;
-        if self.pos + len > self.data.len() {
-            return Err("NBT string EOF".into());
-        }
+        if self.pos + len > self.data.len() { return Err("NBT string EOF".into()); }
         let s = String::from_utf8_lossy(&self.data[self.pos..self.pos + len]).to_string();
         self.pos += len;
         Ok(s)
@@ -277,9 +1076,7 @@ impl<'a> NbtCur<'a> {
             6 => Ok(Nbt::Double(f64::from_bits(self.i64()? as u64))),
             7 => {
                 let n = self.i32()?.max(0) as usize;
-                if self.pos + n > self.data.len() {
-                    return Err("NBT byte array EOF".into());
-                }
+                if self.pos + n > self.data.len() { return Err("NBT byte array EOF".into()); }
                 let v = self.data[self.pos..self.pos + n].to_vec();
                 self.pos += n;
                 Ok(Nbt::ByteArray(v))
@@ -289,18 +1086,14 @@ impl<'a> NbtCur<'a> {
                 let elem_tag = self.u8()?;
                 let n = self.i32()?.max(0) as usize;
                 let mut list = Vec::with_capacity(n.min(4096));
-                for _ in 0..n {
-                    list.push(self.payload(elem_tag)?);
-                }
+                for _ in 0..n { list.push(self.payload(elem_tag)?); }
                 Ok(Nbt::List(list))
             }
             10 => {
                 let mut map = HashMap::new();
                 loop {
                     let t = self.u8()?;
-                    if t == 0 {
-                        break;
-                    }
+                    if t == 0 { break; }
                     let nm = self.string()?;
                     let val = self.payload(t)?;
                     map.insert(nm, val);
@@ -310,17 +1103,13 @@ impl<'a> NbtCur<'a> {
             11 => {
                 let n = self.i32()?.max(0) as usize;
                 let mut v = Vec::with_capacity(n.min(4096));
-                for _ in 0..n {
-                    v.push(self.i32()?);
-                }
+                for _ in 0..n { v.push(self.i32()?); }
                 Ok(Nbt::IntArray(v))
             }
             12 => {
                 let n = self.i32()?.max(0) as usize;
                 let mut v = Vec::with_capacity(n.min(4096));
-                for _ in 0..n {
-                    v.push(self.i64()?);
-                }
+                for _ in 0..n { v.push(self.i64()?); }
                 Ok(Nbt::LongArray(v))
             }
             _ => Err(format!("Unknown NBT tag {}", tag)),
@@ -328,11 +1117,25 @@ impl<'a> NbtCur<'a> {
     }
 }
 
-fn parse_schematic_nbt(bytes: &[u8]) -> Result<ParsedSchematic, String> {
-    let mut cur = NbtCur {
-        data: bytes,
-        pos: 0,
+fn parse_schem_state_string(raw: &str) -> (String, HashMap<String, String>) {
+    let mut props = HashMap::new();
+    let (head, tail) = match raw.split_once('[') {
+        Some((h, t)) => (h, Some(t.trim_end_matches(']'))),
+        None => (raw, None),
     };
+    let name = head.strip_prefix("minecraft:").unwrap_or(head).to_ascii_lowercase();
+    if let Some(pstr) = tail {
+        for pair in pstr.split(',') {
+            if let Some((k, v)) = pair.split_once('=') {
+                props.insert(k.trim().to_ascii_lowercase(), v.trim().to_ascii_lowercase());
+            }
+        }
+    }
+    (name, props)
+}
+
+fn parse_schematic_nbt(bytes: &[u8]) -> Result<ParsedSchematic, String> {
+    let mut cur = NbtCur { data: bytes, pos: 0 };
     let root_tag = cur.u8()?;
     if root_tag != 10 {
         return Err("Schematic root is not NBT Compound".into());
@@ -341,34 +1144,55 @@ fn parse_schematic_nbt(bytes: &[u8]) -> Result<ParsedSchematic, String> {
     let root = cur.payload(10)?;
     let map = root.as_compound().ok_or("Invalid root compound")?;
 
-    // Litematica format: Regions -> <name> -> { Size, BlockStatePalette, BlockStates }
+    // 1) Litematica format: Regions -> <name> -> { Position, Size, BlockStatePalette, BlockStates }
     if let Some(Nbt::Compound(regions)) = map.get("Regions") {
         let mut blocks = Vec::new();
         let mut max_size = (0, 0, 0);
         for reg in regions.values() {
             let Some(rm) = reg.as_compound() else { continue };
-            let sz = rm.get("Size").and_then(|v| v.as_compound());
-            let (sx, sy, szz) = sz
-                .map(|m| {
-                    (
-                        m.get("x").and_then(|v| v.as_i32()).unwrap_or(0).abs(),
-                        m.get("y").and_then(|v| v.as_i32()).unwrap_or(0).abs(),
-                        m.get("z").and_then(|v| v.as_i32()).unwrap_or(0).abs(),
-                    )
-                })
-                .unwrap_or((0, 0, 0));
+            let pos_off = rm.get("Position").and_then(|v| v.as_compound()).map(|m| {
+                (
+                    m.get("x").and_then(|v| v.as_i32()).unwrap_or(0),
+                    m.get("y").and_then(|v| v.as_i32()).unwrap_or(0),
+                    m.get("z").and_then(|v| v.as_i32()).unwrap_or(0),
+                )
+            }).unwrap_or((0, 0, 0));
+            let sz_raw = rm.get("Size").and_then(|v| v.as_compound()).map(|m| {
+                (
+                    m.get("x").and_then(|v| v.as_i32()).unwrap_or(0),
+                    m.get("y").and_then(|v| v.as_i32()).unwrap_or(0),
+                    m.get("z").and_then(|v| v.as_i32()).unwrap_or(0),
+                )
+            }).unwrap_or((0, 0, 0));
+            let (sx, sy, szz) = (sz_raw.0.abs(), sz_raw.1.abs(), sz_raw.2.abs());
+            let base_x = pos_off.0 + if sz_raw.0 < 0 { sz_raw.0 + 1 } else { 0 };
+            let base_y = pos_off.1 + if sz_raw.1 < 0 { sz_raw.1 + 1 } else { 0 };
+            let base_z = pos_off.2 + if sz_raw.2 < 0 { sz_raw.2 + 1 } else { 0 };
             max_size = (max_size.0.max(sx), max_size.1.max(sy), max_size.2.max(szz));
-            let palette: Vec<String> = match rm.get("BlockStatePalette") {
+
+            let palette: Vec<(String, HashMap<String, String>)> = match rm.get("BlockStatePalette") {
                 Some(Nbt::List(l)) => l
                     .iter()
                     .map(|e| {
-                        e.as_compound()
-                            .and_then(|c| c.get("Name"))
+                        let Some(c) = e.as_compound() else {
+                            return ("air".to_string(), HashMap::new());
+                        };
+                        let name = c
+                            .get("Name")
                             .and_then(|s| s.as_str())
                             .unwrap_or("minecraft:air")
                             .strip_prefix("minecraft:")
                             .unwrap_or("air")
-                            .to_string()
+                            .to_ascii_lowercase();
+                        let mut props = HashMap::new();
+                        if let Some(Nbt::Compound(pm)) = c.get("Properties") {
+                            for (pk, pv) in pm {
+                                if let Some(vs) = pv.as_str() {
+                                    props.insert(pk.to_ascii_lowercase(), vs.to_ascii_lowercase());
+                                }
+                            }
+                        }
+                        (name, props)
                     })
                     .collect(),
                 _ => Vec::new(),
@@ -395,8 +1219,8 @@ fn parse_schematic_nbt(bytes: &[u8]) -> Result<ParsedSchematic, String> {
                     }
                 }
                 let pid = (val & mask) as usize;
-                let name = palette.get(pid).map(|s| s.as_str()).unwrap_or("air");
-                if name == "air" || name == "cave_air" || name == "void_air" {
+                let Some((name, props)) = palette.get(pid) else { continue };
+                if matches!(name.as_str(), "air" | "cave_air" | "void_air" | "structure_void") {
                     continue;
                 }
                 let y = (idx as i32) / (sx * szz);
@@ -404,40 +1228,50 @@ fn parse_schematic_nbt(bytes: &[u8]) -> Result<ParsedSchematic, String> {
                 let z = rem / sx;
                 let x = rem % sx;
                 blocks.push(SchematicBlock {
-                    x,
-                    y,
-                    z,
-                    name: name.to_string(),
+                    x: base_x + x,
+                    y: base_y + y,
+                    z: base_z + z,
+                    name: name.clone(),
+                    props: props.clone(),
                 });
             }
         }
-        return Ok(ParsedSchematic {
-            size: max_size,
-            blocks,
-        });
+        // Normalize min coords to (0, 0, 0) so origin aligns cleanly!
+        if let (Some(mx), Some(my), Some(mz)) = (
+            blocks.iter().map(|b| b.x).min(),
+            blocks.iter().map(|b| b.y).min(),
+            blocks.iter().map(|b| b.z).min(),
+        ) {
+            for b in &mut blocks {
+                b.x -= mx;
+                b.y -= my;
+                b.z -= mz;
+            }
+        }
+        return Ok(ParsedSchematic { size: max_size, blocks });
     }
 
-    // Sponge .schem format: Width, Height, Length, Palette, BlockData
-    let w = map.get("Width").and_then(|v| v.as_i32()).unwrap_or(0);
-    let h = map.get("Height").and_then(|v| v.as_i32()).unwrap_or(0);
-    let l = map.get("Length").and_then(|v| v.as_i32()).unwrap_or(0);
-    let mut rev_pal: HashMap<i32, String> = HashMap::new();
-    if let Some(Nbt::Compound(pal)) = map.get("Palette") {
+    // 2) Sponge .schem format (supports v2 root AND v3 nested `Schematic.Blocks`)
+    let inner_map = map.get("Schematic").and_then(|v| v.as_compound()).unwrap_or(map);
+    let w = inner_map.get("Width").and_then(|v| v.as_i32()).unwrap_or(0);
+    let h = inner_map.get("Height").and_then(|v| v.as_i32()).unwrap_or(0);
+    let l = inner_map.get("Length").and_then(|v| v.as_i32()).unwrap_or(0);
+    let blocks_node = inner_map.get("Blocks").and_then(|v| v.as_compound()).unwrap_or(inner_map);
+
+    let mut rev_pal: HashMap<i32, (String, HashMap<String, String>)> = HashMap::new();
+    if let Some(Nbt::Compound(pal)) = blocks_node.get("Palette") {
         for (k, v) in pal {
             if let Some(id) = v.as_i32() {
-                let clean = k
-                    .split('[')
-                    .next()
-                    .unwrap_or(k)
-                    .strip_prefix("minecraft:")
-                    .unwrap_or(k)
-                    .to_string();
-                rev_pal.insert(id, clean);
+                rev_pal.insert(id, parse_schem_state_string(k));
             }
         }
     }
     let mut blocks = Vec::new();
-    if let Some(Nbt::ByteArray(bdata)) = map.get("BlockData") {
+    let bdata_opt = blocks_node
+        .get("Data")
+        .or_else(|| blocks_node.get("BlockData"))
+        .and_then(|v| if let Nbt::ByteArray(b) = v { Some(b) } else { None });
+    if let Some(bdata) = bdata_opt {
         let mut idx = 0usize;
         let mut p = 0usize;
         let total = (w * h * l).max(0) as usize;
@@ -445,19 +1279,15 @@ fn parse_schematic_nbt(bytes: &[u8]) -> Result<ParsedSchematic, String> {
             let mut val = 0i32;
             let mut shift = 0;
             loop {
-                if p >= bdata.len() {
-                    break;
-                }
+                if p >= bdata.len() { break; }
                 let b = bdata[p];
                 p += 1;
                 val |= ((b & 0x7F) as i32) << shift;
-                if (b & 0x80) == 0 {
-                    break;
-                }
+                if (b & 0x80) == 0 { break; }
                 shift += 7;
             }
-            if let Some(nm) = rev_pal.get(&val) {
-                if nm != "air" && nm != "cave_air" && nm != "void_air" {
+            if let Some((nm, props)) = rev_pal.get(&val) {
+                if !matches!(nm.as_str(), "air" | "cave_air" | "void_air" | "structure_void") {
                     let y = (idx as i32) / (w * l).max(1);
                     let rem = (idx as i32) % (w * l).max(1);
                     let z = rem / w.max(1);
@@ -467,14 +1297,57 @@ fn parse_schematic_nbt(bytes: &[u8]) -> Result<ParsedSchematic, String> {
                         y,
                         z,
                         name: nm.clone(),
+                        props: props.clone(),
                     });
                 }
             }
             idx += 1;
         }
     }
-    Ok(ParsedSchematic {
-        size: (w, h, l),
-        blocks,
-    })
+    Ok(ParsedSchematic { size: (w, h, l), blocks })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::world::palette::PALETTE;
+
+    #[test]
+    fn easyplace_verified_solver_handles_slabs_stairs_observers_and_fake_sneak() {
+        let mut world = WorldTracker::new();
+        let stone = PALETTE.find_first_state("stone").unwrap_or(1);
+        let chest = PALETTE.find_first_state("chest").unwrap_or(1);
+        world.set_block(0, 63, 0, stone);
+        world.set_block(1, 64, 0, chest);
+
+        let eng = SchematicEngine::new();
+
+        // 1) Top slab next to chest -> clicks upper half of side face + triggers fake sneak on chest!
+        let mut props_slab = HashMap::new();
+        props_slab.insert("type".into(), "top".into());
+        let slab = SchematicBlock { x: 0, y: 0, z: 0, name: "stone_slab".into(), props: props_slab };
+        let solved = solve_verified_easyplace(&eng, &world, [0, 64, 0], &slab, 0.5, 65.62, 2.5, 4.35)
+            .expect("top slab solved");
+        assert_eq!(solved.ref_pos, [1, 64, 0]);
+        assert_eq!(solved.face, 4); // -X face of chest at (1,64,0)
+        assert!(solved.click_pos[1] > 0.65, "upper half click_y expected");
+        assert!(solved.need_sneak, "placing against chest must sneak");
+
+        // 2) Observer facing north -> player must aim SOUTH (yaw ~ 0) so observer face points north!
+        let mut props_obs = HashMap::new();
+        props_obs.insert("facing".into(), "north".into());
+        let obs = SchematicBlock { x: 0, y: 0, z: 0, name: "observer".into(), props: props_obs };
+        let solved_obs = solve_verified_easyplace(&eng, &world, [0, 64, 0], &obs, 0.5, 65.62, 2.5, 4.35)
+            .expect("observer solved");
+        assert!((solved_obs.aim_yaw - 0.0).abs() < 1.0);
+
+        // 3) Stairs facing east + half=bottom -> player aims EAST (yaw ~ -90)
+        let mut props_st = HashMap::new();
+        props_st.insert("facing".into(), "east".into());
+        props_st.insert("half".into(), "bottom".into());
+        let st = SchematicBlock { x: 0, y: 0, z: 0, name: "oak_stairs".into(), props: props_st };
+        let solved_st = solve_verified_easyplace(&eng, &world, [0, 64, 0], &st, 0.5, 65.62, 2.5, 4.35)
+            .expect("stairs solved");
+        assert!((solved_st.aim_yaw - (-90.0)).abs() < 1.0);
+    }
 }

@@ -166,10 +166,10 @@ static GLuint compileProgram(const char* vsSrc, const char* fsSrc) {
 }
 
 static constexpr int ATLAS_COLS = 8;
-static constexpr int ATLAS_ROWS = 8;
+static constexpr int ATLAS_ROWS = 16;
 static constexpr int TILE_PX = 16;
 static constexpr int ATLAS_W = ATLAS_COLS * TILE_PX; // 128
-static constexpr int ATLAS_H = ATLAS_ROWS * TILE_PX; // 128
+static constexpr int ATLAS_H = ATLAS_ROWS * TILE_PX; // 256
 
 // Deterministic pixel hash for crisp Minecraft-style pixel art
 static inline uint32_t pixHash(int x, int y, int seed) {
@@ -203,41 +203,41 @@ static void fillNoiseTile(std::vector<uint8_t>& img, int tileIdx, int r, int g, 
     }
 }
 
-// Tile index mapping for top / side / bottom per matId (1..39)
-// Special extra tiles occupy indices 40..47:
-// 40 = grass_side, 41 = log_top, 42 = chest_top, 43 = piston_top, 44 = hopper_top, 45 = observer_top, 46 = farmland_top
+// Tile index mapping for top / side / bottom per matId (1..62)
+// Special extra tiles occupy indices 64..70:
+// 64 = grass_side, 65 = log_top, 66 = chest_top, 67 = piston_top, 68 = hopper_top, 69 = observer_top, 70 = farmland_top
 static int tileForFace(uint8_t matId, int face) {
     // face: 0=+Y(top), 1=-Y(bottom), 2=+X, 3=-X, 4=+Z, 5=-Z
     if (matId == 1) { // grass_block
         if (face == 0) return 1;
         if (face == 1) return 2;
-        return 40; // dirt + lush grass fringe!
+        return 64; // dirt + lush grass fringe!
     }
     if (matId == 3) { // farmland
-        if (face == 0) return 46;
+        if (face == 0) return 70;
         return 2;
     }
     if (matId == 11) { // log
-        if (face == 0 || face == 1) return 41;
+        if (face == 0 || face == 1) return 65;
         return 11;
     }
     if (matId == 18) { // chest
-        if (face == 0 || face == 1) return 42;
+        if (face == 0 || face == 1) return 66;
         return 18;
     }
     if (matId == 19) { // hopper
-        if (face == 0) return 44;
+        if (face == 0) return 68;
         return 19;
     }
     if (matId == 20) { // piston
-        if (face == 0) return 43;
+        if (face == 0) return 67;
         return 20;
     }
     if (matId == 21) { // observer/machine
-        if (face == 0) return 45;
+        if (face == 0) return 69;
         return 21;
     }
-    return (matId < 40) ? static_cast<int>(matId) : 4;
+    return (matId < 63) ? static_cast<int>(matId) : 4;
 }
 
 static bool isTranslucentMat(uint8_t m) {
@@ -1013,71 +1013,178 @@ void WorldRenderer3D::buildProceduralAtlas() {
         }
     }
 
-    // --- Special Face Tiles (40..46) ---
-    // 40: Grass Block Side (lush green top overhang + brown dirt below!)
+    // 47: SCULK / DEEP DARK (deep teal obsidian with glowing cyan tendrils)
+    for (int y = 0; y < 16; ++y) {
+        for (int x = 0; x < 16; ++x) {
+            int h = static_cast<int>(pixHash(x, y, 147) % 100);
+            if (h < 14) setPx(img, 47, x, y, 18, 210, 218);
+            else if (h < 34) setPx(img, 47, x, y, 12, 84, 96);
+            else setPx(img, 47, x, y, 8, 24, 34);
+        }
+    }
+    // 48: AMETHYST / PURPUR (crystalline violet shimmer)
+    for (int y = 0; y < 16; ++y) {
+        for (int x = 0; x < 16; ++x) {
+            bool glint = ((x + y * 2) % 9 == 0);
+            int n = static_cast<int>(pixHash(x, y, 148) % 19) - 9;
+            setPx(img, 48, x, y, clampByte((glint ? 214 : 148) + n), clampByte((glint ? 156 : 96) + n), clampByte((glint ? 248 : 212) + n));
+        }
+    }
+    // 49: MAGMA / CRIMSON NYLIUM (molten dark crimson)
+    for (int y = 0; y < 16; ++y) {
+        for (int x = 0; x < 16; ++x) {
+            int h = static_cast<int>(pixHash(x / 2, y / 2, 149) % 100);
+            if (h < 22) setPx(img, 49, x, y, 242, 118, 30);
+            else setPx(img, 49, x, y, 136, 30, 38);
+        }
+    }
+    // 50: WARPED / PRISMARINE / OXIDIZED COPPER / CYAN
+    fillNoiseTile(img, 50, 48, 156, 148, 15, 150);
+    // 51: CHERRY / PINK / CORAL
+    fillNoiseTile(img, 51, 232, 146, 174, 14, 151);
+    // 52: BAMBOO / MOSS / CACTUS / MELON
+    for (int y = 0; y < 16; ++y) {
+        for (int x = 0; x < 16; ++x) {
+            bool rib = (x % 4 == 0);
+            int n = static_cast<int>(pixHash(x, y, 152) % 15) - 7;
+            setPx(img, 52, x, y, clampByte((rib ? 72 : 104) + n), clampByte((rib ? 132 : 168) + n), clampByte((rib ? 48 : 66) + n));
+        }
+    }
+    // 53: DARK WOOD (Spruce / Dark Oak / Mangrove)
+    for (int y = 0; y < 16; ++y) {
+        for (int x = 0; x < 16; ++x) {
+            bool seam = (y % 4 == 0);
+            int n = static_cast<int>(pixHash(x / 2, y, 153) % 13) - 6;
+            setPx(img, 53, x, y, clampByte((seam ? 68 : 98) + n), clampByte((seam ? 46 : 66) + n), clampByte((seam ? 28 : 42) + n));
+        }
+    }
+    // 54: LIGHT WOOD (Birch / Pale Oak)
+    for (int y = 0; y < 16; ++y) {
+        for (int x = 0; x < 16; ++x) {
+            bool seam = (y % 4 == 0);
+            int n = static_cast<int>(pixHash(x / 2, y, 154) % 11) - 5;
+            setPx(img, 54, x, y, clampByte((seam ? 176 : 208) + n), clampByte((seam ? 162 : 194) + n), clampByte((seam ? 124 : 154) + n));
+        }
+    }
+    // 55: STAIRS (stepped bevel pattern)
+    for (int y = 0; y < 16; ++y) {
+        for (int x = 0; x < 16; ++x) {
+            bool stepLine = (y == 7 || y == 8);
+            int base = (y < 8) ? 156 : 124;
+            if (stepLine) base = 88;
+            int n = static_cast<int>(pixHash(x, y, 155) % 11) - 5;
+            setPx(img, 55, x, y, clampByte(base + n), clampByte(base - 8 + n), clampByte(base - 20 + n));
+        }
+    }
+    // 56: CLAY BRICKS / TERRACOTTA
+    for (int y = 0; y < 16; ++y) {
+        for (int x = 0; x < 16; ++x) {
+            bool m = (y % 4 == 0 || ((x + (y / 4) * 4) % 8 == 0));
+            int n = static_cast<int>(pixHash(x, y, 156) % 13) - 6;
+            if (m) setPx(img, 56, x, y, 194, 186, 174);
+            else setPx(img, 56, x, y, clampByte(162 + n), clampByte(88 + n), clampByte(68 + n));
+        }
+    }
+    // 57: FENCES / WALLS / LADDERS / SCAFFOLDING
+    for (int y = 0; y < 16; ++y) {
+        for (int x = 0; x < 16; ++x) {
+            bool post = (x >= 5 && x <= 10);
+            bool rail = (y == 4 || y == 5 || y == 11 || y == 12);
+            int n = static_cast<int>(pixHash(x, y, 157) % 11) - 5;
+            if (post || rail) setPx(img, 57, x, y, clampByte(158 + n), clampByte(124 + n), clampByte(82 + n));
+            else setPx(img, 57, x, y, clampByte(112 + n), clampByte(88 + n), clampByte(58 + n));
+        }
+    }
+    // 58: DOORS / TRAPDOORS / BEDS / SIGNS
+    for (int y = 0; y < 16; ++y) {
+        for (int x = 0; x < 16; ++x) {
+            bool frame = (x <= 1 || x >= 14 || y <= 1 || y >= 14 || y == 8);
+            bool knob = (x == 12 && y == 9);
+            if (knob) setPx(img, 58, x, y, 236, 204, 88);
+            else if (frame) setPx(img, 58, x, y, 114, 78, 46);
+            else setPx(img, 58, x, y, 168, 122, 74);
+        }
+    }
+    // 59: CARPET / SNOW LAYER / COBWEB
+    fillNoiseTile(img, 59, 236, 240, 246, 8, 159);
+    // 60: END STONE / SANDSTONE / BONE
+    fillNoiseTile(img, 60, 224, 218, 164, 14, 160);
+    // 61: GRANITE / BROWN / MUSHROOM
+    fillNoiseTile(img, 61, 146, 102, 84, 15, 161);
+    // 62: END PORTAL FRAME / COMMAND / SPECIAL
+    for (int y = 0; y < 16; ++y) {
+        for (int x = 0; x < 16; ++x) {
+            bool eye = (x >= 5 && x <= 10 && y >= 5 && y <= 10);
+            if (eye) setPx(img, 62, x, y, 42, 168, 142);
+            else setPx(img, 62, x, y, 208, 204, 152);
+        }
+    }
+
+    // --- Special Face Tiles (64..70) ---
+    // 64: Grass Block Side (lush green top overhang + brown dirt below!)
     for (int y = 0; y < 16; ++y) {
         for (int x = 0; x < 16; ++x) {
             int fringe = 3 + static_cast<int>(pixHash(x, 0, 140) % 3);
             int n = static_cast<int>(pixHash(x, y, 141) % 15) - 7;
             if (y < fringe) {
-                setPx(img, 40, x, y, clampByte(106 + n), clampByte(168 + n), clampByte(62 + n));
+                setPx(img, 64, x, y, clampByte(106 + n), clampByte(168 + n), clampByte(62 + n));
             } else {
-                setPx(img, 40, x, y, clampByte(134 + n), clampByte(96 + n), clampByte(67 + n));
+                setPx(img, 64, x, y, clampByte(134 + n), clampByte(96 + n), clampByte(67 + n));
             }
         }
     }
-    // 41: Log Top (concentric rings)
+    // 65: Log Top (concentric rings)
     for (int y = 0; y < 16; ++y) {
         for (int x = 0; x < 16; ++x) {
             int d = std::max(std::abs(x - 7), std::abs(y - 7));
             bool bark = (d >= 7);
             bool ring = (d == 2 || d == 5);
-            if (bark) setPx(img, 41, x, y, 96, 72, 46);
-            else if (ring) setPx(img, 41, x, y, 152, 118, 76);
-            else setPx(img, 41, x, y, 186, 152, 102);
+            if (bark) setPx(img, 65, x, y, 96, 72, 46);
+            else if (ring) setPx(img, 65, x, y, 152, 118, 76);
+            else setPx(img, 65, x, y, 186, 152, 102);
         }
     }
-    // 42: Chest Top
+    // 66: Chest Top
     for (int y = 0; y < 16; ++y) {
         for (int x = 0; x < 16; ++x) {
             bool rim = (x == 0 || x == 15 || y == 0 || y == 15);
             int n = static_cast<int>(pixHash(x, y, 142) % 11) - 5;
-            if (rim) setPx(img, 42, x, y, 82, 56, 26);
-            else setPx(img, 42, x, y, clampByte(184 + n), clampByte(132 + n), clampByte(52 + n));
+            if (rim) setPx(img, 66, x, y, 82, 56, 26);
+            else setPx(img, 66, x, y, clampByte(184 + n), clampByte(132 + n), clampByte(52 + n));
         }
     }
-    // 43: Piston Top (wooden pusher plate)
+    // 67: Piston Top (wooden pusher plate)
     for (int y = 0; y < 16; ++y) {
         for (int x = 0; x < 16; ++x) {
             bool rim = (x == 0 || x == 15 || y == 0 || y == 15);
             int n = static_cast<int>(pixHash(x, y, 143) % 11) - 5;
-            if (rim) setPx(img, 43, x, y, 134, 104, 62);
-            else setPx(img, 43, x, y, clampByte(184 + n), clampByte(150 + n), clampByte(94 + n));
+            if (rim) setPx(img, 67, x, y, 134, 104, 62);
+            else setPx(img, 67, x, y, clampByte(184 + n), clampByte(150 + n), clampByte(94 + n));
         }
     }
-    // 44: Hopper Top (metallic rim + dark central funnel!)
+    // 68: Hopper Top (metallic rim + dark central funnel!)
     for (int y = 0; y < 16; ++y) {
         for (int x = 0; x < 16; ++x) {
             bool outer = (x <= 1 || x >= 14 || y <= 1 || y >= 14);
             bool hole = (x >= 4 && x <= 11 && y >= 4 && y <= 11);
-            if (outer) setPx(img, 44, x, y, 104, 106, 114);
-            else if (hole) setPx(img, 44, x, y, 36, 38, 44);
-            else setPx(img, 44, x, y, 72, 74, 80);
+            if (outer) setPx(img, 68, x, y, 104, 106, 114);
+            else if (hole) setPx(img, 68, x, y, 36, 38, 44);
+            else setPx(img, 68, x, y, 72, 74, 80);
         }
     }
-    // 45: Observer / Machine Top (arrow chevron)
+    // 69: Observer / Machine Top (arrow chevron)
     for (int y = 0; y < 16; ++y) {
         for (int x = 0; x < 16; ++x) {
             bool arrow = (std::abs(x - 7) + (y / 2) == 6 || (x >= 6 && x <= 9 && y >= 7 && y <= 12));
-            setPx(img, 45, x, y, arrow ? 148 : 88, arrow ? 152 : 90, arrow ? 158 : 96);
+            setPx(img, 69, x, y, arrow ? 148 : 88, arrow ? 152 : 90, arrow ? 158 : 96);
         }
     }
-    // 46: Farmland Top (tilled rows)
+    // 70: Farmland Top (tilled rows)
     for (int y = 0; y < 16; ++y) {
         for (int x = 0; x < 16; ++x) {
             bool furrow = (y % 4 == 0);
             int n = static_cast<int>(pixHash(x, y, 146) % 11) - 5;
-            setPx(img, 46, x, y, clampByte((furrow ? 64 : 104) + n), clampByte((furrow ? 42 : 70) + n), clampByte((furrow ? 28 : 46) + n));
+            setPx(img, 70, x, y, clampByte((furrow ? 64 : 104) + n), clampByte((furrow ? 42 : 70) + n), clampByte((furrow ? 28 : 46) + n));
         }
     }
 
@@ -1108,11 +1215,18 @@ void WorldRenderer3D::rebuildWorldMesh(const World3DSnapshot& snap) {
         float bz = static_cast<float>(v.dz);
         float sx = 1.0f, sy = 1.0f, sz = 1.0f;
 
-        // Subtle height nuance for Minecraft authenticity: only recess exposed top water/lava (no cracks between stacked layers!), slabs half-height!
+        // Authentic Minecraft silhouette proportions for non-full blocks
         if (v.matId == 15 || v.matId == 17) {
             sy = ((v.faceMask & 1u) != 0) ? 0.88f : 1.0f;
-        } else if (v.matId == 39) {
-            sy = 0.55f;
+        } else if (v.matId == 39) { // slabs
+            sy = 0.52f;
+        } else if (v.matId == 59) { // carpets / snow layer / cobweb
+            sy = 0.14f;
+        } else if (v.matId == 57) { // fences / walls / ladders
+            bx += 0.24f; bz += 0.24f;
+            sx = 0.52f; sy = 1.0f; sz = 0.52f;
+        } else if (v.matId == 22) { // redstone / rails / repeaters
+            sy = 0.18f;
         } else if (v.matId == 18) { // chest slightly inset
             bx += 0.06f; bz += 0.06f;
             sx = 0.88f; sy = 0.88f; sz = 0.88f;
@@ -1683,15 +1797,20 @@ bool WorldRenderer3D::raycastGroundPlane(
 }
 
 const char* WorldRenderer3D::materialName(uint8_t matId) {
-    static const char* names[40] = {
-        "Air", "Grass Block", "Dirt", "Farmland / Soil", "Stone",
-        "Cobblestone", "Stone Bricks", "Deepslate", "Sand", "Gravel",
-        "Wood Planks", "Wood Log", "Leaves", "Crops / Sugarcane", "Glass",
-        "Water", "Ice", "Lava", "Chest / Container", "Hopper",
-        "Piston", "Observer / Machine", "Redstone", "Sea Lantern / Light", "Iron / Quartz",
-        "Gold / Yellow", "Diamond / Prismarine", "Emerald / Slime", "Ore", "Obsidian",
-        "Bedrock", "Netherrack", "Nether Bricks", "Soul Sand", "Shulker / Purple",
-        "Red Block", "Blue Block", "Orange / Copper", "Dark Concrete", "Stone Slab"
+    static const char* names[64] = {
+        "Air", "Grass Block", "Dirt / Path", "Farmland / Mud", "Stone",
+        "Cobblestone", "Stone Bricks", "Deepslate / Blackstone", "Sand", "Gravel / Tuff",
+        "Wood Planks", "Wood Log", "Leaves", "Crops / Flora", "Glass / Pane",
+        "Water", "Ice", "Lava / Fire", "Chest / Container", "Hopper / Fixture",
+        "Piston", "Machine / Furnace", "Redstone / Rail", "Light / Lantern", "Iron / Quartz",
+        "Gold / Yellow", "Diamond / Lapis", "Emerald / Green", "Ore", "Obsidian / Portal",
+        "Bedrock / Netherite", "Netherrack", "Nether Bricks", "Soul Sand", "Shulker / Purple",
+        "Red Block", "Blue Block", "Orange / Copper", "Dark Concrete", "Slab",
+        "Block", "Block", "Block", "Block", "Block",
+        "Block", "Block", "Sculk", "Amethyst / Purpur", "Magma / Crimson",
+        "Warped / Prismarine", "Cherry / Pink", "Bamboo / Moss", "Dark Wood", "Birch / Pale Wood",
+        "Stairs", "Bricks / Terracotta", "Fence / Wall", "Door / Bed / Sign", "Carpet / Snow",
+        "End Stone / Sandstone", "Granite / Brown", "Portal Frame / Special", "Block"
     };
-    return (matId < 40) ? names[matId] : "Block";
+    return (matId < 64) ? names[matId] : "Block";
 }

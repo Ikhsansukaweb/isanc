@@ -15,6 +15,7 @@
 
 ThemeColors g_theme;
 FontPack g_fonts;
+float g_ui_scale = 1.0f;
 
 namespace {
 std::unordered_map<ImGuiID, float> g_toggle_anim;
@@ -258,6 +259,24 @@ void apply_lucifer_theme(int preset, float rounding, const float* custom_rgb) {
     c[ImGuiCol_TableRowBgAlt]        = ImVec4(1, 1, 1, 0.022f);
 }
 
+void apply_responsive_scale(float scale, float rounding) {
+    float s_clamped = std::clamp(scale, 0.68f, 1.50f);
+    g_ui_scale = s_clamped;
+    ImGuiIO& io = ImGui::GetIO();
+    io.FontGlobalScale = s_clamped;
+    ImGuiStyle& s = ImGui::GetStyle();
+    float r = rounding * s_clamped;
+    s.ChildRounding     = r;
+    s.FrameRounding     = std::max(4.5f, r * 0.82f);
+    s.PopupRounding     = r + 2.5f * s_clamped;
+    s.GrabRounding      = std::max(4.5f, r * 0.75f);
+    s.TabRounding       = r * 0.78f;
+    s.WindowPadding     = ImVec2(std::round(11.0f * s_clamped), std::round(9.0f * s_clamped));
+    s.FramePadding      = ImVec2(std::round(8.0f * s_clamped), std::round(4.5f * s_clamped));
+    s.ItemSpacing       = ImVec2(std::round(7.0f * s_clamped), std::round(6.0f * s_clamped));
+    s.ScrollbarSize     = std::max(7.0f, 9.0f * s_clamped);
+}
+
 void RenderAnimatedBackdrop(ImDrawList* dl, ImVec2 pos, ImVec2 size, float time_sec, float intensity) {
     if (!dl || size.x <= 4.0f || size.y <= 4.0f) return;
 
@@ -313,8 +332,8 @@ void RenderAnimatedBackdrop(ImDrawList* dl, ImVec2 pos, ImVec2 size, float time_
 bool ToggleSwitch(const char* id, bool* v) {
     ImVec2 p = ImGui::GetCursorScreenPos();
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    float h = 21.0f;
-    float w = 40.0f;
+    float h = sc(21.0f);
+    float w = sc(40.0f);
     float r = h * 0.5f;
 
     ImGui::InvisibleButton(id, ImVec2(w, h));
@@ -361,8 +380,8 @@ bool ToggleSwitch(const char* id, bool* v) {
 
 void StatusPill(const char* text, ImVec4 color, ImVec4 bg) {
     ImVec2 ts = ImGui::CalcTextSize(text);
-    float dot_space = 12.0f;
-    ImVec2 pad(10.0f, 4.0f);
+    float dot_space = sc(12.0f);
+    ImVec2 pad(sc(9.0f), sc(3.5f));
     ImVec2 p = ImGui::GetCursorScreenPos();
     ImVec2 sz(ts.x + pad.x * 2 + dot_space, ts.y + pad.y * 2);
     ImDrawList* dl = ImGui::GetWindowDrawList();
@@ -370,9 +389,9 @@ void StatusPill(const char* text, ImVec4 color, ImVec4 bg) {
     dl->AddRectFilled(p, ImVec2(p.x + sz.x, p.y + sz.y), ImGui::GetColorU32(bg), rr);
     dl->AddRect(p, ImVec2(p.x + sz.x, p.y + sz.y),
                 ImGui::GetColorU32(ImVec4(color.x, color.y, color.z, 0.45f)), rr, 0, 1.1f);
-    ImVec2 dc(p.x + pad.x + 3.5f, p.y + sz.y * 0.5f);
-    dl->AddCircleFilled(dc, 5.2f, ImGui::GetColorU32(ImVec4(color.x, color.y, color.z, 0.25f)), 14);
-    dl->AddCircleFilled(dc, 3.0f, ImGui::GetColorU32(color), 14);
+    ImVec2 dc(p.x + pad.x + sc(3.5f), p.y + sz.y * 0.5f);
+    dl->AddCircleFilled(dc, sc(5.0f), ImGui::GetColorU32(ImVec4(color.x, color.y, color.z, 0.25f)), 14);
+    dl->AddCircleFilled(dc, sc(2.8f), ImGui::GetColorU32(color), 14);
     dl->AddText(ImVec2(p.x + pad.x + dot_space, p.y + pad.y), ImGui::GetColorU32(color), text);
     ImGui::Dummy(sz);
 }
@@ -444,7 +463,7 @@ bool SubtleButton(const char* label, ImVec2 size) {
 
 bool BeginCard(const char* id, const char* title, ImVec2 size) {
     ImGui::PushStyleColor(ImGuiCol_ChildBg, g_theme.bg_card);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14, 12));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(sc(13.0f), sc(11.0f)));
     ImGuiChildFlags cflags = ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding;
     if (size.y == 0.0f) cflags |= ImGuiChildFlags_AutoResizeY;
     bool ok = ImGui::BeginChild(id, size, cflags);
@@ -455,16 +474,16 @@ bool BeginCard(const char* id, const char* title, ImVec2 size) {
         float text_h = ImGui::GetTextLineHeight();
         dl->AddRectFilled(
             ImVec2(tp.x, tp.y + 1.5f),
-            ImVec2(tp.x + 3.5f, tp.y + text_h - 1.5f),
+            ImVec2(tp.x + sc(3.5f), tp.y + text_h - 1.5f),
             ImGui::GetColorU32(g_theme.accent),
             2.0f
         );
-        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 10.0f);
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + sc(10.0f));
         ImGui::TextColored(g_theme.text_primary, "%s", title);
         if (g_fonts.semibold) ImGui::PopFont();
-        ImGui::Dummy(ImVec2(0, 2.0f));
+        ImGui::Dummy(ImVec2(0, sc(2.0f)));
         ImGui::Separator();
-        ImGui::Dummy(ImVec2(0, 3.0f));
+        ImGui::Dummy(ImVec2(0, sc(3.0f)));
     }
     return ok;
 }

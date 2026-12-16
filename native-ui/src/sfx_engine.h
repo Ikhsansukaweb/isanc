@@ -13,6 +13,7 @@ enum class SfxKind : uint8_t {
     Error,
     Toast,
     Unlock,
+    PlanetImpact,
 };
 
 class SfxEngine {

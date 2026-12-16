@@ -72,6 +72,8 @@ constexpr int kCustomThemeId = 7;
 
 extern ThemeColors g_theme;
 extern FontPack g_fonts;
+extern float g_ui_scale;
+inline float sc(float px) { return px * g_ui_scale; }
 
 const ThemePresetInfo* get_theme_presets();
 bool parse_hex_rgb(const std::string& hex, float out_rgb[3]);
@@ -84,6 +86,7 @@ float anim_damp(float current, float target, float speed, float dt);
 
 void load_isanc_fonts(const std::string& asset_dir, float ui_scale = 1.0f);
 void apply_lucifer_theme(int preset, float rounding = 11.0f, const float* custom_rgb = nullptr);
+void apply_responsive_scale(float scale, float rounding = 11.0f);
 void RenderAnimatedBackdrop(ImDrawList* dl, ImVec2 pos, ImVec2 size, float time_sec, float intensity = 1.0f);
 
 struct ChatLine;

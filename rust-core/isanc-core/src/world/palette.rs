@@ -31,6 +31,14 @@ impl BlockStateInfo {
     pub fn is_lava(self) -> bool {
         (self.flags & (1 << 4)) != 0
     }
+    #[inline]
+    pub fn is_non_occluding(self) -> bool {
+        (self.flags & (1 << 5)) != 0
+    }
+    #[inline]
+    pub fn is_low_collision(self) -> bool {
+        (self.flags & (1 << 6)) != 0
+    }
 }
 
 pub struct BlockPalette {
@@ -135,10 +143,18 @@ impl BlockPalette {
         if let Some(&st) = self.hash_to_state.get(&runtime_id) {
             return st;
         }
+        if runtime_id == self.air_runtime_id || runtime_id == self.air_hash {
+            return BlockStateInfo {
+                name_idx: 0,
+                mat_id: 0,
+                flags: (1 << 0) | (1 << 5),
+            };
+        }
+        // Unknown non-air block state -> render as visible solid block instead of an invisible hole!
         BlockStateInfo {
             name_idx: 0,
-            mat_id: 0,
-            flags: 1,
+            mat_id: 4,
+            flags: 1 << 1,
         }
     }
 
@@ -306,14 +322,22 @@ impl SessionPalette {
 
     #[inline]
     pub fn get(&self, runtime_id: u32) -> BlockStateInfo {
+        if runtime_id == self.air_id {
+            return BlockStateInfo {
+                name_idx: 0,
+                mat_id: 0,
+                flags: (1 << 0) | (1 << 5),
+            };
+        }
         if self.use_hashes {
             if let Some(&st) = PALETTE.hash_to_state.get(&runtime_id) {
                 return st;
             }
+            // Unknown non-air hash -> render as visible stone-type block rather than missing hole!
             return BlockStateInfo {
                 name_idx: 0,
-                mat_id: 0,
-                flags: 1,
+                mat_id: 4,
+                flags: 1 << 1,
             };
         }
         if let Some(ref custom) = self.custom_states {
@@ -355,21 +379,30 @@ fn classify_custom_block(full_name: &str) -> (u8, u8) {
         }
     }
     if short.contains("air") || short.contains("barrier") || short.contains("light_block") || short.contains("structure_void") {
-        return (0, 1 << 0);
+        return (0, (1 << 0) | (1 << 5));
     }
     let mat = if short.contains("obsidian") || short.contains("respawn_anchor") { 29 }
-        else if short.contains("bedrock") { 30 }
-        else if short.contains("lava") { 17 }
+        else if short.contains("bedrock") || short.contains("netherite") { 30 }
+        else if short.contains("lava") || short.contains("fire") { 17 }
         else if short.contains("water") { 15 }
         else if short.contains("glass") || short.contains("pane") { 14 }
         else if short.contains("ice") { 16 }
-        else if short.contains("chest") || short.contains("barrel") { 18 }
-        else if short.contains("hopper") || short.contains("anvil") { 19 }
+        else if short.contains("sculk") { 47 }
+        else if short.contains("amethyst") || short.contains("purpur") { 48 }
+        else if short.contains("chest") || short.contains("barrel") || short.contains("bookshelf") { 18 }
+        else if short.contains("hopper") || short.contains("anvil") || short.contains("cauldron") || short.contains("chain") { 19 }
         else if short.contains("piston") { 20 }
-        else if short.contains("furnace") || short.contains("observer") || short.contains("dispenser") || short.contains("dropper") { 21 }
-        else if short.contains("redstone") || short.contains("rail") { 22 }
-        else if short.contains("lantern") || short.contains("torch") || short.contains("glowstone") || short.contains("beacon") { 23 }
-        else if short.contains("shulker") || short.contains("amethyst") || short.contains("purpur") { 34 }
+        else if short.contains("furnace") || short.contains("observer") || short.contains("dispenser") || short.contains("dropper") || short.contains("spawner") { 21 }
+        else if short.contains("redstone") || short.contains("rail") || short.contains("repeater") || short.contains("comparator") { 22 }
+        else if short.contains("lantern") || short.contains("torch") || short.contains("glowstone") || short.contains("beacon") || short.contains("candle") { 23 }
+        else if short.contains("shulker") || short.contains("purple_") || short.contains("magenta_") { 34 }
+        else if short.contains("cherry_") || short.contains("pink_") || short.contains("coral") { 51 }
+        else if short.contains("bamboo") || short.contains("moss") || short.contains("cactus") { 52 }
+        else if short.contains("warped_") || short.contains("prismarine") || short.contains("cyan_") { 50 }
+        else if short.contains("stairs") { 55 }
+        else if short.contains("fence") || short.contains("_wall") || short.contains("ladder") { 57 }
+        else if short.contains("door") || short.contains("bed") || short.contains("sign") { 58 }
+        else if short.contains("carpet") || short.contains("snow_layer") || short.contains("web") { 59 }
         else if short.contains("deepslate") || short.contains("blackstone") || short.contains("basalt") { 7 }
         else if short.contains("cobblestone") || short.contains("cobbled") { 5 }
         else if short.contains("brick") || short.contains("smooth_stone") { 6 }
@@ -377,26 +410,36 @@ fn classify_custom_block(full_name: &str) -> (u8, u8) {
         else if short.contains("grass") { 1 }
         else if short.contains("dirt") { 2 }
         else if short.contains("sand") { 8 }
-        else if short.contains("gravel") || short.contains("clay") { 9 }
+        else if short.contains("gravel") || short.contains("clay") || short.contains("tuff") { 9 }
         else if short.contains("log") || short.contains("wood") { 11 }
         else if short.contains("plank") { 10 }
         else if short.contains("leaves") { 12 }
         else if short.contains("netherrack") || short.contains("magma") { 31 }
         else if short.contains("soul_") { 33 }
-        else if short.contains("diamond") || short.contains("prismarine") { 26 }
-        else if short.contains("emerald") || short.contains("slime") { 27 }
+        else if short.contains("diamond") || short.contains("lapis") { 26 }
+        else if short.contains("emerald") || short.contains("slime") || short.contains("green_") || short.contains("lime_") { 27 }
         else if short.contains("ore") || short.contains("debris") { 28 }
-        else if short.contains("gold") { 25 }
-        else if short.contains("iron") || short.contains("quartz") || short.contains("snow") { 24 }
+        else if short.contains("gold") || short.contains("yellow_") { 25 }
+        else if short.contains("copper") || short.contains("orange_") { 37 }
+        else if short.contains("red_") { 35 }
+        else if short.contains("blue_") { 36 }
+        else if short.contains("black_") || short.contains("gray_") { 38 }
+        else if short.contains("iron") || short.contains("quartz") || short.contains("snow") || short.contains("white_") { 24 }
         else { 4 };
     let mut flags = 1u8 << 1; // solid
-    if mat == 15 { flags = 1u8 << 3; } // water (non-solid)
-    if mat == 17 { flags = (1u8 << 4) | (1u8 << 2); } // lava (non-solid)
+    if !is_occluding_mat(mat) {
+        flags |= 1u8 << 5;
+    }
+    if matches!(mat, 39 | 59) {
+        flags |= 1u8 << 6;
+    }
+    if mat == 15 { flags = (1u8 << 3) | (1u8 << 5); } // water (non-solid, non-occluding)
+    if mat == 17 { flags = (1u8 << 4) | (1u8 << 2) | (1u8 << 5); } // lava
     (mat, flags)
 }
 
 /// Non-occluding materials (transparent / partial geometry) must NOT hide adjacent full cubes
-/// so the 3D map never has see-through holes behind slabs, chests, glass, water, lava, crops, etc.
+/// so the 3D map never has see-through holes behind slabs, stairs, fences, chests, glass, water, lava, crops, etc.
 #[inline]
 pub fn is_occluding_mat(mat_id: u8) -> bool {
     !matches!(
@@ -410,9 +453,14 @@ pub fn is_occluding_mat(mat_id: u8) -> bool {
         | 17 // lava / fire
         | 18 // chest / barrel / workstation
         | 19 // hopper / cauldron / anvil
+        | 20 // piston
         | 22 // redstone / rail / lever
         | 23 // torch / lantern
         | 39 // slabs
+        | 55 // stairs
+        | 57 // fences / walls / ladders
+        | 58 // doors / trapdoors / beds / signs
+        | 59 // carpets / snow layer / cobweb
     )
 }
 

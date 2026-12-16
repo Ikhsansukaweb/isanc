@@ -16,6 +16,8 @@ pub struct QuarryConfig {
     pub stop_on_lava: bool,
     #[serde(default = "def_true", alias = "bridgeHoles")]
     pub auto_bridge: bool,
+    #[serde(default)]
+    pub team_mode: bool,
     #[serde(default, alias = "x1")]
     pub min_x: i32,
     #[serde(default, alias = "x2")]
@@ -52,6 +54,7 @@ impl Default for QuarryConfig {
             shard_3x3x1: true,
             stop_on_lava: true,
             auto_bridge: true,
+            team_mode: false,
             min_x: 0,
             max_x: 0,
             min_y: 0,
@@ -98,6 +101,9 @@ pub struct QuarrySnapshot {
     pub lane_total: i32,
     pub layer_current: i32,
     pub layer_total: i32,
+    pub team_mode: bool,
+    pub team_slot: usize,
+    pub team_total: usize,
     pub tunnel: QuarryTunnelSnap,
     pub stats: QuarryStatsSnap,
 }
@@ -146,6 +152,8 @@ pub struct QuarryEngine {
     lane_step: i32,
     lanes_per_layer: usize,
     total_layers: usize,
+    pub team_slot: usize,
+    pub team_total: usize,
 }
 
 impl Default for QuarryEngine {
@@ -176,6 +184,8 @@ impl QuarryEngine {
             lane_step: 0,
             lanes_per_layer: 0,
             total_layers: 0,
+            team_slot: 0,
+            team_total: 1,
         }
     }
 
@@ -210,6 +220,24 @@ impl QuarryEngine {
     }
 
     pub fn start(&mut self, cfg: QuarryConfig, bot_x: f64, bot_y: f64, bot_z: f64, yaw: f32) {
+        self.start_team(cfg, bot_x, bot_y, bot_z, yaw, 0, 1);
+    }
+
+    /// Team-aware Quarry/Tunnel start:
+    /// - In `area`/`box` mode: partitions zigzag lanes across `(team_slot, team_total)` so bots mine separate lanes in parallel!
+    /// - In `tunnel` mode: offsets parallel shafts laterally so bots never walk single-file in the same shaft!
+    pub fn start_team(
+        &mut self,
+        cfg: QuarryConfig,
+        bot_x: f64,
+        bot_y: f64,
+        bot_z: f64,
+        yaw: f32,
+        team_slot: usize,
+        team_total: usize,
+    ) {
+        self.team_slot = team_slot;
+        self.team_total = team_total.max(1);
         self.config = cfg;
         if self.config.dir.is_empty()
             || self.config.dir.eq_ignore_ascii_case("auto")
@@ -217,10 +245,19 @@ impl QuarryEngine {
         {
             self.config.dir = Self::yaw_to_dir(yaw);
         }
-        self.anchor_x = bot_x.floor() as i32;
+        let (fx, fz) = Self::dir_vec(&self.config.dir);
+        let (px, pz) = (-fz, fx);
+        // Lateral shaft offset in Team Tunnel mode so each teammate digs an independent parallel tunnel!
+        let shaft_off = if self.config.team_mode && self.team_total > 1 && !matches!(self.config.mode.to_ascii_lowercase().as_str(), "area" | "box") {
+            let spacing = if self.config.shard_3x3x1 { 4 } else { 2 };
+            (self.team_slot as i32 - (self.team_total as i32 / 2)) * spacing
+        } else {
+            0
+        };
+        self.anchor_x = bot_x.floor() as i32 + px * shaft_off;
         // Bedrock eye_y = feet_y + 1.62; convert to standing feet block Y cleanly
         self.anchor_y = (bot_y - 1.5).floor() as i32;
-        self.anchor_z = bot_z.floor() as i32;
+        self.anchor_z = bot_z.floor() as i32 + pz * shaft_off;
         self.tunnel_step = 0;
         self.current_slice_y = self.anchor_y;
         self.broken_count = 0;
@@ -290,6 +327,10 @@ impl QuarryEngine {
 
             for (layer_idx, &sy) in layer_ys.iter().enumerate() {
                 for (lane_i, &cc) in cross_centers.iter().enumerate() {
+                    // Team Area Mine partitioning: assign every N-th lane to each bot!
+                    if self.config.team_mode && self.team_total > 1 && (lane_i % self.team_total) != self.team_slot {
+                        continue;
+                    }
                     // Zigzag (boustrophedon): even lanes go forward (+1), odd lanes go backward (-1)
                     let forward = (lane_i % 2 == 0) ^ (layer_idx % 2 == 1);
                     let (start_x, start_z, fx, fz) = if along_x {
@@ -609,6 +650,9 @@ impl QuarryEngine {
             lane_total: self.lanes_per_layer as i32,
             layer_current: layer_cur,
             layer_total: self.total_layers as i32,
+            team_mode: self.config.team_mode,
+            team_slot: self.team_slot,
+            team_total: self.team_total.max(1),
             tunnel: QuarryTunnelSnap {
                 dir: self.config.dir.clone(),
                 step: cur_step,

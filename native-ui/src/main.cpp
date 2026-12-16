@@ -131,6 +131,7 @@ struct AppAnimState {
     float splash_t = 0.0f;
     bool splash_done = false;
     bool splash_chime_played = false;
+    bool splash_impact_played = false;
 
     int prev_page = 0;
     float page_fade_t = 1.0f;
@@ -156,19 +157,25 @@ static bool looks_like_license_token(const char* raw) {
 }
 
 // ========================================================================= //
-// Cinematic Boot Splash Animation (~1.85s, skippable on click/Space/Enter)
+// Cinematic 3-Act Boot Intro: Rocket Smashes Planet -> Shatters -> ISANC Emerges
+// (~2.75s, skippable on click / Space / Enter, replayable from Settings)
 // ========================================================================= //
 static void render_boot_splash(UiState& ui, AppAnimState& anim, float time_sec, float dt) {
-    constexpr float kSplashDuration = 1.85f;
+    constexpr float kImpactAt = 1.05f;
+    constexpr float kSplashDuration = 2.75f;
     anim.splash_t += dt;
     if (!anim.splash_chime_played) {
         anim.splash_chime_played = true;
         g_sfx.play(SfxKind::IntroChime);
     }
+    if (!anim.splash_impact_played && anim.splash_t >= kImpactAt) {
+        anim.splash_impact_played = true;
+        g_sfx.play(SfxKind::PlanetImpact);
+    }
 
     if (ImGui::IsMouseClicked(0) || ImGui::IsKeyPressed(ImGuiKey_Space) || ImGui::IsKeyPressed(ImGuiKey_Enter)) {
         if (anim.splash_t > 0.25f) {
-            anim.splash_t = std::max(anim.splash_t, kSplashDuration - 0.18f);
+            anim.splash_t = std::max(anim.splash_t, kSplashDuration - 0.16f);
         }
     }
     if (anim.splash_t >= kSplashDuration) {
@@ -180,108 +187,320 @@ static void render_boot_splash(UiState& ui, AppAnimState& anim, float time_sec, 
     ImDrawList* dl = ImGui::GetWindowDrawList();
     ImVec2 wp = vp->WorkPos;
     ImVec2 ws = vp->WorkSize;
-    ImVec2 center(wp.x + ws.x * 0.5f, wp.y + ws.y * 0.5f - 18.0f);
+    float unit = std::clamp(std::min(ws.x / 1280.0f, ws.y / 760.0f), 0.62f, 1.35f);
 
     float p = anim.splash_t / kSplashDuration;
-    float fade_out = (p > 0.80f) ? (1.0f - (p - 0.80f) / 0.20f) : 1.0f;
+    float fade_out = (p > 0.86f) ? (1.0f - (p - 0.86f) / 0.14f) : 1.0f;
     float global_a = std::clamp(fade_out, 0.0f, 1.0f);
 
-    RenderAnimatedBackdrop(dl, wp, ws, time_sec, 1.25f * global_a);
-
-    // Expanding shockwave pulse
-    float wave_t = ease_out_cubic(std::min(1.0f, anim.splash_t / 1.15f));
-    float wave_r = 40.0f + wave_t * 210.0f;
-    float wave_a = (1.0f - wave_t) * 0.45f * global_a;
-    dl->AddCircle(center, wave_r, ImGui::GetColorU32(ImVec4(g_theme.accent.x, g_theme.accent.y, g_theme.accent.z, wave_a)), 64, 2.2f);
-
-    // Dual rotating neon HUD rings around logo
-    float logo_pop = ease_out_back(std::min(1.0f, anim.splash_t / 0.58f));
-    float logo_sz = 92.0f * std::max(0.01f, logo_pop);
-    float ring_r1 = 68.0f * logo_pop;
-    float ring_r2 = 79.0f * logo_pop;
-
-    // Soft radial aura behind logo
-    for (int i = 5; i >= 1; --i) {
-        float rr = (58.0f + i * 18.0f) * logo_pop;
-        float aa = (0.045f * (6 - i)) * global_a;
-        dl->AddCircleFilled(center, rr, ImGui::GetColorU32(ImVec4(g_theme.accent.x, g_theme.accent.y, g_theme.accent.z, aa)), 48);
+    // Impact camera screen-shake
+    float shake_x = 0.0f, shake_y = 0.0f;
+    if (anim.splash_t >= kImpactAt && anim.splash_t < kImpactAt + 0.52f) {
+        float st = (anim.splash_t - kImpactAt) / 0.52f;
+        float mag = (1.0f - st) * (1.0f - st) * 18.0f * unit;
+        shake_x = std::sin(anim.splash_t * 118.0f) * mag;
+        shake_y = std::cos(anim.splash_t * 94.0f) * mag * 0.8f;
     }
 
-    float rot1 = time_sec * 1.45f;
-    float rot2 = -time_sec * 0.95f;
-    for (int seg = 0; seg < 3; ++seg) {
-        float a0 = rot1 + seg * 2.094395f;
-        dl->PathArcTo(center, ring_r1, a0, a0 + 1.25f, 24);
-        dl->PathStroke(ImGui::GetColorU32(ImVec4(g_theme.accent.x, g_theme.accent.y, g_theme.accent.z, 0.85f * global_a)), 0, 2.6f);
-    }
-    for (int seg = 0; seg < 2; ++seg) {
-        float a0 = rot2 + seg * 3.14159f;
-        dl->PathArcTo(center, ring_r2, a0, a0 + 1.80f, 28);
-        dl->PathStroke(ImGui::GetColorU32(ImVec4(g_theme.accent_hover.x, g_theme.accent_hover.y, g_theme.accent_hover.z, 0.45f * global_a)), 0, 1.5f);
+    ImVec2 center(wp.x + ws.x * 0.5f + shake_x, wp.y + ws.y * 0.5f - 12.0f * unit + shake_y);
+
+    // Deep cosmos gradient background + starfield
+    dl->AddRectFilledMultiColor(
+        wp, ImVec2(wp.x + ws.x, wp.y + ws.y),
+        IM_COL32(5, 8, 18, 255), IM_COL32(9, 13, 28, 255),
+        IM_COL32(6, 10, 22, 255), IM_COL32(3, 5, 13, 255)
+    );
+    RenderAnimatedBackdrop(dl, wp, ws, time_sec, 0.75f * global_a);
+
+    // Crisp twinkling deep-space stars
+    for (int i = 0; i < 64; ++i) {
+        float fi = static_cast<float>(i);
+        float sx = wp.x + std::fmod(fi * 173.3f + 41.0f, 1.0f) * ws.x;
+        float sy = wp.y + std::fmod(fi * 317.7f + 19.0f, 1.0f) * ws.y;
+        float tw = 0.30f + 0.70f * (0.5f + 0.5f * std::sin(time_sec * (2.5f + (i % 5)) + fi * 2.1f));
+        float sr = (0.9f + (i % 3) * 0.65f) * unit;
+        dl->AddCircleFilled(ImVec2(sx, sy), sr, IM_COL32(225, 238, 255, static_cast<int>(195 * tw * global_a)), 8);
     }
 
-    // Center logo rounded square
-    ImVec2 lmin(center.x - logo_sz * 0.5f, center.y - logo_sz * 0.5f);
-    ImVec2 lmax(center.x + logo_sz * 0.5f, center.y + logo_sz * 0.5f);
-    if (ui.art.logo.gl_id != 0) {
-        dl->AddImageRounded(
-            ImTextureRef(static_cast<ImTextureID>(ui.art.logo.gl_id)),
-            lmin, lmax, ImVec2(0, 0), ImVec2(1, 1),
-            IM_COL32(255, 255, 255, static_cast<int>(255 * global_a)),
-            20.0f * logo_pop
+    float planet_r = 66.0f * unit;
+    ImVec2 p_pos(center.x, center.y - 6.0f * unit);
+
+    // Helper: draw rotated quad/triangle around a pivot
+    auto rot_pt = [](ImVec2 orig, float ca, float sa, float lx, float ly) -> ImVec2 {
+        return ImVec2(orig.x + lx * ca - ly * sa, orig.y + lx * sa + ly * ca);
+    };
+
+    // ===================== ACT 1: PLANET + INCOMING ROCKET =====================
+    if (anim.splash_t < kImpactAt) {
+        float t1 = anim.splash_t / kImpactAt;
+        // Ease-in acceleration into planet!
+        float fly = t1 * t1 * (1.55f - 0.55f * t1);
+        fly = std::clamp(fly, 0.0f, 1.0f);
+
+        // Planetary back ring (tilted ellipse arc behind planet)
+        const int ring_segs = 32;
+        float rx_r = planet_r * 1.92f;
+        float ry_r = planet_r * 0.44f;
+        float tilt = -0.34f;
+        float ct = std::cos(tilt), st_r = std::sin(tilt);
+        auto ring_pt = [&](float ang) {
+            float ex = std::cos(ang) * rx_r;
+            float ey = std::sin(ang) * ry_r;
+            return ImVec2(p_pos.x + ex * ct - ey * st_r, p_pos.y + ex * st_r + ey * ct);
+        };
+        for (int s = 0; s < ring_segs / 2; ++s) {
+            float a0 = 3.14159265f + (s / static_cast<float>(ring_segs / 2)) * 3.14159265f;
+            float a1 = 3.14159265f + ((s + 1) / static_cast<float>(ring_segs / 2)) * 3.14159265f;
+            dl->AddLine(ring_pt(a0), ring_pt(a1), ImGui::GetColorU32(ImVec4(g_theme.accent.x, g_theme.accent.y, g_theme.accent.z, 0.45f * global_a)), 4.0f * unit);
+        }
+
+        // Planet atmosphere halo
+        for (int i = 5; i >= 1; --i) {
+            float hr = planet_r + i * 9.0f * unit;
+            float ha = (0.045f * (6 - i)) * global_a;
+            dl->AddCircleFilled(p_pos, hr, ImGui::GetColorU32(ImVec4(0.18f, 0.52f, 0.96f, ha)), 48);
+        }
+
+        // Shaded exoplanet body
+        dl->AddCircleFilled(p_pos, planet_r, IM_COL32(28, 52, 108, static_cast<int>(255 * global_a)), 56);
+        // Sunlit crescent highlight on upper-left
+        dl->AddCircleFilled(ImVec2(p_pos.x - planet_r * 0.16f, p_pos.y - planet_r * 0.16f), planet_r * 0.80f, IM_COL32(46, 98, 178, static_cast<int>(210 * global_a)), 48);
+        dl->AddCircleFilled(ImVec2(p_pos.x - planet_r * 0.28f, p_pos.y - planet_r * 0.28f), planet_r * 0.46f, IM_COL32(82, 174, 232, static_cast<int>(155 * global_a)), 36);
+        // Subtle craters & magma stress fractures just before impact
+        dl->AddCircleFilled(ImVec2(p_pos.x + planet_r * 0.24f, p_pos.y + planet_r * 0.18f), planet_r * 0.17f, IM_COL32(18, 34, 74, static_cast<int>(190 * global_a)), 24);
+        dl->AddCircleFilled(ImVec2(p_pos.x - planet_r * 0.30f, p_pos.y + planet_r * 0.26f), planet_r * 0.11f, IM_COL32(20, 38, 82, static_cast<int>(180 * global_a)), 20);
+        dl->AddCircleFilled(ImVec2(p_pos.x + planet_r * 0.14f, p_pos.y - planet_r * 0.32f), planet_r * 0.13f, IM_COL32(22, 46, 96, static_cast<int>(170 * global_a)), 20);
+        dl->AddCircle(p_pos, planet_r, ImGui::GetColorU32(ImVec4(0.45f, 0.84f, 1.0f, 0.65f * global_a)), 56, 2.0f * unit);
+
+        // Planetary front ring arc
+        for (int s = 0; s < ring_segs / 2; ++s) {
+            float a0 = (s / static_cast<float>(ring_segs / 2)) * 3.14159265f;
+            float a1 = ((s + 1) / static_cast<float>(ring_segs / 2)) * 3.14159265f;
+            dl->AddLine(ring_pt(a0), ring_pt(a1), ImGui::GetColorU32(ImVec4(g_theme.accent_hover.x, g_theme.accent_hover.y, g_theme.accent_hover.z, 0.78f * global_a)), 4.5f * unit);
+        }
+
+        // Rocket curved trajectory from bottom-left directly into planet core!
+        ImVec2 r_start(wp.x + ws.x * 0.08f, wp.y + ws.y * 0.86f);
+        ImVec2 r_ctrl(wp.x + ws.x * 0.28f, wp.y + ws.y * 0.34f);
+        ImVec2 r_end(p_pos.x - planet_r * 0.12f, p_pos.y + planet_r * 0.06f);
+        auto bez = [&](float u) -> ImVec2 {
+            float inv = 1.0f - u;
+            return ImVec2(
+                inv * inv * r_start.x + 2.0f * inv * u * r_ctrl.x + u * u * r_end.x,
+                inv * inv * r_start.y + 2.0f * inv * u * r_ctrl.y + u * u * r_end.y
+            );
+        };
+
+        // Glowing exhaust trail particles behind rocket
+        for (int k = 1; k <= 24; ++k) {
+            float u = fly - k * 0.017f;
+            if (u < 0.0f) continue;
+            ImVec2 tp = bez(u);
+            float frac = 1.0f - static_cast<float>(k) / 24.0f;
+            float pr = (3.0f + (1.0f - frac) * 11.0f) * unit;
+            ImVec4 col = (k < 6)
+                ? ImVec4(1.0f, 0.85f, 0.30f, 0.85f * frac * global_a)
+                : (k < 13)
+                    ? ImVec4(1.0f, 0.42f, 0.12f, 0.58f * frac * global_a)
+                    : ImVec4(g_theme.accent.x, g_theme.accent.y, g_theme.accent.z, 0.32f * frac * global_a);
+            dl->AddCircleFilled(tp, pr, ImGui::GetColorU32(col), 14);
+        }
+
+        // Rocket heading tangent
+        ImVec2 rpos = bez(fly);
+        ImVec2 rprev = bez(std::max(0.0f, fly - 0.012f));
+        float ang = std::atan2(rpos.y - rprev.y, rpos.x - rprev.x);
+        float ca = std::cos(ang), sa = std::sin(ang);
+        float rs = 26.0f * unit;
+
+        // Animated plasma flame cone
+        float flick = 0.82f + 0.32f * std::sin(time_sec * 55.0f);
+        dl->AddTriangleFilled(
+            rot_pt(rpos, ca, sa, -rs * 0.85f, -rs * 0.28f),
+            rot_pt(rpos, ca, sa, -rs * 0.85f,  rs * 0.28f),
+            rot_pt(rpos, ca, sa, -rs * (1.85f + 0.45f * flick), 0.0f),
+            IM_COL32(255, 118, 24, static_cast<int>(240 * global_a))
         );
-    } else {
-        dl->AddRectFilled(lmin, lmax, ImGui::GetColorU32(ImVec4(g_theme.accent.x, g_theme.accent.y, g_theme.accent.z, global_a)), 20.0f);
+        dl->AddTriangleFilled(
+            rot_pt(rpos, ca, sa, -rs * 0.85f, -rs * 0.15f),
+            rot_pt(rpos, ca, sa, -rs * 0.85f,  rs * 0.15f),
+            rot_pt(rpos, ca, sa, -rs * (1.42f + 0.28f * flick), 0.0f),
+            IM_COL32(255, 245, 165, static_cast<int>(255 * global_a))
+        );
+
+        // Rocket swept fins
+        ImU32 fin_col = ImGui::GetColorU32(ImVec4(g_theme.accent.x, g_theme.accent.y, g_theme.accent.z, global_a));
+        dl->AddTriangleFilled(
+            rot_pt(rpos, ca, sa, -rs * 0.88f, -rs * 0.30f),
+            rot_pt(rpos, ca, sa, -rs * 0.18f, -rs * 0.30f),
+            rot_pt(rpos, ca, sa, -rs * 1.05f, -rs * 0.78f),
+            fin_col
+        );
+        dl->AddTriangleFilled(
+            rot_pt(rpos, ca, sa, -rs * 0.88f,  rs * 0.30f),
+            rot_pt(rpos, ca, sa, -rs * 0.18f,  rs * 0.30f),
+            rot_pt(rpos, ca, sa, -rs * 1.05f,  rs * 0.78f),
+            fin_col
+        );
+
+        // Rocket sleek fuselage body
+        dl->AddQuadFilled(
+            rot_pt(rpos, ca, sa, -rs * 0.86f, -rs * 0.32f),
+            rot_pt(rpos, ca, sa,  rs * 0.50f, -rs * 0.30f),
+            rot_pt(rpos, ca, sa,  rs * 0.50f,  rs * 0.30f),
+            rot_pt(rpos, ca, sa, -rs * 0.86f,  rs * 0.32f),
+            IM_COL32(236, 242, 252, static_cast<int>(255 * global_a))
+        );
+        // Pointed nose cone
+        dl->AddTriangleFilled(
+            rot_pt(rpos, ca, sa, rs * 0.48f, -rs * 0.30f),
+            rot_pt(rpos, ca, sa, rs * 0.48f,  rs * 0.30f),
+            rot_pt(rpos, ca, sa, rs * 1.24f,  0.0f),
+            IM_COL32(246, 72, 86, static_cast<int>(255 * global_a))
+        );
+        // Glowing cockpit porthole
+        ImVec2 win_c = rot_pt(rpos, ca, sa, rs * 0.08f, 0.0f);
+        dl->AddCircleFilled(win_c, rs * 0.18f, IM_COL32(18, 28, 48, 255), 16);
+        dl->AddCircleFilled(win_c, rs * 0.13f, ImGui::GetColorU32(g_theme.accent_hover), 16);
     }
-    dl->AddRect(lmin, lmax, ImGui::GetColorU32(ImVec4(g_theme.accent_hover.x, g_theme.accent_hover.y, g_theme.accent_hover.z, 0.85f * global_a)), 20.0f * logo_pop, 0, 2.0f);
 
-    // Staggered typography reveal
-    float txt_t = ease_out_cubic(std::clamp((anim.splash_t - 0.25f) / 0.50f, 0.0f, 1.0f));
-    float txt_a = txt_t * global_a;
-    float slide_y = (1.0f - txt_t) * 18.0f;
+    // ===================== ACT 2: PLANET SHATTER & SHOCKWAVES =====================
+    if (anim.splash_t >= kImpactAt) {
+        float et = anim.splash_t - kImpactAt;
 
-    if (g_fonts.title) ImGui::PushFont(g_fonts.title);
-    const char* brand = "ISANC";
-    ImVec2 bsz = ImGui::CalcTextSize(brand);
-    dl->AddText(
-        ImVec2(center.x - bsz.x * 0.5f, center.y + 92.0f + slide_y),
-        ImGui::GetColorU32(ImVec4(g_theme.text_primary.x, g_theme.text_primary.y, g_theme.text_primary.z, txt_a)),
-        brand
-    );
-    if (g_fonts.title) ImGui::PopFont();
+        // Blinding impact core flash (fades over 0.42s)
+        if (et < 0.45f) {
+            float fl = 1.0f - (et / 0.45f);
+            float fl_r = (planet_r * 1.2f + ease_out_cubic(et / 0.45f) * 260.0f * unit);
+            dl->AddCircleFilled(p_pos, fl_r, IM_COL32(255, 246, 220, static_cast<int>(215 * fl * fl * global_a)), 48);
+            dl->AddCircleFilled(p_pos, fl_r * 0.55f, ImGui::GetColorU32(ImVec4(g_theme.accent_hover.x, g_theme.accent_hover.y, g_theme.accent_hover.z, 0.85f * fl * global_a)), 48);
+        }
 
-    float sub_t = ease_out_cubic(std::clamp((anim.splash_t - 0.42f) / 0.45f, 0.0f, 1.0f));
-    const char* sub = "NATIVE BEDROCK ENGINE  •  v3.0";
-    ImVec2 ssz = ImGui::CalcTextSize(sub);
-    dl->AddText(
-        ImVec2(center.x - ssz.x * 0.5f, center.y + 122.0f + (1.0f - sub_t) * 12.0f),
-        ImGui::GetColorU32(ImVec4(g_theme.accent_hover.x, g_theme.accent_hover.y, g_theme.accent_hover.z, sub_t * global_a)),
-        sub
-    );
+        // Triple expanding shockwave rings
+        auto draw_wave = [&](float delay, float dur, float max_r, ImVec4 col, float thick) {
+            if (et < delay || et > delay + dur) return;
+            float u = (et - delay) / dur;
+            float eu = ease_out_cubic(u);
+            float a = (1.0f - u) * col.w * global_a;
+            dl->AddCircle(p_pos, 22.0f * unit + eu * max_r * unit, ImGui::GetColorU32(ImVec4(col.x, col.y, col.z, a)), 72, thick * (1.15f - 0.5f * u) * unit);
+        };
+        draw_wave(0.00f, 0.95f, 360.0f, ImVec4(1.0f, 0.92f, 0.72f, 0.88f), 4.5f);
+        draw_wave(0.06f, 1.10f, 440.0f, ImVec4(g_theme.accent.x, g_theme.accent.y, g_theme.accent.z, 0.82f), 3.2f);
+        draw_wave(0.14f, 1.15f, 520.0f, ImVec4(1.0f, 0.46f, 0.18f, 0.55f), 2.2f);
 
-    // Smooth shimmer loading bar
-    float bar_w = 280.0f;
-    float bar_h = 5.0f;
-    ImVec2 bmin(center.x - bar_w * 0.5f, center.y + 154.0f);
-    ImVec2 bmax(center.x + bar_w * 0.5f, bmin.y + bar_h);
-    dl->AddRectFilled(bmin, bmax, ImGui::GetColorU32(ImVec4(0.14f, 0.17f, 0.24f, 0.85f * global_a)), 3.0f);
-    float fill_frac = ease_out_cubic(std::min(1.0f, anim.splash_t / (kSplashDuration * 0.82f)));
-    dl->AddRectFilled(
-        bmin,
-        ImVec2(bmin.x + bar_w * fill_frac, bmax.y),
-        ImGui::GetColorU32(ImVec4(g_theme.accent.x, g_theme.accent.y, g_theme.accent.z, global_a)),
-        3.0f
-    );
+        // 28 Shattered glowing planet rock/magma shards flying outward!
+        float shard_fade = std::clamp(1.0f - (et / 1.55f), 0.0f, 1.0f);
+        if (shard_fade > 0.01f) {
+            constexpr int kShards = 28;
+            for (int i = 0; i < kShards; ++i) {
+                float fi = static_cast<float>(i);
+                float a = (fi / static_cast<float>(kShards)) * 6.2831853f + std::sin(fi * 3.7f) * 0.22f;
+                float speed = (155.0f + std::fmod(fi * 83.0f, 260.0f)) * unit;
+                float dist = ease_out_cubic(std::min(1.0f, et / 1.35f)) * speed + et * 48.0f * unit;
+                ImVec2 sc_pos(p_pos.x + std::cos(a) * dist, p_pos.y + std::sin(a) * dist);
+                float spin = fi * 1.1f + et * (2.6f + (i % 5) * 1.3f) * ((i % 2 == 0) ? 1.0f : -1.0f);
+                float cs = std::cos(spin), ss = std::sin(spin);
+                float sz = (8.0f + (i % 5) * 3.6f) * unit * (0.45f + 0.55f * shard_fade);
 
-    const char* stage = (p < 0.35f) ? "Loading Native Core..."
-                      : (p < 0.68f) ? "Loading 1.26.60 Palette..."
-                                    : "Verifying License...";
-    ImVec2 stsz = ImGui::CalcTextSize(stage);
-    dl->AddText(
-        ImVec2(center.x - stsz.x * 0.5f, bmax.y + 10.0f),
-        ImGui::GetColorU32(ImVec4(g_theme.text_muted.x, g_theme.text_muted.y, g_theme.text_muted.z, 0.85f * sub_t * global_a)),
-        stage
-    );
+                ImVec2 q[4] = {
+                    rot_pt(sc_pos, cs, ss, -sz * 0.95f, -sz * 0.42f),
+                    rot_pt(sc_pos, cs, ss,  sz * 0.35f, -sz * 0.82f),
+                    rot_pt(sc_pos, cs, ss,  sz * 1.02f,  sz * 0.32f),
+                    rot_pt(sc_pos, cs, ss, -sz * 0.38f,  sz * 0.78f)
+                };
+                bool magma = (i % 3 == 0);
+                ImU32 body_c = magma
+                    ? IM_COL32(235, 92, 34, static_cast<int>(235 * shard_fade * global_a))
+                    : IM_COL32(42, 86, 158, static_cast<int>(235 * shard_fade * global_a));
+                ImU32 edge_c = magma
+                    ? IM_COL32(255, 224, 120, static_cast<int>(240 * shard_fade * global_a))
+                    : ImGui::GetColorU32(ImVec4(g_theme.accent_hover.x, g_theme.accent_hover.y, g_theme.accent_hover.z, 0.85f * shard_fade * global_a));
+                dl->AddQuadFilled(q[0], q[1], q[2], q[3], body_c);
+                dl->AddQuad(q[0], q[1], q[2], q[3], edge_c, 1.4f * unit);
+            }
+        }
+
+        // 40 Flying golden & cyan spark streaks
+        float spark_fade = std::clamp(1.0f - (et / 1.25f), 0.0f, 1.0f);
+        if (spark_fade > 0.01f) {
+            for (int i = 0; i < 40; ++i) {
+                float fi = static_cast<float>(i);
+                float a = fi * 2.39996f;
+                float spd = (220.0f + std::fmod(fi * 119.0f, 340.0f)) * unit;
+                float d0 = ease_out_cubic(std::min(1.0f, et / 1.05f)) * spd;
+                float d1 = std::max(0.0f, d0 - (14.0f + (i % 4) * 6.0f) * unit * spark_fade);
+                ImVec2 s0(p_pos.x + std::cos(a) * d0, p_pos.y + std::sin(a) * d0);
+                ImVec2 s1(p_pos.x + std::cos(a) * d1, p_pos.y + std::sin(a) * d1);
+                ImU32 sc_col = (i % 2 == 0)
+                    ? IM_COL32(255, 214, 96, static_cast<int>(235 * spark_fade * global_a))
+                    : ImGui::GetColorU32(ImVec4(g_theme.accent_hover.x, g_theme.accent_hover.y, g_theme.accent_hover.z, 0.90f * spark_fade * global_a));
+                dl->AddLine(s1, s0, sc_col, 2.0f * unit);
+            }
+        }
+    }
+
+    // ===================== ACT 3: ISANC EMERGES FROM THE SHATTERED CORE =====================
+    if (anim.splash_t >= kImpactAt + 0.18f) {
+        float rev_t = std::clamp((anim.splash_t - (kImpactAt + 0.18f)) / 0.62f, 0.0f, 1.0f);
+        float pop = ease_out_back(rev_t);
+        float rev_a = ease_out_cubic(rev_t) * global_a;
+
+        // Radiant core aura
+        for (int i = 4; i >= 1; --i) {
+            float rr = (48.0f + i * 22.0f) * unit * pop;
+            float aa = (0.055f * (5 - i)) * rev_a;
+            dl->AddCircleFilled(p_pos, rr, ImGui::GetColorU32(ImVec4(g_theme.accent.x, g_theme.accent.y, g_theme.accent.z, aa)), 48);
+        }
+
+        // Logo icon pop
+        float logo_sz = 88.0f * unit * std::max(0.01f, pop);
+        ImVec2 lmin(p_pos.x - logo_sz * 0.5f, p_pos.y - logo_sz * 0.5f - 18.0f * unit);
+        ImVec2 lmax(lmin.x + logo_sz, lmin.y + logo_sz);
+        if (ui.art.logo.gl_id != 0) {
+            dl->AddImageRounded(
+                ImTextureRef(static_cast<ImTextureID>(ui.art.logo.gl_id)),
+                lmin, lmax, ImVec2(0, 0), ImVec2(1, 1),
+                IM_COL32(255, 255, 255, static_cast<int>(255 * rev_a)),
+                18.0f * unit * pop
+            );
+        } else {
+            dl->AddRectFilled(lmin, lmax, ImGui::GetColorU32(ImVec4(g_theme.accent.x, g_theme.accent.y, g_theme.accent.z, rev_a)), 18.0f * unit);
+        }
+        dl->AddRect(lmin, lmax, ImGui::GetColorU32(ImVec4(g_theme.accent_hover.x, g_theme.accent_hover.y, g_theme.accent_hover.z, 0.90f * rev_a)), 18.0f * unit * pop, 0, 2.2f * unit);
+
+        // Huge glowing ISANC wordmark
+        ImFont* tf = g_fonts.title ? g_fonts.title : ImGui::GetFont();
+        float title_px = 46.0f * unit * (0.85f + 0.15f * pop);
+        const char* brand = "I S A N C";
+        ImVec2 bsz = tf->CalcTextSizeA(title_px, FLT_MAX, 0.0f, brand);
+        float ty = lmax.y + 18.0f * unit + (1.0f - ease_out_cubic(rev_t)) * 18.0f * unit;
+        // Neon bloom shadow
+        dl->AddText(tf, title_px, ImVec2(p_pos.x - bsz.x * 0.5f + 2.0f, ty + 2.0f),
+                    ImGui::GetColorU32(ImVec4(g_theme.accent.x, g_theme.accent.y, g_theme.accent.z, 0.45f * rev_a)), brand);
+        dl->AddText(tf, title_px, ImVec2(p_pos.x - bsz.x * 0.5f, ty),
+                    ImGui::GetColorU32(ImVec4(g_theme.text_primary.x, g_theme.text_primary.y, g_theme.text_primary.z, rev_a)), brand);
+
+        // Subtitle + progress bar
+        float sub_t = ease_out_cubic(std::clamp((anim.splash_t - (kImpactAt + 0.42f)) / 0.45f, 0.0f, 1.0f));
+        const char* sub = "NATIVE BEDROCK SUITE  •  v3.0";
+        ImVec2 ssz = ImGui::CalcTextSize(sub);
+        dl->AddText(
+            ImVec2(p_pos.x - ssz.x * 0.5f, ty + bsz.y + 8.0f * unit),
+            ImGui::GetColorU32(ImVec4(g_theme.accent_hover.x, g_theme.accent_hover.y, g_theme.accent_hover.z, sub_t * global_a)),
+            sub
+        );
+
+        float bar_w = 270.0f * unit;
+        float bar_h = 5.0f * unit;
+        ImVec2 bmin(p_pos.x - bar_w * 0.5f, ty + bsz.y + 34.0f * unit);
+        ImVec2 bmax(p_pos.x + bar_w * 0.5f, bmin.y + bar_h);
+        dl->AddRectFilled(bmin, bmax, ImGui::GetColorU32(ImVec4(0.14f, 0.17f, 0.25f, 0.85f * rev_a)), 3.0f);
+        float fill_frac = ease_out_cubic(std::min(1.0f, anim.splash_t / (kSplashDuration * 0.88f)));
+        dl->AddRectFilled(
+            bmin, ImVec2(bmin.x + bar_w * fill_frac, bmax.y),
+            ImGui::GetColorU32(ImVec4(g_theme.accent.x, g_theme.accent.y, g_theme.accent.z, rev_a)), 3.0f
+        );
+    }
 }
 
 // ========================================================================= //
@@ -329,7 +548,10 @@ static void render_license_gate(UiState& ui, LicenseUiState& lic, float time_sec
     float shake_x = (lic.shake_t > 0.0f) ? (std::sin(lic.shake_t * 52.0f) * lic.shake_t * 22.0f) : 0.0f;
     float slide_y = (1.0f - e) * 28.0f;
 
-    ImVec2 card_sz(610.0f, 502.0f);
+    ImVec2 card_sz(
+        std::min(sc(610.0f), vp->WorkSize.x - 24.0f),
+        std::min(sc(508.0f), vp->WorkSize.y - 24.0f)
+    );
     ImVec2 card_pos(
         (vp->WorkSize.x - card_sz.x) * 0.5f + shake_x,
         (vp->WorkSize.y - card_sz.y) * 0.5f + slide_y
@@ -517,70 +739,80 @@ static void render_license_gate(UiState& ui, LicenseUiState& lic, float time_sec
 }
 
 // ========================================================================= //
-// Smooth Top Navbar with Sliding Glowing Pill + Audio SFX Mute Toggle
+// Responsive Top Navbar with Sliding Glowing Pill + Audio SFX Mute Toggle
 // ========================================================================= //
 static void render_top_navbar(UiState& ui, const BackendSnapshot& snap, LicenseUiState& lic, AppAnimState& anim, float dt) {
+    float nav_h = sc(56.0f);
+    float win_w_est = ImGui::GetMainViewport()->WorkSize.x;
+    bool narrow = win_w_est < 920.0f;
+    bool ultra_narrow = win_w_est < 740.0f;
+
     ImGui::PushStyleColor(ImGuiCol_ChildBg, g_theme.bg_nav);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14, 0));
-    if (ImGui::BeginChild("TopNavBar", ImVec2(-1, 58), ImGuiChildFlags_Borders)) {
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(sc(12.0f), 0));
+    if (ImGui::BeginChild("TopNavBar", ImVec2(-1, nav_h), ImGuiChildFlags_Borders)) {
         ImDrawList* dl = ImGui::GetWindowDrawList();
         ImVec2 nav_origin = ImGui::GetWindowPos();
-        float cur_x = 16.0f;
+        float cur_x = sc(14.0f);
+        float logo_d = sc(34.0f);
 
         if (ui.art.logo.gl_id != 0) {
-            ImGui::SetCursorPos(ImVec2(cur_x, 11.0f));
+            ImGui::SetCursorPos(ImVec2(cur_x, (nav_h - logo_d) * 0.5f));
             ImVec2 lp = ImGui::GetCursorScreenPos();
-            ImVec2 lp_max(lp.x + 36.0f, lp.y + 36.0f);
+            ImVec2 lp_max(lp.x + logo_d, lp.y + logo_d);
             dl->AddImageRounded(
                 ImTextureRef(static_cast<ImTextureID>(ui.art.logo.gl_id)),
                 lp, lp_max, ImVec2(0, 0), ImVec2(1, 1),
-                IM_COL32(255, 255, 255, 255), 10.0f
+                IM_COL32(255, 255, 255, 255), sc(9.0f)
             );
-            dl->AddRect(lp, lp_max, ImGui::GetColorU32(g_theme.accent), 10.0f, 0, 1.5f);
-            ImGui::Dummy(ImVec2(36.0f, 36.0f));
-            cur_x += 44.0f;
+            dl->AddRect(lp, lp_max, ImGui::GetColorU32(g_theme.accent), sc(9.0f), 0, 1.5f);
+            ImGui::Dummy(ImVec2(logo_d, logo_d));
+            cur_x += logo_d + sc(8.0f);
         }
 
-        ImGui::SetCursorPos(ImVec2(cur_x, 16.0f));
-        if (g_fonts.title) ImGui::PushFont(g_fonts.title);
-        ImVec2 tsz = ImGui::CalcTextSize("isanc");
-        ImGui::TextColored(g_theme.accent, "isanc");
-        if (g_fonts.title) ImGui::PopFont();
-        cur_x += tsz.x + 22.0f;
+        if (!ultra_narrow) {
+            if (g_fonts.title) ImGui::PushFont(g_fonts.title);
+            ImVec2 tsz = ImGui::CalcTextSize("isanc");
+            ImGui::SetCursorPos(ImVec2(cur_x, (nav_h - tsz.y) * 0.5f));
+            ImGui::TextColored(g_theme.accent, "isanc");
+            if (g_fonts.title) ImGui::PopFont();
+            cur_x += tsz.x + sc(16.0f);
+        }
 
-        struct NavItem { const char* label; int id; };
+        struct NavItem { const char* full; const char* compact; int id; };
         const NavItem navs[] = {
-            { FA_ROBOT "  Bots", 0 },
-            { FA_LIST "  List", 1 },
-            { FA_CODE "  Executor", 2 },
-            { FA_GLOBE "  Proxy", 3 },
-            { FA_COINS "  Economy", 4 },
-            { FA_WRENCH "  Tools", 5 },
+            { FA_ROBOT "  Bots",     FA_ROBOT " Bots",  0 },
+            { FA_LIST "  List",      FA_LIST " List",   1 },
+            { FA_CODE "  Executor",  FA_CODE " API",    2 },
+            { FA_GLOBE "  Proxy",    FA_GLOBE " Proxy", 3 },
+            { FA_COINS "  Economy",  FA_COINS " Eco",   4 },
+            { FA_WRENCH "  Tools",   FA_WRENCH " Tools",5 },
         };
 
-        // Precompute button bounds so we can render the smooth sliding pill BEHIND the active button
+        float btn_h = sc(32.0f);
+        float btn_y = (nav_h - btn_h) * 0.5f;
         float btn_x[6] = {};
         float btn_w[6] = {};
         float target_x = cur_x;
-        float target_w = 80.0f;
+        float target_w = sc(72.0f);
         bool active_in_main = false;
 
         if (g_fonts.semibold) ImGui::PushFont(g_fonts.semibold);
         float scan_x = cur_x;
         for (size_t ni = 0; ni < 6; ++ni) {
+            const char* lbl = narrow ? navs[ni].compact : navs[ni].full;
             btn_x[ni] = scan_x;
-            btn_w[ni] = ImGui::CalcTextSize(navs[ni].label).x + 26.0f;
+            btn_w[ni] = ImGui::CalcTextSize(lbl).x + (narrow ? sc(14.0f) : sc(22.0f));
             if (ui.active_top_page == navs[ni].id) {
                 target_x = btn_x[ni];
                 target_w = btn_w[ni];
                 active_in_main = true;
             }
-            scan_x += btn_w[ni] + 6.0f;
+            scan_x += btn_w[ni] + sc(4.0f);
         }
         if (g_fonts.semibold) ImGui::PopFont();
 
         if (active_in_main) {
-            if (!anim.nav_pill_init) {
+            if (!anim.nav_pill_init || !ui.app_cfg_edit.enableAnimations) {
                 anim.nav_pill_x = target_x;
                 anim.nav_pill_w = target_w;
                 anim.nav_pill_init = true;
@@ -588,14 +820,13 @@ static void render_top_navbar(UiState& ui, const BackendSnapshot& snap, LicenseU
                 anim.nav_pill_x = anim_damp(anim.nav_pill_x, target_x, 18.0f, dt);
                 anim.nav_pill_w = anim_damp(anim.nav_pill_w, target_w, 18.0f, dt);
             }
-            ImVec2 pmin(nav_origin.x + anim.nav_pill_x, nav_origin.y + 12.0f);
-            ImVec2 pmax(pmin.x + anim.nav_pill_w, nav_origin.y + 46.0f);
-            dl->AddRectFilled(pmin, pmax, ImGui::GetColorU32(g_theme.accent_dim), 10.0f);
-            dl->AddRect(pmin, pmax, ImGui::GetColorU32(ImVec4(g_theme.accent.x, g_theme.accent.y, g_theme.accent.z, 0.72f)), 10.0f, 0, 1.3f);
-            // Glowing bottom underline accent bar
+            ImVec2 pmin(nav_origin.x + anim.nav_pill_x, nav_origin.y + btn_y);
+            ImVec2 pmax(pmin.x + anim.nav_pill_w, nav_origin.y + btn_y + btn_h);
+            dl->AddRectFilled(pmin, pmax, ImGui::GetColorU32(g_theme.accent_dim), sc(9.0f));
+            dl->AddRect(pmin, pmax, ImGui::GetColorU32(ImVec4(g_theme.accent.x, g_theme.accent.y, g_theme.accent.z, 0.72f)), sc(9.0f), 0, 1.3f);
             dl->AddRectFilled(
-                ImVec2(pmin.x + 12.0f, pmax.y - 2.5f),
-                ImVec2(pmax.x - 12.0f, pmax.y),
+                ImVec2(pmin.x + sc(10.0f), pmax.y - 2.5f),
+                ImVec2(pmax.x - sc(10.0f), pmax.y),
                 ImGui::GetColorU32(g_theme.accent),
                 2.0f
             );
@@ -603,18 +834,19 @@ static void render_top_navbar(UiState& ui, const BackendSnapshot& snap, LicenseU
 
         for (size_t ni = 0; ni < 6; ++ni) {
             const auto& n = navs[ni];
+            const char* lbl = narrow ? n.compact : n.full;
             bool active = (ui.active_top_page == n.id);
-            ImGui::SetCursorPos(ImVec2(btn_x[ni], 12.0f));
+            ImGui::SetCursorPos(ImVec2(btn_x[ni], btn_y));
             ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0, 0, 0, 0));
             ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(g_theme.accent.x, g_theme.accent.y, g_theme.accent.z, 0.14f));
             ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(g_theme.accent.x, g_theme.accent.y, g_theme.accent.z, 0.24f));
             ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0, 0, 0, 0));
             ImGui::PushStyleColor(ImGuiCol_Text, active ? g_theme.text_primary : g_theme.text_muted);
-            ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 10.0f);
-            ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(12, 6));
+            ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, sc(9.0f));
+            ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(sc(8.0f), sc(4.0f)));
 
             if (g_fonts.semibold) ImGui::PushFont(g_fonts.semibold);
-            if (ImGui::Button(n.label, ImVec2(btn_w[ni], 34.0f))) {
+            if (ImGui::Button(lbl, ImVec2(btn_w[ni], btn_h))) {
                 if (ui.active_top_page != n.id) {
                     ui.active_top_page = n.id;
                     g_sfx.play(SfxKind::TabSwitch);
@@ -630,35 +862,37 @@ static void render_top_navbar(UiState& ui, const BackendSnapshot& snap, LicenseU
         // Right-side Quick Theme Swatches + SFX Mute + License Pill + Settings
         float win_w = ImGui::GetWindowWidth();
         const ThemePresetInfo* presets = get_theme_presets();
+        const char* set_lbl = ultra_narrow ? FA_GEAR "##set" : (FA_GEAR "  Settings");
         if (g_fonts.semibold) ImGui::PushFont(g_fonts.semibold);
-        float settings_w = std::max(114.0f, ImGui::CalcTextSize(FA_GEAR "  Settings").x + 28.0f);
+        float settings_w = ultra_narrow ? sc(36.0f) : std::max(sc(96.0f), ImGui::CalcTextSize(set_lbl).x + sc(22.0f));
         if (g_fonts.semibold) ImGui::PopFont();
-        float sfx_w = 36.0f;
+        float sfx_w = sc(34.0f);
         char lic_badge[64];
         if (lic.info.valid) {
-            std::snprintf(lic_badge, sizeof(lic_badge), "Native • %dd", lic.info.days_left);
+            std::snprintf(lic_badge, sizeof(lic_badge), narrow ? "%dd" : "Native • %dd", lic.info.days_left);
         } else {
-            std::snprintf(lic_badge, sizeof(lic_badge), "Unlicensed");
+            std::snprintf(lic_badge, sizeof(lic_badge), "Locked");
         }
-        float badge_w = ImGui::CalcTextSize(lic_badge).x + 34.0f;
-        float set_x = win_w - settings_w - 14.0f;
-        float sfx_x = set_x - sfx_w - 8.0f;
-        float dmn_x = sfx_x - badge_w - 10.0f;
-        float sw_step = 21.0f;
-        float sw_total_w = (kBuiltinThemeCount + 1) * sw_step - 4.0f;
-        float sw_start_x = dmn_x - sw_total_w - 14.0f;
+        float badge_w = ImGui::CalcTextSize(lic_badge).x + sc(30.0f);
+        float set_x = win_w - settings_w - sc(12.0f);
+        float sfx_x = set_x - sfx_w - sc(6.0f);
+        float dmn_x = sfx_x - badge_w - sc(8.0f);
+        bool show_badge = (dmn_x > cur_x + sc(6.0f));
+        float sw_step = sc(20.0f);
+        float sw_total_w = (kBuiltinThemeCount + 1) * sw_step - sc(4.0f);
+        float sw_start_x = (show_badge ? dmn_x : sfx_x) - sw_total_w - sc(12.0f);
 
-        if (sw_start_x > cur_x + 8.0f) {
+        if (sw_start_x > cur_x + sc(8.0f)) {
             for (int k = 0; k < kBuiltinThemeCount + 1; ++k) {
                 ImVec4 sw_col = (k < kBuiltinThemeCount)
                     ? presets[k].color
                     : ImVec4(ui.custom_accent_rgb[0], ui.custom_accent_rgb[1], ui.custom_accent_rgb[2], 1.0f);
                 bool sel = (ui.app_cfg_edit.themePreset == k);
-                ImGui::SetCursorPos(ImVec2(sw_start_x + k * sw_step, 20.0f));
+                ImGui::SetCursorPos(ImVec2(sw_start_x + k * sw_step, (nav_h - sc(18.0f)) * 0.5f));
                 ImVec2 sp = ImGui::GetCursorScreenPos();
                 char sid[32];
                 std::snprintf(sid, sizeof(sid), "##tsw%d", k);
-                if (ImGui::InvisibleButton(sid, ImVec2(18, 18))) {
+                if (ImGui::InvisibleButton(sid, ImVec2(sc(18.0f), sc(18.0f)))) {
                     g_sfx.play(SfxKind::Click);
                     if (k < kBuiltinThemeCount) {
                         ui.app_cfg_edit.themePreset = k;
@@ -668,7 +902,7 @@ static void render_top_navbar(UiState& ui, const BackendSnapshot& snap, LicenseU
                         ImGui::OpenPopup("ThemeQuickPopup");
                     }
                 }
-                ImVec2 c(sp.x + 9.0f, sp.y + 9.0f);
+                ImVec2 c(sp.x + sc(9.0f), sp.y + sc(9.0f));
                 if (k == kCustomThemeId) {
                     const ImU32 hues[6] = {
                         IM_COL32(239, 68, 68, 255), IM_COL32(245, 158, 11, 255), IM_COL32(16, 185, 129, 255),
@@ -677,16 +911,16 @@ static void render_top_navbar(UiState& ui, const BackendSnapshot& snap, LicenseU
                     for (int h = 0; h < 6; ++h) {
                         float a0 = (h / 6.0f) * 6.2831853f;
                         float a1 = ((h + 1) / 6.0f) * 6.2831853f;
-                        dl->PathArcTo(c, 6.8f, a0, a1, 6);
-                        dl->PathStroke(hues[h], 0, 2.4f);
+                        dl->PathArcTo(c, sc(6.5f), a0, a1, 6);
+                        dl->PathStroke(hues[h], 0, sc(2.2f));
                     }
-                    dl->AddCircleFilled(c, 3.6f, ImGui::GetColorU32(sw_col), 16);
+                    dl->AddCircleFilled(c, sc(3.4f), ImGui::GetColorU32(sw_col), 16);
                 } else {
-                    dl->AddCircleFilled(c, 7.2f, ImGui::GetColorU32(sw_col), 24);
-                    dl->AddCircle(c, 7.2f, IM_COL32(12, 15, 22, 180), 24, 1.0f);
+                    dl->AddCircleFilled(c, sc(6.8f), ImGui::GetColorU32(sw_col), 24);
+                    dl->AddCircle(c, sc(6.8f), IM_COL32(12, 15, 22, 180), 24, 1.0f);
                 }
                 if (sel || ImGui::IsItemHovered()) {
-                    dl->AddCircle(c, 9.2f, IM_COL32(255, 255, 255, sel ? 245 : 145), 24, sel ? 1.8f : 1.2f);
+                    dl->AddCircle(c, sc(8.8f), IM_COL32(255, 255, 255, sel ? 245 : 145), 24, sel ? 1.8f : 1.2f);
                 }
                 if (ImGui::IsItemHovered()) {
                     ImGui::SetTooltip("Theme: %s", presets[k].name);
@@ -713,18 +947,20 @@ static void render_top_navbar(UiState& ui, const BackendSnapshot& snap, LicenseU
         }
 
         // License Status Pill
-        ImGui::SetCursorPos(ImVec2(dmn_x, 15.0f));
-        if (lic.info.valid && snap.backendOnline) {
-            StatusPill(lic_badge, g_theme.online, ImVec4(0.06f, 0.20f, 0.15f, 1.0f));
-        } else {
-            StatusPill(lic_badge, g_theme.danger, ImVec4(0.24f, 0.09f, 0.11f, 1.0f));
-        }
-        if (ImGui::IsItemClicked()) {
-            g_sfx.play(SfxKind::Click);
-            ImGui::OpenPopup("LicenseInfoPopup");
-        }
-        if (ImGui::IsItemHovered()) {
-            ImGui::SetTooltip("License details");
+        if (show_badge) {
+            ImGui::SetCursorPos(ImVec2(dmn_x, (nav_h - sc(26.0f)) * 0.5f));
+            if (lic.info.valid && snap.backendOnline) {
+                StatusPill(lic_badge, g_theme.online, ImVec4(0.06f, 0.20f, 0.15f, 1.0f));
+            } else {
+                StatusPill(lic_badge, g_theme.danger, ImVec4(0.24f, 0.09f, 0.11f, 1.0f));
+            }
+            if (ImGui::IsItemClicked()) {
+                g_sfx.play(SfxKind::Click);
+                ImGui::OpenPopup("LicenseInfoPopup");
+            }
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("License details");
+            }
         }
 
         if (ImGui::BeginPopup("LicenseInfoPopup")) {
@@ -737,13 +973,13 @@ static void render_top_navbar(UiState& ui, const BackendSnapshot& snap, LicenseU
             ImGui::TextColored(g_theme.online, "Left   : %d days", lic.info.days_left);
             ImGui::TextColored(g_theme.text_muted, "%s", lic.info.status_msg);
             ImGui::Spacing();
-            if (SubtleButton(FA_COPY " Copy HWID", ImVec2(124, 28))) {
+            if (SubtleButton(FA_COPY " Copy HWID", ImVec2(sc(124), sc(28)))) {
                 ImGui::SetClipboardText(lic.info.hwid);
                 g_sfx.play(SfxKind::Success);
                 ui.show_toast("HWID copied");
             }
             ImGui::SameLine(0, 8);
-            if (SubtleButton(FA_KEY " Change Key", ImVec2(124, 28))) {
+            if (SubtleButton(FA_KEY " Change Key", ImVec2(sc(124), sc(28)))) {
                 isanc_license_clear();
                 lic.enter_t = 0.0f;
                 lic.token_buf[0] = '\0';
@@ -755,14 +991,16 @@ static void render_top_navbar(UiState& ui, const BackendSnapshot& snap, LicenseU
         }
 
         // Audio SFX Toggle Button
-        ImGui::SetCursorPos(ImVec2(sfx_x, 12.0f));
+        ImGui::SetCursorPos(ImVec2(sfx_x, btn_y));
         bool sfx_on = g_sfx.enabled();
         ImGui::PushStyleColor(ImGuiCol_Button, sfx_on ? ImVec4(g_theme.accent.x, g_theme.accent.y, g_theme.accent.z, 0.16f) : ImVec4(0.11f, 0.13f, 0.18f, 0.9f));
         ImGui::PushStyleColor(ImGuiCol_Border, sfx_on ? ImVec4(g_theme.accent.x, g_theme.accent.y, g_theme.accent.z, 0.55f) : g_theme.border);
         ImGui::PushStyleColor(ImGuiCol_Text, sfx_on ? g_theme.accent_hover : g_theme.text_muted);
-        ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 9.0f);
-        if (ImGui::Button(sfx_on ? FA_VOLUME_ON "##sfx" : FA_VOLUME_OFF "##sfx", ImVec2(sfx_w, 34.0f))) {
+        ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, sc(8.5f));
+        if (ImGui::Button(sfx_on ? FA_VOLUME_ON "##sfx" : FA_VOLUME_OFF "##sfx", ImVec2(sfx_w, btn_h))) {
             g_sfx.set_enabled(!sfx_on);
+            ui.app_cfg_edit.sfxEnabled = !sfx_on;
+            push_app_config_save(ui);
             if (!sfx_on) g_sfx.play(SfxKind::ToggleOn);
         }
         ImGui::PopStyleVar();
@@ -772,15 +1010,15 @@ static void render_top_navbar(UiState& ui, const BackendSnapshot& snap, LicenseU
         }
 
         // Settings Button
-        ImGui::SetCursorPos(ImVec2(set_x, 12.0f));
+        ImGui::SetCursorPos(ImVec2(set_x, btn_y));
         bool set_act = (ui.active_top_page == 6);
         ImGui::PushStyleColor(ImGuiCol_Button, set_act ? g_theme.accent_dim : ImVec4(0, 0, 0, 0));
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(g_theme.accent.x, g_theme.accent.y, g_theme.accent.z, 0.20f));
         ImGui::PushStyleColor(ImGuiCol_Border, set_act ? g_theme.accent : ImVec4(0, 0, 0, 0));
         ImGui::PushStyleColor(ImGuiCol_Text, set_act ? g_theme.text_primary : g_theme.text_muted);
-        ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 10.0f);
+        ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, sc(9.0f));
         if (g_fonts.semibold) ImGui::PushFont(g_fonts.semibold);
-        if (ImGui::Button(FA_GEAR "  Settings", ImVec2(settings_w, 34.0f))) {
+        if (ImGui::Button(set_lbl, ImVec2(settings_w, btn_h))) {
             if (ui.active_top_page != 6) {
                 ui.active_top_page = 6;
                 g_sfx.play(SfxKind::TabSwitch);
@@ -1006,16 +1244,41 @@ int main(int argc, char** argv) {
             parse_hex_rgb(snap.appConfig.customAccent, ui.custom_accent_rgb);
             std::snprintf(ui.discord_url_buf, sizeof(ui.discord_url_buf), "%s", snap.appConfig.discordWebhookUrl.c_str());
             ui.app_cfg_synced = true;
+            g_sfx.set_enabled(snap.appConfig.sfxEnabled);
+            g_sfx.set_volume(snap.appConfig.sfxVolume);
+            if (!snap.appConfig.enableIntroAnim) {
+                anim.splash_done = true;
+            }
             apply_lucifer_theme(snap.appConfig.themePreset, snap.appConfig.rounding, ui.custom_accent_rgb);
             initial_theme_applied = true;
+        }
+        if (ui.replay_intro_requested) {
+            ui.replay_intro_requested = false;
+            anim.splash_t = 0.0f;
+            anim.splash_done = false;
+            anim.splash_chime_played = false;
+            anim.splash_impact_played = false;
+        }
+
+        // Dynamic responsive scaling when window is resized (keeps buttons & fonts crisp & never clipped!)
+        {
+            int cur_w = 1300, cur_h = 780;
+            SDL_GetWindowSize(window, &cur_w, &cur_h);
+            float win_scale = std::clamp(std::min(cur_w / 1280.0f, cur_h / 760.0f), 0.72f, 1.25f);
+            float eff_scale = std::clamp(win_scale * std::clamp(ui.app_cfg_edit.uiScale, 0.75f, 1.50f), 0.70f, 1.45f);
+            if (std::fabs(eff_scale - g_ui_scale) > 0.01f) {
+                apply_responsive_scale(eff_scale, ui.app_cfg_edit.rounding);
+            }
         }
 
         // Detect page switches to trigger silky page fade-in + gentle slide
         if (ui.active_top_page != anim.prev_page) {
             anim.prev_page = ui.active_top_page;
-            anim.page_fade_t = 0.0f;
+            anim.page_fade_t = ui.app_cfg_edit.enableAnimations ? 0.0f : 1.0f;
         }
-        anim.page_fade_t = std::min(1.0f, anim.page_fade_t + dt * 5.2f);
+        anim.page_fade_t = ui.app_cfg_edit.enableAnimations
+            ? std::min(1.0f, anim.page_fade_t + dt * 5.2f)
+            : 1.0f;
 
         ImGui_ImplOpenGL3_NewFrame();
         ImGui_ImplSDL2_NewFrame();

@@ -164,7 +164,7 @@ static void draw_vector_item_icon(ImDrawList* dl, ImVec2 c, float r, const std::
 
 enum class VecGlyph {
     MoveUp, MoveDown, MoveLeft, MoveRight,
-    Jump, Sneak,
+    Jump, Sneak, Sprint,
     LookUp, LookDown, LookLeft, LookRight,
     Attack, Place, UseItem
 };
@@ -210,6 +210,22 @@ static void draw_vec_glyph(ImDrawList* dl, ImVec2 c, float r, VecGlyph g, ImU32 
             dl->AddLine(ImVec2(c.x - r * 0.56f, c.y - r * 0.04f), ImVec2(c.x, c.y + r * 0.44f), acc, 2.4f);
             dl->AddLine(ImVec2(c.x + r * 0.56f, c.y - r * 0.04f), ImVec2(c.x, c.y + r * 0.44f), acc, 2.4f);
             dl->AddRectFilled(ImVec2(c.x - r * 0.70f, c.y + r * 0.58f), ImVec2(c.x + r * 0.70f, c.y + r * 0.80f), fg, 3.0f);
+            break;
+        }
+        case VecGlyph::Sprint: {
+            // Sharp lightning bolt speed icon
+            ImVec2 top_t[3] = {
+                ImVec2(c.x + r * 0.22f, c.y - r * 0.84f),
+                ImVec2(c.x - r * 0.54f, c.y + r * 0.06f),
+                ImVec2(c.x + r * 0.08f, c.y + r * 0.06f)
+            };
+            ImVec2 bot_t[3] = {
+                ImVec2(c.x - r * 0.06f, c.y - r * 0.04f),
+                ImVec2(c.x + r * 0.54f, c.y - r * 0.04f),
+                ImVec2(c.x - r * 0.22f, c.y + r * 0.86f)
+            };
+            dl->AddTriangleFilled(top_t[0], top_t[1], top_t[2], fg);
+            dl->AddTriangleFilled(bot_t[0], bot_t[1], bot_t[2], acc);
             break;
         }
         case VecGlyph::LookUp: {
@@ -429,12 +445,26 @@ static void sync_bot_edit_buffers(UiState& ui, const BotSnapshot& b, const Backe
     if (b.automation.antiAfkProMode == "look_spin") ui.antiafk_mode_idx = 1;
     else if (b.automation.antiAfkProMode == "pulse_only") ui.antiafk_mode_idx = 2;
     else ui.antiafk_mode_idx = 0;
+    ui.auto_sell_mode_idx = (b.autoSellMode == "sell_axe") ? 1 : 0;
 
     if (b.schematic.hasOrigin) {
         ui.schem_orig_x = b.schematic.originX;
         ui.schem_orig_y = b.schematic.originY;
         ui.schem_orig_z = b.schematic.originZ;
     }
+    ui.ep_mode_idx = (b.schematic.epMode == "strict") ? 1 : ((b.schematic.epMode == "fast") ? 2 : 0);
+    ui.ep_auto_select = b.schematic.epAutoSelect;
+    ui.ep_take_inv = b.schematic.epTakeFromInv;
+    ui.ep_swap_back = b.schematic.epAutoSwapBack;
+    ui.ep_return_slot = b.schematic.epReturnSlot;
+    ui.ep_block_wrong = b.schematic.epBlockWrongFacing;
+    ui.ep_clear_wrong = b.schematic.epClearWrong;
+    ui.ep_layer_by_layer = b.schematic.epLayerByLayer;
+    ui.ep_team_mode = b.schematic.epTeamMode;
+    ui.ep_max_reach = b.schematic.epMaxReach;
+    ui.ep_delay_ms = b.schematic.epPlaceDelayMs;
+    ui.quarry_team_mode = b.quarry.teamMode;
+    ui.autolava_team_mode = b.autoLava.teamMode;
 
     ui.prof_synced_id = b.id;
     std::snprintf(ui.prof_label, sizeof(ui.prof_label), "%s", b.host.c_str());
@@ -468,7 +498,8 @@ static void render_subtab_main(UiState& ui, const BotSnapshot& b, const BackendS
     }
 
     float avail_w = ImGui::GetContentRegionAvail().x;
-    float col_w = (avail_w - 10.0f) * 0.5f;
+    bool stack_cols = avail_w < sc(640.0f);
+    float col_w = stack_cols ? avail_w : (avail_w - sc(10.0f)) * 0.5f;
 
     // LEFT COLUMN
     ImGui::BeginGroup();
@@ -522,6 +553,8 @@ static void render_subtab_main(UiState& ui, const BotSnapshot& b, const BackendS
         char hpbuf[64];
         std::snprintf(hpbuf, sizeof(hpbuf), "%.0f/20 HP  |  %.0f/20 Food", b.health, b.food);
         kv("Vitals", hpbuf, b.health > 10 ? g_theme.online : g_theme.danger);
+        kv("Movement", b.sneaking ? "Sneaking" : (b.sprinting ? "Sprinting (5.6 m/s)" : (b.sprintEnabled ? "Walk / Auto-Sprint" : "Walk (4.3 m/s)")),
+           b.sprinting ? g_theme.accent_hover : g_theme.text_muted);
         kv("Uptime", b.status == "spawned" ? fmt_uptime(b.uptimeSec) : "offline");
         kv("Sold (Session)", fmt_money(b.soldMoney) + " (" + std::to_string(b.soldStacks) + " stk)", g_theme.online);
 
@@ -632,7 +665,11 @@ static void render_subtab_main(UiState& ui, const BotSnapshot& b, const BackendS
     EndCard();
 
     ImGui::EndGroup();
-    ImGui::SameLine(0, 10.0f);
+    if (stack_cols) {
+        ImGui::Spacing();
+    } else {
+        ImGui::SameLine(0, sc(10.0f));
+    }
 
     // RIGHT COLUMN
     ImGui::BeginGroup();
@@ -654,12 +691,12 @@ static void render_subtab_main(UiState& ui, const BotSnapshot& b, const BackendS
             }
         };
 
-        float half_pad = (col_w - 34.0f) * 0.5f;
-        const ImVec2 key_sz(46.0f, 36.0f);
+        float half_pad = (col_w - sc(34.0f)) * 0.5f;
+        const ImVec2 key_sz(std::clamp(half_pad * 0.28f, sc(34.0f), sc(46.0f)), sc(34.0f));
 
         if (ImGui::BeginTable("##mv_split", 2, ImGuiTableFlags_SizingStretchSame)) {
             ImGui::TableNextRow();
-            // LEFT: Movement D-Pad + Jump + Sneak (Vector SVGs)
+            // LEFT: Movement D-Pad + Sprint + Jump + Sneak (Vector SVGs)
             ImGui::TableNextColumn();
             float dpad_x = ImGui::GetCursorPosX() + std::max(0.0f, (half_pad - (key_sz.x * 3.0f + 12.0f)) * 0.5f);
 
@@ -674,7 +711,12 @@ static void render_subtab_main(UiState& ui, const BotSnapshot& b, const BackendS
             hold_vec("##mv_r", VecGlyph::MoveRight, "Strafe Right (Hold)", "right", key_sz);
 
             ImGui::SetCursorPosX(dpad_x);
-            ImGui::Dummy(key_sz);
+            if (draw_vec_icon_tile("##mv_spr", VecGlyph::Sprint, b.sprintEnabled ? "Sprint Mode: ON (Click to disable)" : "Sprint Mode: OFF (Click to enable)", key_sz, b.sprintEnabled || b.sprinting)) {
+                auto p = mini_json::Value::make_obj();
+                p.obj["enabled"] = mini_json::Value::make_bool(!b.sprintEnabled);
+                post_bot(b.id, "/sprint", p);
+                g_sfx.play(!b.sprintEnabled ? SfxKind::ToggleOn : SfxKind::ToggleOff);
+            }
             ImGui::SameLine(0, 6);
             hold_vec("##mv_b", VecGlyph::MoveDown, "Back (Hold)", "back", key_sz);
             ImGui::SameLine(0, 6);
@@ -1815,40 +1857,42 @@ static void render_subtab_inventory(UiState& ui, const BotSnapshot& b) {
             }
         }
 
-        float cell_w = std::max(68.0f, (ImGui::GetContentRegionAvail().x - 48.0f) / 9.0f);
+        float cell_gap = sc(5.0f);
+        float cell_w = std::max(sc(38.0f), (ImGui::GetContentRegionAvail().x - cell_gap * 8.0f) / 9.0f);
+        float cell_h = std::clamp(cell_w * 0.82f, sc(38.0f), sc(56.0f));
 
         ImGui::Spacing();
         ImGui::TextColored(g_theme.text_muted, "Armor & Offhand");
         static const char* kArmorLabels[4] = { "Helm", "Chest", "Legs", "Boots" };
         for (int a = 0; a < 4; ++a) {
-            if (a > 0) ImGui::SameLine(0, 5);
+            if (a > 0) ImGui::SameLine(0, cell_gap);
             InvSlot sl = (static_cast<size_t>(a) < b.armor.size()) ? b.armor[a] : InvSlot{};
             char id[32];
             std::snprintf(id, sizeof(id), "##armor_slot_%d", a);
-            draw_interactive_slot(id, "armor", a, sl, ImVec2(cell_w, 56.0f), false, kArmorLabels[a]);
+            draw_interactive_slot(id, "armor", a, sl, ImVec2(cell_w, cell_h), false, kArmorLabels[a]);
         }
-        ImGui::SameLine(0, 18);
-        draw_interactive_slot("##offhand_slot_0", "offhand", 0, b.offhand, ImVec2(cell_w, 56.0f), false, "Offhand");
+        ImGui::SameLine(0, sc(16.0f));
+        draw_interactive_slot("##offhand_slot_0", "offhand", 0, b.offhand, ImVec2(cell_w, cell_h), false, "Offhand");
 
         ImGui::Spacing();
         ImGui::TextColored(g_theme.text_muted, "Hotbar");
         for (size_t i = 0; i < 9; ++i) {
-            if (i > 0) ImGui::SameLine(0, 5);
+            if (i > 0) ImGui::SameLine(0, cell_gap);
             InvSlot sl = (i < b.inventory.size()) ? b.inventory[i] : InvSlot{};
             bool active_hb = (static_cast<int>(i) == b.selectedHotbarSlot);
             char id[32];
             std::snprintf(id, sizeof(id), "##inv_slot_%zu", i);
-            draw_interactive_slot(id, "hotbar_and_inventory", static_cast<int>(i), sl, ImVec2(cell_w, 56.0f), active_hb);
+            draw_interactive_slot(id, "hotbar_and_inventory", static_cast<int>(i), sl, ImVec2(cell_w, cell_h), active_hb);
         }
 
         ImGui::Spacing();
         ImGui::TextColored(g_theme.text_muted, "Storage");
         for (size_t i = 9; i < 36; ++i) {
-            if ((i - 9) % 9 != 0) ImGui::SameLine(0, 5);
+            if ((i - 9) % 9 != 0) ImGui::SameLine(0, cell_gap);
             InvSlot sl = (i < b.inventory.size()) ? b.inventory[i] : InvSlot{};
             char id[32];
             std::snprintf(id, sizeof(id), "##inv_slot_%zu", i);
-            draw_interactive_slot(id, "hotbar_and_inventory", static_cast<int>(i), sl, ImVec2(cell_w, 56.0f), false);
+            draw_interactive_slot(id, "hotbar_and_inventory", static_cast<int>(i), sl, ImVec2(cell_w, cell_h), false);
         }
     }
     EndCard();
@@ -1891,13 +1935,15 @@ static void render_subtab_inventory(UiState& ui, const BotSnapshot& b) {
             if (SubtleButton("Close Container", ImVec2(140, 28))) post_bot(b.id, "/container/close");
             ImGui::Spacing();
 
-            float cell_w = std::max(68.0f, (ImGui::GetContentRegionAvail().x - 48.0f) / 9.0f);
+            float cell_gap = sc(5.0f);
+            float cell_w = std::max(sc(38.0f), (ImGui::GetContentRegionAvail().x - cell_gap * 8.0f) / 9.0f);
+            float cell_h = std::clamp(cell_w * 0.82f, sc(38.0f), sc(56.0f));
             for (size_t i = 0; i < b.containerSlots.size(); ++i) {
-                if (i % 9 != 0) ImGui::SameLine(0, 5);
+                if (i % 9 != 0) ImGui::SameLine(0, cell_gap);
                 const auto& sl = b.containerSlots[i];
                 char cid[32];
                 std::snprintf(cid, sizeof(cid), "##cslot%zu", i);
-                draw_interactive_slot(cid, "container", static_cast<int>(i), sl, ImVec2(cell_w, 56.0f), false);
+                draw_interactive_slot(cid, "container", static_cast<int>(i), sl, ImVec2(cell_w, cell_h), false);
             }
         }
     }
@@ -1907,8 +1953,13 @@ static void render_subtab_inventory(UiState& ui, const BotSnapshot& b) {
 }
 
 static void render_subtab_players(UiState& ui, const BotSnapshot& b) {
+    if (!ImGui::BeginChild("##players_scroll", ImGui::GetContentRegionAvail(), 0)) {
+        ImGui::EndChild();
+        return;
+    }
     float avail_w = ImGui::GetContentRegionAvail().x;
-    float col_w = (avail_w - 10.0f) * 0.5f;
+    bool stack_cols = avail_w < sc(640.0f);
+    float col_w = stack_cols ? avail_w : (avail_w - sc(10.0f)) * 0.5f;
 
     auto add_friend_now = [&](const std::string& rawName) {
         std::string nm = rawName;
@@ -1953,7 +2004,8 @@ static void render_subtab_players(UiState& ui, const BotSnapshot& b) {
     };
 
     ImGui::BeginGroup();
-    if (BeginCard("##players_radar", FA_USERS "  Nearby Players", ImVec2(col_w, ImGui::GetContentRegionAvail().y))) {
+    float radar_h = stack_cols ? sc(240.0f) : ImGui::GetContentRegionAvail().y;
+    if (BeginCard("##players_radar", FA_USERS "  Nearby Players", ImVec2(col_w, radar_h))) {
         ImGui::SetNextItemWidth(-1);
         ImGui::InputTextWithHint("##pl_search", "Filter players...", ui.player_search, sizeof(ui.player_search));
         ImGui::Spacing();
@@ -1997,7 +2049,7 @@ static void render_subtab_players(UiState& ui, const BotSnapshot& b) {
     EndCard();
     ImGui::EndGroup();
 
-    ImGui::SameLine(0, 10.0f);
+    if (stack_cols) ImGui::Spacing(); else ImGui::SameLine(0, sc(10.0f));
 
     ImGui::BeginGroup();
     if (BeginCard("##friends_card", FA_USERS "  Friends", ImVec2(col_w, 0))) {
@@ -2075,20 +2127,22 @@ static void render_subtab_players(UiState& ui, const BotSnapshot& b) {
     }
     EndCard();
     ImGui::EndGroup();
+    ImGui::EndChild();
 }
 
 static void render_subtab_automation(UiState& ui, const BotSnapshot& b, const BackendSnapshot& snap) {
     static const char* AUTO_MODS[11] = {
         "Auto-Sell & Pay", "AFK Miner", "Mob Grinder", "Auto-Place",
         "Auto-Drop", "Auto-Totem", "Anti-AFK Pro", "Scheduler",
-        "Schematic", "Quarry 3x3", "Auto Lava"
+        "Auto-Builder", "Quarry 3x3", "Auto Lava"
     };
 
     ImVec2 avail = ImGui::GetContentRegionAvail();
-    float left_w = 166.0f;
+    float left_w = std::clamp(avail.x * 0.22f, sc(128.0f), sc(172.0f));
+    float btn_h = sc(29.0f);
 
     ImGui::PushStyleColor(ImGuiCol_ChildBg, g_theme.bg_sidebar);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8, 8));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(sc(7.0f), sc(7.0f)));
     if (ImGui::BeginChild("##auto_menu", ImVec2(left_w, avail.y), ImGuiChildFlags_Borders)) {
         for (int i = 0; i < 11; ++i) {
             bool sel = (ui.auto_subtab == i);
@@ -2100,15 +2154,23 @@ static void render_subtab_automation(UiState& ui, const BotSnapshot& b, const Ba
                           (i == 5 && b.automation.autoTotemEnabled) ||
                           (i == 6 && b.automation.antiAfkProEnabled) ||
                           (i == 7 && b.automation.cmdSchedEnabled) ||
-                          (i == 8 && b.schematic.state == "building") ||
+                          (i == 8 && (b.schematic.state == "building" || b.schematic.state == "restocking")) ||
                           (i == 9 && (b.quarry.state == "running" || b.quarry.state == "mining")) ||
                           (i == 10 && b.autoLava.running);
             ImGui::PushStyleColor(ImGuiCol_Button, sel ? g_theme.accent_dim : ImVec4(0, 0, 0, 0));
             ImGui::PushStyleColor(ImGuiCol_Text, active ? g_theme.online : (sel ? g_theme.text_primary : g_theme.text_muted));
-            if (ImGui::Button(AUTO_MODS[i], ImVec2(-1, 30))) ui.auto_subtab = i;
+            if (ImGui::Button(AUTO_MODS[i], ImVec2(-1, btn_h))) {
+                ui.auto_subtab = i;
+                g_sfx.play(SfxKind::TabSwitch);
+            }
+            ImVec2 a = ImGui::GetItemRectMin(), m = ImGui::GetItemRectMax();
+            if (active) {
+                ImGui::GetWindowDrawList()->AddCircleFilled(
+                    ImVec2(a.x + sc(8.0f), (a.y + m.y) * 0.5f), sc(3.2f), ImGui::GetColorU32(g_theme.online), 12
+                );
+            }
             if (sel) {
-                ImVec2 a = ImGui::GetItemRectMin(), m = ImGui::GetItemRectMax();
-                ImGui::GetWindowDrawList()->AddRectFilled(ImVec2(a.x + 18, m.y - 2), ImVec2(m.x - 18, m.y), ImGui::GetColorU32(g_theme.accent));
+                ImGui::GetWindowDrawList()->AddRectFilled(ImVec2(a.x + sc(14), m.y - 2), ImVec2(m.x - sc(14), m.y), ImGui::GetColorU32(g_theme.accent));
             }
             ImGui::PopStyleColor(2);
         }
@@ -2117,24 +2179,25 @@ static void render_subtab_automation(UiState& ui, const BotSnapshot& b, const Ba
     ImGui::PopStyleVar();
     ImGui::PopStyleColor();
 
-    ImGui::SameLine(0, 10.0f);
+    ImGui::SameLine(0, sc(10.0f));
 
-    if (ImGui::BeginChild("##auto_detail_host", ImVec2(avail.x - left_w - 10.0f, avail.y), ImGuiChildFlags_Borders)) {
-        float card_w = std::min(580.0f, ImGui::GetContentRegionAvail().x - 24.0f);
-        ImGui::SetCursorPos(ImVec2(std::max(12.0f, (ImGui::GetContentRegionAvail().x - card_w) * 0.5f), 12.0f));
+    if (ImGui::BeginChild("##auto_detail_host", ImVec2(avail.x - left_w - sc(10.0f), avail.y), ImGuiChildFlags_Borders)) {
+        float inner_avail = ImGui::GetContentRegionAvail().x;
+        float card_w = std::min(sc(640.0f), inner_avail - sc(18.0f));
+        ImGui::SetCursorPos(ImVec2(std::max(sc(9.0f), (inner_avail - card_w) * 0.5f), sc(10.0f)));
 
         if (BeginCard("##auto_inner_card", AUTO_MODS[std::clamp(ui.auto_subtab, 0, 10)], ImVec2(card_w, 0))) {
             auto send_auto = [&]() {
                 auto root = mini_json::Value::make_obj();
                 auto am = mini_json::Value::make_obj();
                 am.obj["enabled"] = mini_json::Value::make_bool(ui.auto_edit.afkMinerEnabled);
-                am.obj["intervalMs"] = mini_json::Value::make_num(std::max(120, ui.auto_edit.afkMinerIntervalMs));
+                am.obj["intervalMs"] = mini_json::Value::make_num(std::max(200, ui.auto_edit.afkMinerIntervalMs));
                 root.obj["afkMiner"] = am;
 
                 auto mg = mini_json::Value::make_obj();
                 mg.obj["enabled"] = mini_json::Value::make_bool(ui.auto_edit.mobGrinderEnabled);
                 mg.obj["range"] = mini_json::Value::make_num(ui.auto_edit.mobGrinderRange);
-                mg.obj["minIntervalMs"] = mini_json::Value::make_num(std::max(250, ui.auto_edit.mobGrinderMinMs));
+                mg.obj["minIntervalMs"] = mini_json::Value::make_num(std::max(520, ui.auto_edit.mobGrinderMinMs));
                 mg.obj["maxIntervalMs"] = mini_json::Value::make_num(std::max(ui.auto_edit.mobGrinderMinMs, ui.auto_edit.mobGrinderMaxMs));
                 root.obj["mobGrinder"] = mg;
 
@@ -2146,7 +2209,7 @@ static void render_subtab_automation(UiState& ui, const BotSnapshot& b, const Ba
 
                 auto ad = mini_json::Value::make_obj();
                 ad.obj["enabled"] = mini_json::Value::make_bool(ui.auto_edit.autoDropEnabled);
-                ad.obj["intervalMs"] = mini_json::Value::make_num(std::max(800, ui.auto_edit.autoDropIntervalMs));
+                ad.obj["intervalMs"] = mini_json::Value::make_num(std::max(400, ui.auto_edit.autoDropIntervalMs));
                 auto bl_arr = mini_json::Value::make_arr();
                 std::stringstream ss(ui.auto_drop_buf);
                 std::string tok;
@@ -2162,7 +2225,7 @@ static void render_subtab_automation(UiState& ui, const BotSnapshot& b, const Ba
 
                 auto at = mini_json::Value::make_obj();
                 at.obj["enabled"] = mini_json::Value::make_bool(ui.auto_edit.autoTotemEnabled);
-                at.obj["intervalMs"] = mini_json::Value::make_num(std::max(600, ui.auto_edit.autoTotemIntervalMs));
+                at.obj["intervalMs"] = mini_json::Value::make_num(std::max(300, ui.auto_edit.autoTotemIntervalMs));
                 root.obj["autoTotem"] = at;
 
                 static const char* afk_modes[] = { "strafe_jump", "look_spin", "pulse_only" };
@@ -2178,138 +2241,190 @@ static void render_subtab_automation(UiState& ui, const BotSnapshot& b, const Ba
                 auto cs = mini_json::Value::make_obj();
                 cs.obj["enabled"] = mini_json::Value::make_bool(ui.auto_edit.cmdSchedEnabled);
                 cs.obj["command"] = mini_json::Value::make_str(ui.cmd_sched_buf);
-                cs.obj["intervalSec"] = mini_json::Value::make_num(std::max(5, ui.auto_edit.cmdSchedIntervalSec));
+                cs.obj["intervalSec"] = mini_json::Value::make_num(std::max(10, ui.auto_edit.cmdSchedIntervalSec));
                 cs.obj["jitterSec"] = mini_json::Value::make_num(std::max(0, ui.auto_edit.cmdSchedJitterSec));
                 root.obj["commandScheduler"] = cs;
 
                 post_bot(b.id, "/automation", root);
             };
 
+            float toggle_rx = ImGui::GetWindowContentRegionMax().x - sc(44.0f);
+
             if (ui.auto_subtab == 0) {
                 bool s = b.autoSell;
+                int mode_idx = (b.autoSellMode == "sell_axe") ? 1 : 0;
+                ui.auto_sell_mode_idx = mode_idx;
                 ImGui::AlignTextToFramePadding(); ImGui::Text("Auto-Sell");
-                ImGui::SameLine(ImGui::GetWindowContentRegionMax().x - 42.0f);
+                ImGui::SameLine(toggle_rx);
                 if (ToggleSwitch("##a_sell", &s)) {
-                    auto p = mini_json::Value::make_obj(); p.obj["enabled"] = mini_json::Value::make_bool(s);
+                    auto p = mini_json::Value::make_obj();
+                    p.obj["enabled"] = mini_json::Value::make_bool(s);
+                    p.obj["mode"] = mini_json::Value::make_str(ui.auto_sell_mode_idx == 1 ? "sell_axe" : "container");
                     post_bot(b.id, "/autosell", p);
                 }
+
+                const char* sell_modes[] = {
+                    "Mode 1: /sell GUI Container",
+                    "Mode 2: Sell Axe Hold (Crouch + Look Up + Break + Offhand Eat)"
+                };
+                ImGui::TextColored(g_theme.text_muted, "Auto-Sell Mode");
+                ImGui::SetNextItemWidth(-1);
+                if (ImGui::Combo("##a_sell_mode", &ui.auto_sell_mode_idx, sell_modes, 2)) {
+                    auto p = mini_json::Value::make_obj();
+                    p.obj["enabled"] = mini_json::Value::make_bool(b.autoSell);
+                    p.obj["mode"] = mini_json::Value::make_str(ui.auto_sell_mode_idx == 1 ? "sell_axe" : "container");
+                    post_bot(b.id, "/autosell", p);
+                    ui.show_toast(ui.auto_sell_mode_idx == 1 ? "Auto-Sell: Mode 2 (Sell Axe Hold)" : "Auto-Sell: Mode 1 (/sell GUI)");
+                }
+                if (ui.auto_sell_mode_idx == 1) {
+                    std::string off_lbl = b.offhand.empty ? "Offhand: Empty (auto-equips food)" : ("Offhand: " + b.offhand.name);
+                    StatusPill(off_lbl.c_str(), b.offhand.empty ? g_theme.warning : g_theme.online, g_theme.bg_nav);
+                }
+
+                ImGui::Spacing();
+                ImGui::Separator();
+                ImGui::Spacing();
+
                 bool ap = b.autoPay;
                 ImGui::AlignTextToFramePadding(); ImGui::Text("Auto-Pay");
-                ImGui::SameLine(ImGui::GetWindowContentRegionMax().x - 42.0f);
+                ImGui::SameLine(toggle_rx);
                 if (ToggleSwitch("##a_pay", &ap)) {
                     auto p = mini_json::Value::make_obj();
                     p.obj["enabled"] = mini_json::Value::make_bool(ap);
                     p.obj["target"] = mini_json::Value::make_str(ui.autopay_target_buf);
                     post_bot(b.id, "/autopay", p);
                 }
-                ImGui::TextColored(g_theme.text_muted, "Target");
+                ImGui::TextColored(g_theme.text_muted, "Target Player");
                 ImGui::SetNextItemWidth(-1);
                 ImGui::InputTextWithHint("##a_pay_t", "Player username...", ui.autopay_target_buf, sizeof(ui.autopay_target_buf));
                 ImGui::Spacing();
                 if (ImGui::BeginTable("##as_btns", 2, ImGuiTableFlags_SizingStretchSame)) {
                     ImGui::TableNextRow();
-                    ImGui::TableNextColumn(); if (AccentButton("Sell Once", ImVec2(-1, 30))) post_bot(b.id, "/sell");
-                    ImGui::TableNextColumn(); if (SubtleButton("Pay Once", ImVec2(-1, 30))) post_bot(b.id, "/pay");
+                    ImGui::TableNextColumn(); if (AccentButton("Sell Once", ImVec2(-1, btn_h))) post_bot(b.id, "/sell");
+                    ImGui::TableNextColumn(); if (SubtleButton("Pay Once", ImVec2(-1, btn_h))) post_bot(b.id, "/pay");
                     ImGui::EndTable();
                 }
             } else if (ui.auto_subtab == 1) {
-                ImGui::AlignTextToFramePadding(); ImGui::Text("AFK Miner");
-                ImGui::SameLine(ImGui::GetWindowContentRegionMax().x - 42.0f);
+                ImGui::AlignTextToFramePadding(); ImGui::Text("AFK Miner (Hold Break)");
+                ImGui::SameLine(toggle_rx);
                 if (ToggleSwitch("##a_miner", &ui.auto_edit.afkMinerEnabled)) send_auto();
-                ImGui::TextColored(g_theme.text_muted, "Hit Interval (ms)");
+                ImGui::TextColored(g_theme.text_muted, "Re-acquire Interval (ms)");
                 ImGui::SetNextItemWidth(-1);
-                ImGui::InputInt("##afk_mi", &ui.auto_edit.afkMinerIntervalMs, 0, 0);
+                ImGui::SliderInt("##afk_mi", &ui.auto_edit.afkMinerIntervalMs, 200, 1500, "%d ms");
                 ImGui::Spacing();
-                if (AccentButton("Save", ImVec2(-1, 30))) { send_auto(); ui.show_toast("AFK Miner saved"); }
+                if (AccentButton("Save", ImVec2(-1, btn_h))) { send_auto(); ui.show_toast("AFK Miner saved"); }
             } else if (ui.auto_subtab == 2) {
                 ImGui::AlignTextToFramePadding(); ImGui::Text("Mob Grinder");
-                ImGui::SameLine(ImGui::GetWindowContentRegionMax().x - 42.0f);
+                ImGui::SameLine(toggle_rx);
                 if (ToggleSwitch("##a_mob", &ui.auto_edit.mobGrinderEnabled)) send_auto();
                 ImGui::TextColored(g_theme.text_muted, "Attack Range (blocks)");
                 float rf = static_cast<float>(ui.auto_edit.mobGrinderRange);
                 ImGui::SetNextItemWidth(-1);
-                if (ImGui::SliderFloat("##mg_r", &rf, 2.0f, 4.8f, "%.1fm")) ui.auto_edit.mobGrinderRange = rf;
+                if (ImGui::SliderFloat("##mg_r", &rf, 2.0f, 4.5f, "%.1f m")) ui.auto_edit.mobGrinderRange = rf;
                 if (ImGui::BeginTable("##mg_cd", 2, ImGuiTableFlags_SizingStretchSame)) {
                     ImGui::TableNextRow();
-                    ImGui::TableNextColumn(); ImGui::TextColored(g_theme.text_muted, "Min Cooldown (ms)"); ImGui::SetNextItemWidth(-1); ImGui::InputInt("##mg_min", &ui.auto_edit.mobGrinderMinMs, 0, 0);
-                    ImGui::TableNextColumn(); ImGui::TextColored(g_theme.text_muted, "Max Cooldown (ms)"); ImGui::SetNextItemWidth(-1); ImGui::InputInt("##mg_max", &ui.auto_edit.mobGrinderMaxMs, 0, 0);
+                    ImGui::TableNextColumn(); ImGui::TextColored(g_theme.text_muted, "Min Delay (ms)"); ImGui::SetNextItemWidth(-1); ImGui::InputInt("##mg_min", &ui.auto_edit.mobGrinderMinMs, 25, 100);
+                    ImGui::TableNextColumn(); ImGui::TextColored(g_theme.text_muted, "Max Delay (ms)"); ImGui::SetNextItemWidth(-1); ImGui::InputInt("##mg_max", &ui.auto_edit.mobGrinderMaxMs, 25, 100);
                     ImGui::EndTable();
                 }
                 ImGui::Spacing();
-                if (AccentButton("Save", ImVec2(-1, 30))) { send_auto(); ui.show_toast("Mob Grinder saved"); }
+                if (AccentButton("Save", ImVec2(-1, btn_h))) { send_auto(); ui.show_toast("Mob Grinder saved"); }
             } else if (ui.auto_subtab == 3) {
                 ImGui::AlignTextToFramePadding(); ImGui::Text("Auto-Place");
-                ImGui::SameLine(ImGui::GetWindowContentRegionMax().x - 42.0f);
+                ImGui::SameLine(toggle_rx);
                 if (ToggleSwitch("##a_place", &ui.auto_edit.autoPlaceEnabled)) send_auto();
                 if (ImGui::BeginTable("##ap_cfg", 2, ImGuiTableFlags_SizingStretchSame)) {
                     ImGui::TableNextRow();
-                    ImGui::TableNextColumn(); ImGui::TextColored(g_theme.text_muted, "Interval (ms)"); ImGui::SetNextItemWidth(-1); ImGui::InputInt("##ap_i", &ui.auto_edit.autoPlaceIntervalMs, 0, 0);
-                    ImGui::TableNextColumn(); ImGui::TextColored(g_theme.text_muted, "Hotbar Slot (0-8)"); ImGui::SetNextItemWidth(-1); ImGui::InputInt("##ap_s", &ui.auto_edit.autoPlaceSlot, 0, 0);
+                    ImGui::TableNextColumn(); ImGui::TextColored(g_theme.text_muted, "Interval (ms)"); ImGui::SetNextItemWidth(-1); ImGui::InputInt("##ap_i", &ui.auto_edit.autoPlaceIntervalMs, 50, 200);
+                    ImGui::TableNextColumn(); ImGui::TextColored(g_theme.text_muted, "Hotbar Slot (0-8)"); ImGui::SetNextItemWidth(-1); ImGui::SliderInt("##ap_s", &ui.auto_edit.autoPlaceSlot, 0, 8);
                     ImGui::EndTable();
                 }
                 ImGui::Spacing();
-                if (AccentButton("Save", ImVec2(-1, 30))) { send_auto(); ui.show_toast("Auto-Place saved"); }
+                if (AccentButton("Save", ImVec2(-1, btn_h))) { send_auto(); ui.show_toast("Auto-Place saved"); }
             } else if (ui.auto_subtab == 4) {
                 ImGui::AlignTextToFramePadding(); ImGui::Text("Auto-Drop");
-                ImGui::SameLine(ImGui::GetWindowContentRegionMax().x - 42.0f);
+                ImGui::SameLine(toggle_rx);
                 if (ToggleSwitch("##a_drop", &ui.auto_edit.autoDropEnabled)) send_auto();
-                ImGui::TextColored(g_theme.text_muted, "Interval (ms)");
-                ImGui::SetNextItemWidth(-1); ImGui::InputInt("##ad", &ui.auto_edit.autoDropIntervalMs, 0, 0);
-                ImGui::TextColored(g_theme.text_muted, "Item Filter (comma-separated)");
+                ImGui::TextColored(g_theme.text_muted, "Drop Interval (ms)");
+                ImGui::SetNextItemWidth(-1); ImGui::SliderInt("##ad", &ui.auto_edit.autoDropIntervalMs, 400, 6000, "%d ms");
+                ImGui::TextColored(g_theme.text_muted, "Drop Blacklist (comma-separated)");
                 ImGui::SetNextItemWidth(-1); ImGui::InputText("##ad_bl", ui.auto_drop_buf, sizeof(ui.auto_drop_buf));
                 ImGui::Spacing();
-                if (AccentButton("Save", ImVec2(-1, 30))) { send_auto(); ui.show_toast("Auto-Drop saved"); }
+                if (AccentButton("Save", ImVec2(-1, btn_h))) { send_auto(); ui.show_toast("Auto-Drop saved"); }
             } else if (ui.auto_subtab == 5) {
-                ImGui::AlignTextToFramePadding(); ImGui::Text("Auto-Totem");
-                ImGui::SameLine(ImGui::GetWindowContentRegionMax().x - 42.0f);
+                ImGui::AlignTextToFramePadding(); ImGui::Text("Auto-Totem (Offhand)");
+                ImGui::SameLine(toggle_rx);
                 if (ToggleSwitch("##a_totem", &ui.auto_edit.autoTotemEnabled)) send_auto();
-                ImGui::TextColored(g_theme.text_muted, "Check Interval (ms)");
-                ImGui::SetNextItemWidth(-1); ImGui::InputInt("##at", &ui.auto_edit.autoTotemIntervalMs, 0, 0);
+                bool has_totem = (!b.offhand.empty && to_lower(b.offhand.name).find("totem") != std::string::npos);
+                StatusPill(has_totem ? "Offhand: Totem Armed" : "Offhand: No Totem",
+                           has_totem ? g_theme.online : g_theme.warning, g_theme.bg_nav);
                 ImGui::Spacing();
-                if (AccentButton("Save", ImVec2(-1, 30))) { send_auto(); ui.show_toast("Auto-Totem saved"); }
+                ImGui::TextColored(g_theme.text_muted, "Check Interval (ms)");
+                ImGui::SetNextItemWidth(-1); ImGui::SliderInt("##at", &ui.auto_edit.autoTotemIntervalMs, 300, 3000, "%d ms");
+                ImGui::Spacing();
+                if (AccentButton("Save", ImVec2(-1, btn_h))) { send_auto(); ui.show_toast("Auto-Totem saved"); }
             } else if (ui.auto_subtab == 6) {
                 ImGui::AlignTextToFramePadding(); ImGui::Text("Anti-AFK Pro");
-                ImGui::SameLine(ImGui::GetWindowContentRegionMax().x - 42.0f);
+                ImGui::SameLine(toggle_rx);
                 if (ToggleSwitch("##a_aafk", &ui.auto_edit.antiAfkProEnabled)) send_auto();
                 const char* mlabels[] = { "Strafe + Look", "Look Spin", "Pulse Only" };
                 if (ImGui::BeginTable("##aap_cfg", 2, ImGuiTableFlags_SizingStretchSame)) {
                     ImGui::TableNextRow();
                     ImGui::TableNextColumn(); ImGui::TextColored(g_theme.text_muted, "Mode"); ImGui::SetNextItemWidth(-1); ImGui::Combo("##aap_m", &ui.antiafk_mode_idx, mlabels, 3);
-                    ImGui::TableNextColumn(); ImGui::TextColored(g_theme.text_muted, "Interval (sec)"); ImGui::SetNextItemWidth(-1); ImGui::InputInt("##aap_i", &ui.auto_edit.antiAfkProIntervalSec, 0, 0);
+                    ImGui::TableNextColumn(); ImGui::TextColored(g_theme.text_muted, "Interval (sec)"); ImGui::SetNextItemWidth(-1); ImGui::InputInt("##aap_i", &ui.auto_edit.antiAfkProIntervalSec, 5, 15);
                     ImGui::EndTable();
                 }
-                ImGui::Checkbox("Jump##aap", &ui.auto_edit.antiAfkProJump); ImGui::SameLine(0, 14);
-                ImGui::Checkbox("Sneak##aap", &ui.auto_edit.antiAfkProSneak); ImGui::SameLine(0, 14);
+                ImGui::Checkbox("Jump##aap", &ui.auto_edit.antiAfkProJump); ImGui::SameLine(0, 12);
+                ImGui::Checkbox("Sneak##aap", &ui.auto_edit.antiAfkProSneak); ImGui::SameLine(0, 12);
                 ImGui::Checkbox("Swing##aap", &ui.auto_edit.antiAfkProSwing);
                 ImGui::Spacing();
-                if (AccentButton("Save", ImVec2(-1, 30))) { send_auto(); ui.show_toast("Anti-AFK Pro saved"); }
+                if (AccentButton("Save", ImVec2(-1, btn_h))) { send_auto(); ui.show_toast("Anti-AFK Pro saved"); }
             } else if (ui.auto_subtab == 7) {
-                ImGui::AlignTextToFramePadding(); ImGui::Text("Scheduler");
-                ImGui::SameLine(ImGui::GetWindowContentRegionMax().x - 42.0f);
+                ImGui::AlignTextToFramePadding(); ImGui::Text("Command Scheduler");
+                ImGui::SameLine(toggle_rx);
                 if (ToggleSwitch("##a_sched", &ui.auto_edit.cmdSchedEnabled)) send_auto();
-                ImGui::TextColored(g_theme.text_muted, "Command");
+                ImGui::TextColored(g_theme.text_muted, "Command / Message");
                 ImGui::SetNextItemWidth(-1);
                 ImGui::InputTextWithHint("##cmd_sc", "/bal", ui.cmd_sched_buf, sizeof(ui.cmd_sched_buf));
                 if (ImGui::BeginTable("##sc_cfg", 2, ImGuiTableFlags_SizingStretchSame)) {
                     ImGui::TableNextRow();
-                    ImGui::TableNextColumn(); ImGui::TextColored(g_theme.text_muted, "Interval (sec)"); ImGui::SetNextItemWidth(-1); ImGui::InputInt("##sc_i", &ui.auto_edit.cmdSchedIntervalSec, 0, 0);
-                    ImGui::TableNextColumn(); ImGui::TextColored(g_theme.text_muted, "Jitter (sec)"); ImGui::SetNextItemWidth(-1); ImGui::InputInt("##sc_j", &ui.auto_edit.cmdSchedJitterSec, 0, 0);
+                    ImGui::TableNextColumn(); ImGui::TextColored(g_theme.text_muted, "Interval (sec)"); ImGui::SetNextItemWidth(-1); ImGui::InputInt("##sc_i", &ui.auto_edit.cmdSchedIntervalSec, 10, 60);
+                    ImGui::TableNextColumn(); ImGui::TextColored(g_theme.text_muted, "Jitter (+/- sec)"); ImGui::SetNextItemWidth(-1); ImGui::InputInt("##sc_j", &ui.auto_edit.cmdSchedJitterSec, 5, 15);
                     ImGui::EndTable();
                 }
                 ImGui::Spacing();
-                if (AccentButton("Save", ImVec2(-1, 30))) { send_auto(); ui.show_toast("Scheduler saved"); }
+                if (AccentButton("Save", ImVec2(-1, btn_h))) { send_auto(); ui.show_toast("Scheduler saved"); }
             } else if (ui.auto_subtab == 8) {
-                ImGui::Text("Status: %s  |  File: %s", b.schematic.state.c_str(),
-                            b.schematic.fileName.empty() ? "-" : b.schematic.fileName.c_str());
+                // === AUTO-BUILDER (SeaTech EasyPlace V2 Verified Mode + Team Mode) ===
+                ImVec4 st_c = (b.schematic.state == "building") ? g_theme.online
+                            : ((b.schematic.state == "restocking") ? g_theme.warning : g_theme.text_muted);
+                StatusPill(b.schematic.state.c_str(), st_c, g_theme.bg_nav);
+                if (b.schematic.epTeamMode || ui.ep_team_mode) {
+                    ImGui::SameLine(0, 6);
+                    char tbuf[48];
+                    std::snprintf(tbuf, sizeof(tbuf), "Team #%d/%d", b.schematic.teamSlot + 1, std::max(1, b.schematic.teamTotal));
+                    StatusPill(tbuf, g_theme.accent_hover, g_theme.accent_dim);
+                }
+                if (!b.schematic.missingMaterial.empty()) {
+                    ImGui::SameLine(0, 6);
+                    std::string mb = "Missing: " + b.schematic.missingMaterial;
+                    StatusPill(mb.c_str(), g_theme.danger, ImVec4(0.24f, 0.08f, 0.10f, 1.0f));
+                }
+                if (!b.schematic.statusText.empty()) {
+                    ImGui::TextColored(g_theme.accent_hover, "%s", b.schematic.statusText.c_str());
+                }
                 if (b.schematic.totalBlocks > 0) {
-                    float pct = static_cast<float>(b.schematic.builtBlocks) / static_cast<float>(b.schematic.totalBlocks);
-                    char pb[48]; std::snprintf(pb, sizeof(pb), "%d / %d blocks", b.schematic.builtBlocks, b.schematic.totalBlocks);
-                    ImGui::ProgressBar(pct, ImVec2(-1, 20), pb);
+                    float pct = std::clamp(static_cast<float>(b.schematic.builtBlocks) / static_cast<float>(b.schematic.totalBlocks), 0.0f, 1.0f);
+                    char pb[96];
+                    std::snprintf(pb, sizeof(pb), "%d / %d blocks  (Wrong: %d | Y=%d)",
+                                  b.schematic.builtBlocks, b.schematic.totalBlocks, b.schematic.wrongBlocks, b.schematic.currentLayerY);
+                    ImGui::ProgressBar(pct, ImVec2(-1, sc(20.0f)), pb);
                 }
                 ImGui::Spacing();
+
                 if (!snap.schematicFiles.empty()) {
                     ui.schem_file_idx = std::clamp(ui.schem_file_idx, 0, static_cast<int>(snap.schematicFiles.size()) - 1);
-                    ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - 106.0f);
+                    ImGui::SetNextItemWidth(std::max(100.0f, ImGui::GetContentRegionAvail().x - sc(94.0f)));
                     if (ImGui::BeginCombo("##sch_f", snap.schematicFiles[ui.schem_file_idx].c_str())) {
                         for (int i = 0; i < static_cast<int>(snap.schematicFiles.size()); ++i) {
                             if (ImGui::Selectable(snap.schematicFiles[i].c_str(), ui.schem_file_idx == i)) ui.schem_file_idx = i;
@@ -2317,13 +2432,68 @@ static void render_subtab_automation(UiState& ui, const BotSnapshot& b, const Ba
                         ImGui::EndCombo();
                     }
                     ImGui::SameLine(0, 6);
-                    if (SubtleButton("Load", ImVec2(100, 30))) {
+                    if (SubtleButton("Load##ep_ld", ImVec2(sc(86.0f), btn_h))) {
                         auto p = mini_json::Value::make_obj();
                         p.obj["fileName"] = mini_json::Value::make_str(snap.schematicFiles[ui.schem_file_idx]);
                         post_bot(b.id, "/schematic/load", p);
                         ui.show_toast("Loading schematic...");
                     }
+                } else {
+                    ImGui::TextColored(g_theme.text_muted, "Put .litematic or .schem files in data/schematics/");
                 }
+
+                // EasyPlace V2 Configuration
+                ImGui::Spacing();
+                const char* ep_modes[] = { "Verified (Best)", "Strict (Slow/Safe)", "Fast" };
+                if (ImGui::BeginTable("##ep_top", 3, ImGuiTableFlags_SizingStretchSame)) {
+                    ImGui::TableNextRow();
+                    ImGui::TableNextColumn();
+                    ImGui::TextColored(g_theme.text_muted, "EasyPlace Mode");
+                    ImGui::SetNextItemWidth(-1);
+                    ImGui::Combo("##ep_m", &ui.ep_mode_idx, ep_modes, 3);
+                    ImGui::TableNextColumn();
+                    ImGui::TextColored(g_theme.text_muted, "Delay (ms)");
+                    ImGui::SetNextItemWidth(-1);
+                    ImGui::InputInt("##ep_dl", &ui.ep_delay_ms, 10, 50);
+                    ImGui::TableNextColumn();
+                    ImGui::TextColored(g_theme.text_muted, "Return Slot");
+                    ImGui::SetNextItemWidth(-1);
+                    ImGui::SliderInt("##ep_rs", &ui.ep_return_slot, 0, 8);
+                    ImGui::EndTable();
+                }
+
+                if (ImGui::BeginTable("##ep_chk", 2, ImGuiTableFlags_SizingStretchSame)) {
+                    ImGui::TableNextRow();
+                    ImGui::TableNextColumn(); ImGui::Checkbox("Auto-Select Material##ep1", &ui.ep_auto_select);
+                    ImGui::TableNextColumn(); ImGui::Checkbox("Take From Bag##ep2", &ui.ep_take_inv);
+                    ImGui::TableNextRow();
+                    ImGui::TableNextColumn(); ImGui::Checkbox("Hotbar Swap Back##ep3", &ui.ep_swap_back);
+                    ImGui::TableNextColumn(); ImGui::Checkbox("Block Wrong Facing##ep4", &ui.ep_block_wrong);
+                    ImGui::TableNextRow();
+                    ImGui::TableNextColumn(); ImGui::Checkbox("Clear Wrong Blocks##ep5", &ui.ep_clear_wrong);
+                    ImGui::TableNextColumn(); ImGui::Checkbox("Layer-by-Layer##ep6", &ui.ep_layer_by_layer);
+                    ImGui::EndTable();
+                }
+                ImGui::Checkbox("Team Mode (Co-op Strips & Claims)##ep_tm", &ui.ep_team_mode);
+
+                auto send_ep_cfg = [&]() {
+                    static const char* mkeys[] = { "verified", "strict", "fast" };
+                    auto p = mini_json::Value::make_obj();
+                    p.obj["mode"] = mini_json::Value::make_str(mkeys[std::clamp(ui.ep_mode_idx, 0, 2)]);
+                    p.obj["autoSelectMaterial"] = mini_json::Value::make_bool(ui.ep_auto_select);
+                    p.obj["takeFromInventory"] = mini_json::Value::make_bool(ui.ep_take_inv);
+                    p.obj["autoSwapBack"] = mini_json::Value::make_bool(ui.ep_swap_back);
+                    p.obj["returnHotbarSlot"] = mini_json::Value::make_num(std::clamp(ui.ep_return_slot, 0, 8));
+                    p.obj["blockWrongFacing"] = mini_json::Value::make_bool(ui.ep_block_wrong);
+                    p.obj["clearWrongBlocks"] = mini_json::Value::make_bool(ui.ep_clear_wrong);
+                    p.obj["layerByLayer"] = mini_json::Value::make_bool(ui.ep_layer_by_layer);
+                    p.obj["teamMode"] = mini_json::Value::make_bool(ui.ep_team_mode);
+                    p.obj["maxReach"] = mini_json::Value::make_num(std::clamp(ui.ep_max_reach, 2.5f, 4.45f));
+                    p.obj["placeDelayMs"] = mini_json::Value::make_num(std::clamp(ui.ep_delay_ms, 150, 1000));
+                    post_bot(b.id, "/schematic/config", p);
+                };
+
+                ImGui::Spacing();
                 if (ImGui::BeginTable("##sch_xyz", 3, ImGuiTableFlags_SizingStretchSame)) {
                     ImGui::TableNextRow();
                     ImGui::TableNextColumn(); ImGui::TextColored(g_theme.text_muted, "Origin X"); ImGui::SetNextItemWidth(-1); ImGui::InputInt("##sx", &ui.schem_orig_x, 0, 0);
@@ -2344,32 +2514,72 @@ static void render_subtab_automation(UiState& ui, const BotSnapshot& b, const Ba
                     ImGui::EndTable();
                 }
                 ImGui::Spacing();
-                if (ImGui::BeginTable("##sch_tools", 3, ImGuiTableFlags_SizingStretchSame)) {
+                if (ImGui::BeginTable("##sch_tools", 4, ImGuiTableFlags_SizingStretchSame)) {
                     ImGui::TableNextRow();
                     ImGui::TableNextColumn();
-                    if (SubtleButton("Set Origin", ImVec2(-1, 28))) {
+                    if (SubtleButton("Origin: Bot##epob", ImVec2(-1, btn_h))) {
+                        ui.schem_orig_x = static_cast<int>(std::floor(b.posX));
+                        ui.schem_orig_y = static_cast<int>(std::floor(b.posY - 1.62 + 0.05));
+                        ui.schem_orig_z = static_cast<int>(std::floor(b.posZ));
                         auto p = mini_json::Value::make_obj();
                         p.obj["x"] = mini_json::Value::make_num(ui.schem_orig_x);
                         p.obj["y"] = mini_json::Value::make_num(ui.schem_orig_y);
                         p.obj["z"] = mini_json::Value::make_num(ui.schem_orig_z);
-                        p.obj["anchor"] = mini_json::Value::make_str(anchors[ui.schem_anchor_idx]);
+                        p.obj["cornerAnchor"] = mini_json::Value::make_str(anchors[ui.schem_anchor_idx]);
                         post_bot(b.id, "/schematic/origin", p);
+                        ui.show_toast("Origin set from bot");
                     }
-                    ImGui::TableNextColumn(); if (SubtleButton("Scan Area", ImVec2(-1, 28))) post_bot(b.id, "/schematic/scan");
-                    ImGui::TableNextColumn(); if (SubtleButton("Materials", ImVec2(-1, 28))) post_bot(b.id, "/schematic/materials");
+                    ImGui::TableNextColumn();
+                    if (SubtleButton("Set Origin##epos", ImVec2(-1, btn_h))) {
+                        auto p = mini_json::Value::make_obj();
+                        p.obj["x"] = mini_json::Value::make_num(ui.schem_orig_x);
+                        p.obj["y"] = mini_json::Value::make_num(ui.schem_orig_y);
+                        p.obj["z"] = mini_json::Value::make_num(ui.schem_orig_z);
+                        p.obj["cornerAnchor"] = mini_json::Value::make_str(anchors[ui.schem_anchor_idx]);
+                        post_bot(b.id, "/schematic/origin", p);
+                        ui.show_toast("Origin applied");
+                    }
+                    ImGui::TableNextColumn();
+                    char ch_lbl[40];
+                    std::snprintf(ch_lbl, sizeof(ch_lbl), "+Chest (%d)##epch", b.schematic.chestCount);
+                    if (SubtleButton(ch_lbl, ImVec2(-1, btn_h))) {
+                        auto p = mini_json::Value::make_obj();
+                        p.obj["action"] = mini_json::Value::make_str("add");
+                        post_bot(b.id, "/schematic/chest", p);
+                        ui.show_toast("Supply chest added at bot pos");
+                    }
+                    ImGui::TableNextColumn();
+                    if (SubtleButton("Clear Chest##epcc", ImVec2(-1, btn_h))) {
+                        auto p = mini_json::Value::make_obj();
+                        p.obj["action"] = mini_json::Value::make_str("clear");
+                        post_bot(b.id, "/schematic/chest", p);
+                    }
                     ImGui::EndTable();
                 }
                 ImGui::Spacing();
-                if (ImGui::BeginTable("##sch_run", 3, ImGuiTableFlags_SizingStretchSame)) {
+                if (ImGui::BeginTable("##sch_run", 4, ImGuiTableFlags_SizingStretchSame)) {
                     ImGui::TableNextRow();
-                    ImGui::TableNextColumn(); if (AccentButton(FA_PLAY "  Start", ImVec2(-1, 30))) post_bot(b.id, "/schematic/start");
-                    ImGui::TableNextColumn(); if (SubtleButton("Pause", ImVec2(-1, 30))) post_bot(b.id, "/schematic/pause");
-                    ImGui::TableNextColumn(); if (SubtleButton("Stop", ImVec2(-1, 30))) post_bot(b.id, "/schematic/stop");
+                    ImGui::TableNextColumn();
+                    if (AccentButton(FA_PLAY "  Start##eps", ImVec2(-1, btn_h))) {
+                        send_ep_cfg();
+                        auto p = mini_json::Value::make_obj();
+                        p.obj["teamMode"] = mini_json::Value::make_bool(ui.ep_team_mode);
+                        post_bot(b.id, "/schematic/start", p);
+                        ui.show_toast("Auto-Builder started");
+                    }
+                    ImGui::TableNextColumn(); if (SubtleButton("Save Cfg##epcfg", ImVec2(-1, btn_h))) { send_ep_cfg(); ui.show_toast("EasyPlace saved"); }
+                    ImGui::TableNextColumn(); if (SubtleButton("Pause##epp", ImVec2(-1, btn_h))) post_bot(b.id, "/schematic/pause");
+                    ImGui::TableNextColumn(); if (SubtleButton("Stop##epst", ImVec2(-1, btn_h))) post_bot(b.id, "/schematic/stop");
                     ImGui::EndTable();
                 }
             } else if (ui.auto_subtab == 9) {
-                ImGui::Text("State: %s  |  Mode: %s  |  Durability: %d/%d (%d%%)",
+                ImGui::Text("State: %s  |  Mode: %s  |  Dur: %d/%d (%d%%)",
                             b.quarry.state.c_str(), b.quarry.mode.c_str(), b.quarry.durCurrent, b.quarry.durMax, b.quarry.durPct);
+                if (b.quarry.teamMode || ui.quarry_team_mode) {
+                    char qtb[48];
+                    std::snprintf(qtb, sizeof(qtb), "Team #%d/%d", b.quarry.teamSlot + 1, std::max(1, b.quarry.teamTotal));
+                    StatusPill(qtb, g_theme.accent_hover, g_theme.accent_dim);
+                }
                 if (!b.quarry.pauseReason.empty() && b.quarry.state == "paused") {
                     ImGui::TextColored(g_theme.warning, "Paused: %s", b.quarry.pauseReason.c_str());
                 }
@@ -2395,7 +2605,7 @@ static void render_subtab_automation(UiState& ui, const BotSnapshot& b, const Ba
                     } else {
                         std::snprintf(pb, sizeof(pb), "%d / %d blocks", b.quarry.brokenCount, b.quarry.totalBlocks);
                     }
-                    ImGui::ProgressBar(pct, ImVec2(-1, 20), pb);
+                    ImGui::ProgressBar(pct, ImVec2(-1, sc(20.0f)), pb);
                 }
                 const char* q_modes[] = { "Tunnel 3x3x1", "Area Mine (Zigzag)" };
                 ImGui::TextColored(g_theme.text_muted, "Mode");
@@ -2421,32 +2631,16 @@ static void render_subtab_automation(UiState& ui, const BotSnapshot& b, const Ba
                         int bz_i = static_cast<int>(std::floor(b.posZ));
                         ImGui::TableNextRow();
                         ImGui::TableNextColumn();
-                        if (SubtleButton(FA_GLOBE "  Set Pos 1 (Bot)##qsp1", ImVec2(-1, 28))) {
-                            ui.quarry_x1 = bx_i;
-                            ui.quarry_y1 = by_i;
-                            ui.quarry_z1 = bz_i;
+                        if (SubtleButton(FA_GLOBE "  Set Pos 1 (Bot)##qsp1", ImVec2(-1, btn_h))) {
+                            ui.quarry_x1 = bx_i; ui.quarry_y1 = by_i; ui.quarry_z1 = bz_i;
                             g_sfx.play(SfxKind::Click);
-                            if (ui.coords_hidden_runtime) {
-                                ui.show_toast("Pos 1 set from bot");
-                            } else {
-                                char tb[80];
-                                std::snprintf(tb, sizeof(tb), "Pos 1 set (%d, %d, %d)", bx_i, by_i, bz_i);
-                                ui.show_toast(tb);
-                            }
+                            ui.show_toast("Pos 1 set from bot");
                         }
                         ImGui::TableNextColumn();
-                        if (SubtleButton(FA_GLOBE "  Set Pos 2 (Bot)##qsp2", ImVec2(-1, 28))) {
-                            ui.quarry_x2 = bx_i;
-                            ui.quarry_y2 = by_i;
-                            ui.quarry_z2 = bz_i;
+                        if (SubtleButton(FA_GLOBE "  Set Pos 2 (Bot)##qsp2", ImVec2(-1, btn_h))) {
+                            ui.quarry_x2 = bx_i; ui.quarry_y2 = by_i; ui.quarry_z2 = bz_i;
                             g_sfx.play(SfxKind::Click);
-                            if (ui.coords_hidden_runtime) {
-                                ui.show_toast("Pos 2 set from bot");
-                            } else {
-                                char tb[80];
-                                std::snprintf(tb, sizeof(tb), "Pos 2 set (%d, %d, %d)", bx_i, by_i, bz_i);
-                                ui.show_toast(tb);
-                            }
+                            ui.show_toast("Pos 2 set from bot");
                         }
                         ImGui::EndTable();
                     }
@@ -2467,20 +2661,25 @@ static void render_subtab_automation(UiState& ui, const BotSnapshot& b, const Ba
                     int dz_q = std::abs(ui.quarry_z2 - ui.quarry_z1) + 1;
                     ImGui::TextColored(g_theme.text_muted, "Area: %d x %d x %d (%d blocks)", dx_q, dy_q, dz_q, dx_q * dy_q * dz_q);
                 }
-                ImGui::Checkbox("Shard 3x3x1##qsh", &ui.quarry_shard_pickaxe);
-                ImGui::SameLine(0, 14);
-                ImGui::Checkbox("Auto-Bridge##qbr", &ui.quarry_bridge_holes);
-                ImGui::SameLine(0, 14);
-                ImGui::Checkbox("Stop on Lava##qlv", &ui.quarry_stop_lava);
+                if (ImGui::BeginTable("##q_opts", 2, ImGuiTableFlags_SizingStretchSame)) {
+                    ImGui::TableNextRow();
+                    ImGui::TableNextColumn(); ImGui::Checkbox("Shard 3x3x1##qsh", &ui.quarry_shard_pickaxe);
+                    ImGui::TableNextColumn(); ImGui::Checkbox("Auto-Bridge##qbr", &ui.quarry_bridge_holes);
+                    ImGui::TableNextRow();
+                    ImGui::TableNextColumn(); ImGui::Checkbox("Stop on Lava##qlv", &ui.quarry_stop_lava);
+                    ImGui::TableNextColumn(); ImGui::Checkbox("Team Mode (Co-op)##qtm", &ui.quarry_team_mode);
+                    ImGui::EndTable();
+                }
                 ImGui::Spacing();
                 if (ImGui::BeginTable("##q_btns", 4, ImGuiTableFlags_SizingStretchSame)) {
                     ImGui::TableNextRow();
                     ImGui::TableNextColumn();
-                    if (AccentButton(FA_PLAY "  Start", ImVec2(-1, 30))) {
+                    if (AccentButton(FA_PLAY "  Start", ImVec2(-1, btn_h))) {
                         auto p = mini_json::Value::make_obj();
                         p.obj["shardPickaxe"] = mini_json::Value::make_bool(ui.quarry_shard_pickaxe);
                         p.obj["bridgeHoles"] = mini_json::Value::make_bool(ui.quarry_bridge_holes);
                         p.obj["stopOnLava"] = mini_json::Value::make_bool(ui.quarry_stop_lava);
+                        p.obj["teamMode"] = mini_json::Value::make_bool(ui.quarry_team_mode);
                         if (ui.quarry_mode == 0) {
                             const char* dirs[] = { "facing", "north", "south", "east", "west" };
                             p.obj["mode"] = mini_json::Value::make_str("tunnel");
@@ -2500,17 +2699,17 @@ static void render_subtab_automation(UiState& ui, const BotSnapshot& b, const Ba
                         post_bot(b.id, "/dig", p);
                     }
                     ImGui::TableNextColumn();
-                    if (SubtleButton("Pause##qd", ImVec2(-1, 30))) {
+                    if (SubtleButton("Pause##qd", ImVec2(-1, btn_h))) {
                         auto p = mini_json::Value::make_obj(); p.obj["action"] = mini_json::Value::make_str("pause");
                         post_bot(b.id, "/dig", p);
                     }
                     ImGui::TableNextColumn();
-                    if (SubtleButton("Resume##qd", ImVec2(-1, 30))) {
+                    if (SubtleButton("Resume##qd", ImVec2(-1, btn_h))) {
                         auto p = mini_json::Value::make_obj(); p.obj["action"] = mini_json::Value::make_str("resume");
                         post_bot(b.id, "/dig", p);
                     }
                     ImGui::TableNextColumn();
-                    if (SubtleButton("Stop##qd", ImVec2(-1, 30))) {
+                    if (SubtleButton("Stop##qd", ImVec2(-1, btn_h))) {
                         auto p = mini_json::Value::make_obj(); p.obj["action"] = mini_json::Value::make_str("stop");
                         post_bot(b.id, "/dig", p);
                     }
@@ -2518,7 +2717,13 @@ static void render_subtab_automation(UiState& ui, const BotSnapshot& b, const Ba
                 }
             } else if (ui.auto_subtab == 10) {
                 ImVec4 st_col = b.autoLava.running ? g_theme.online : (b.autoLava.state == "error" ? g_theme.danger : g_theme.text_muted);
-                ImGui::TextColored(st_col, "Status: %s", b.autoLava.state.c_str());
+                StatusPill(b.autoLava.state.c_str(), st_col, g_theme.bg_nav);
+                if (b.autoLava.teamMode || ui.autolava_team_mode) {
+                    ImGui::SameLine(0, 6);
+                    char ltb[48];
+                    std::snprintf(ltb, sizeof(ltb), "Team #%d/%d", b.autoLava.teamSlot + 1, std::max(1, b.autoLava.teamTotal));
+                    StatusPill(ltb, g_theme.accent_hover, g_theme.accent_dim);
+                }
                 if (!b.autoLava.statusText.empty()) ImGui::TextWrapped("%s", b.autoLava.statusText.c_str());
                 ImGui::Spacing();
                 ImGui::TextColored(g_theme.text_muted,
@@ -2557,16 +2762,22 @@ static void render_subtab_automation(UiState& ui, const BotSnapshot& b, const Ba
                     ImGui::EndTable();
                 }
 
-                ImGui::Checkbox("Half Inventory Collect##al_half", &ui.autolava_half_inv);
-                ImGui::SameLine(0, 14);
-                ImGui::Checkbox("Auto-Bridge##al_br", &ui.autolava_auto_bridge);
-                ImGui::Checkbox("Auto-Buy Dirt##al_dirt", &ui.autolava_auto_buy_dirt);
-                ImGui::SameLine(0, 14);
-                ImGui::Checkbox("Auto-Buy Food##al_food", &ui.autolava_auto_buy_food);
-                ImGui::Checkbox("Auto-Pay Profit %##al_payp", &ui.autolava_pay_half_profit);
-                ImGui::SameLine(0, 10);
-                ImGui::SetNextItemWidth(96);
-                ImGui::InputInt("##al_ppct", &ui.autolava_profit_pay_pct, 5, 10);
+                if (ImGui::BeginTable("##al_chks", 2, ImGuiTableFlags_SizingStretchSame)) {
+                    ImGui::TableNextRow();
+                    ImGui::TableNextColumn(); ImGui::Checkbox("Half Inv Collect##al_half", &ui.autolava_half_inv);
+                    ImGui::TableNextColumn(); ImGui::Checkbox("Auto-Bridge##al_br", &ui.autolava_auto_bridge);
+                    ImGui::TableNextRow();
+                    ImGui::TableNextColumn(); ImGui::Checkbox("Auto-Buy Dirt##al_dirt", &ui.autolava_auto_buy_dirt);
+                    ImGui::TableNextColumn(); ImGui::Checkbox("Auto-Buy Food##al_food", &ui.autolava_auto_buy_food);
+                    ImGui::TableNextRow();
+                    ImGui::TableNextColumn(); ImGui::Checkbox("Team Mode (Sectors)##al_tm", &ui.autolava_team_mode);
+                    ImGui::TableNextColumn();
+                    ImGui::Checkbox("Pay Profit %##al_payp", &ui.autolava_pay_half_profit);
+                    ImGui::SameLine(0, 6);
+                    ImGui::SetNextItemWidth(sc(64.0f));
+                    ImGui::InputInt("##al_ppct", &ui.autolava_profit_pay_pct, 0, 0);
+                    ImGui::EndTable();
+                }
                 ImGui::Spacing();
 
                 auto build_al_cfg = [&]() {
@@ -2585,6 +2796,7 @@ static void render_subtab_automation(UiState& ui, const BotSnapshot& b, const Ba
                     p.obj["maxFoodStackPrice"] = mini_json::Value::make_num(std::max(0, ui.autolava_max_food_price));
                     p.obj["autoPayHalfProfit"] = mini_json::Value::make_bool(ui.autolava_pay_half_profit);
                     p.obj["profitPayPct"] = mini_json::Value::make_num(std::clamp(ui.autolava_profit_pay_pct, 0, 100));
+                    p.obj["teamMode"] = mini_json::Value::make_bool(ui.autolava_team_mode);
                     p.obj["rtpCommand"] = mini_json::Value::make_str(ui.autolava_rtp_cmd);
                     return p;
                 };
@@ -2593,18 +2805,18 @@ static void render_subtab_automation(UiState& ui, const BotSnapshot& b, const Ba
                     ImGui::TableNextRow();
                     ImGui::TableNextColumn();
                     if (!b.autoLava.running) {
-                        if (AccentButton(FA_PLAY "  Start Auto Lava", ImVec2(-1, 32))) {
+                        if (AccentButton(FA_PLAY "  Start Auto Lava", ImVec2(-1, btn_h))) {
                             post_bot(b.id, "/autolava/start", build_al_cfg());
                             ui.show_toast("Auto Lava started");
                         }
                     } else {
-                        if (SubtleButton(FA_STOP "  Stop Auto Lava", ImVec2(-1, 32))) {
+                        if (SubtleButton(FA_STOP "  Stop Auto Lava", ImVec2(-1, btn_h))) {
                             post_bot(b.id, "/autolava/stop");
                             ui.show_toast("Auto Lava stopped");
                         }
                     }
                     ImGui::TableNextColumn();
-                    if (SubtleButton("Save Config##al_save", ImVec2(-1, 32))) {
+                    if (SubtleButton("Save Config##al_save", ImVec2(-1, btn_h))) {
                         post_bot(b.id, "/autolava/config", build_al_cfg());
                         ui.show_toast("Auto Lava config saved");
                     }
@@ -2618,9 +2830,14 @@ static void render_subtab_automation(UiState& ui, const BotSnapshot& b, const Ba
 }
 
 static void render_subtab_profile(UiState& ui, const BotSnapshot& b, const BackendSnapshot& snap) {
+    if (!ImGui::BeginChild("##profile_scroll", ImGui::GetContentRegionAvail(), 0)) {
+        ImGui::EndChild();
+        return;
+    }
     float avail_w = ImGui::GetContentRegionAvail().x;
-    float left_w = std::min(460.0f, (avail_w - 10.0f) * 0.48f);
-    float right_w = avail_w - left_w - 10.0f;
+    bool stack_cols = avail_w < sc(680.0f);
+    float left_w = stack_cols ? avail_w : std::min(sc(460.0f), (avail_w - sc(10.0f)) * 0.48f);
+    float right_w = stack_cols ? avail_w : (avail_w - left_w - sc(10.0f));
 
     auto build_profile_payload = [&]() {
         auto p = mini_json::Value::make_obj();
@@ -2738,9 +2955,10 @@ static void render_subtab_profile(UiState& ui, const BotSnapshot& b, const Backe
     }
     EndCard();
 
-    ImGui::SameLine(0, 10.0f);
+    if (stack_cols) ImGui::Spacing(); else ImGui::SameLine(0, sc(10.0f));
 
-    if (BeginCard("##bot_saved_profiles", FA_DATABASE "  Saved Profiles", ImVec2(right_w, ImGui::GetContentRegionAvail().y))) {
+    float prof_tbl_h = stack_cols ? sc(240.0f) : ImGui::GetContentRegionAvail().y;
+    if (BeginCard("##bot_saved_profiles", FA_DATABASE "  Saved Profiles", ImVec2(right_w, prof_tbl_h))) {
         if (ImGui::BeginTable("##prof_tbl", 4, ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY, ImGui::GetContentRegionAvail())) {
             ImGui::TableSetupColumn("Username", ImGuiTableColumnFlags_WidthStretch, 0.28f);
             ImGui::TableSetupColumn("Server", ImGuiTableColumnFlags_WidthStretch, 0.34f);
@@ -2798,6 +3016,7 @@ static void render_subtab_profile(UiState& ui, const BotSnapshot& b, const Backe
         }
     }
     EndCard();
+    ImGui::EndChild();
 }
 
 static void render_subtab_logs(UiState& ui, const BotSnapshot& b) {
@@ -2876,18 +3095,18 @@ static void render_subtab_logs(UiState& ui, const BotSnapshot& b) {
 
 void render_page_bots(UiState& ui, const BackendSnapshot& snap) {
     ImVec2 avail = ImGui::GetContentRegionAvail();
-    const float sidebar_w = 264.0f;
+    const float sidebar_w = std::clamp(avail.x * 0.21f, sc(172.0f), sc(258.0f));
 
     ImGui::PushStyleColor(ImGuiCol_ChildBg, g_theme.bg_sidebar);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10, 10));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(sc(9.0f), sc(9.0f)));
     if (ImGui::BeginChild("##bots_sidebar", ImVec2(sidebar_w, avail.y), ImGuiChildFlags_Borders)) {
-        if (AccentButton(FA_PLUS "  Add Bot", ImVec2(-1, 32))) ui.open_add_bot_modal = true;
+        if (AccentButton(FA_PLUS "  Add Bot", ImVec2(-1, sc(31.0f)))) ui.open_add_bot_modal = true;
         ImGui::Spacing();
 
-        ImGui::SetNextItemWidth(sidebar_w - 94.0f);
-        ImGui::InputTextWithHint("##bots_filter", "Search bots...", ui.fleet_search, sizeof(ui.fleet_search));
-        ImGui::SameLine(0, 6);
-        if (SubtleButton("Clear", ImVec2(64, 28))) ui.fleet_search[0] = '\0';
+        ImGui::SetNextItemWidth(std::max(sc(60.0f), sidebar_w - sc(84.0f)));
+        ImGui::InputTextWithHint("##bots_filter", "Search...", ui.fleet_search, sizeof(ui.fleet_search));
+        ImGui::SameLine(0, sc(5.0f));
+        if (SubtleButton("Clr", ImVec2(sc(52.0f), sc(26.0f)))) ui.fleet_search[0] = '\0';
 
         size_t count = snap.bots.size();
         if (ui.fleet_checked.size() != count) ui.fleet_checked.assign(count, false);
@@ -3078,10 +3297,10 @@ void render_page_bots(UiState& ui, const BackendSnapshot& snap) {
         ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 2.0f);
         StatusPill(info.proxyLabel.c_str(), info.proxyId.empty() ? g_theme.text_muted : g_theme.online, g_theme.bg_nav);
 
-        float sw = ImGui::CalcTextSize(info.status.c_str()).x + 36.0f;
-        ImGui::SetCursorScreenPos(ImVec2(hp.x + hdr_w - sw - 14.0f, hp.y + 21.0f));
-        ImVec4 sc = status_col(info);
-        StatusPill(info.status.c_str(), sc, ImVec4(sc.x * 0.20f, sc.y * 0.20f, sc.z * 0.20f, 0.92f));
+        float sw = ImGui::CalcTextSize(info.status.c_str()).x + sc(36.0f);
+        ImGui::SetCursorScreenPos(ImVec2(hp.x + hdr_w - sw - sc(14.0f), hp.y + sc(21.0f)));
+        ImVec4 st_col = status_col(info);
+        StatusPill(info.status.c_str(), st_col, ImVec4(st_col.x * 0.20f, st_col.y * 0.20f, st_col.z * 0.20f, 0.92f));
 
         ImGui::SetCursorScreenPos(ImVec2(text_x, hp.y + 40.0f));
         ImGui::TextColored(g_theme.text_muted, "%s:%d   •   %s   •   HP %.0f / Food %.0f",
@@ -3089,16 +3308,17 @@ void render_page_bots(UiState& ui, const BackendSnapshot& snap) {
 
         ImGui::SetCursorScreenPos(ImVec2(hp.x, hp.y + hdr_h + 10.0f));
 
-        struct SubTab { const char* label; int id; };
+        struct SubTab { const char* full; const char* short_lbl; int id; };
         const SubTab subtabs[7] = {
-            { FA_HOME " Main", 0 },
-            { FA_GLOBE " World", 1 },
-            { FA_BOX " Inventory", 2 },
-            { FA_USERS " Players", 3 },
-            { FA_GEAR " Automation", 4 },
-            { FA_ROTATE " Profile", 5 },
-            { FA_TERMINAL " Logs", 6 },
+            { FA_HOME " Main",         FA_HOME " Main",   0 },
+            { FA_GLOBE " World",       FA_GLOBE " Map",   1 },
+            { FA_BOX " Inventory",     FA_BOX " Inv",     2 },
+            { FA_USERS " Players",     FA_USERS " Plyr",  3 },
+            { FA_GEAR " Automation",   FA_GEAR " Auto",   4 },
+            { FA_ROTATE " Profile",    FA_ROTATE " Prof", 5 },
+            { FA_TERMINAL " Logs",     FA_TERMINAL " Log",6 },
         };
+        bool narrow_tabs = ImGui::GetContentRegionAvail().x < sc(680.0f);
         if (ImGui::BeginTable("##bot_subtabs", 7, ImGuiTableFlags_SizingStretchSame)) {
             ImGui::TableNextRow();
             for (int i = 0; i < 7; ++i) {
@@ -3108,9 +3328,9 @@ void render_page_bots(UiState& ui, const BackendSnapshot& snap) {
                 ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(g_theme.accent.x, g_theme.accent.y, g_theme.accent.z, 0.18f));
                 ImGui::PushStyleColor(ImGuiCol_Border, act ? ImVec4(g_theme.accent.x, g_theme.accent.y, g_theme.accent.z, 0.65f) : ImVec4(0, 0, 0, 0));
                 ImGui::PushStyleColor(ImGuiCol_Text, act ? g_theme.text_primary : g_theme.text_muted);
-                ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 9.0f);
-                ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(4, 6));
-                if (ImGui::Button(subtabs[i].label, ImVec2(-1, 30))) {
+                ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, sc(8.5f));
+                ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(sc(3.0f), sc(5.0f)));
+                if (ImGui::Button(narrow_tabs ? subtabs[i].short_lbl : subtabs[i].full, ImVec2(-1, sc(29.0f)))) {
                     if (ui.active_bot_subtab != subtabs[i].id) {
                         ui.active_bot_subtab = subtabs[i].id;
                         g_sfx.play(SfxKind::TabSwitch);

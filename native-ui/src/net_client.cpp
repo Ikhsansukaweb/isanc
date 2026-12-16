@@ -241,12 +241,16 @@ bool BackendClient::parse_bots_json(const std::string& body, std::vector<BotSnap
         s.pitch = static_cast<float>(b.get("pitch").as_double(0));
         s.onGround = b.get("onGround").as_bool(true);
         s.sneaking = b.get("sneaking").as_bool(false);
+        s.sprinting = b.get("sprinting").as_bool(false);
+        s.sprintEnabled = b.get("sprintEnabled").as_bool(true);
         s.health = b.get("health").as_double(20.0);
         s.food = b.get("food").as_double(20.0);
 
         s.autoEat = b.get("autoEat").as_bool(true);
         s.afk = b.get("afk").as_bool();
         s.autoSell = b.get("autoSell").as_bool();
+        s.autoSellMode = b.get("autoSellMode").as_str("container");
+        if (s.autoSellMode.empty()) s.autoSellMode = "container";
         s.autoPay = b.get("autoPay").as_bool();
         s.autoPayTarget = b.get("autoPayTarget").as_str();
         s.autoReconnect = b.get("autoReconnect").as_bool(true);
@@ -421,12 +425,36 @@ bool BackendClient::parse_bots_json(const std::string& body, std::vector<BotSnap
         if (sc.is_object()) {
             s.schematic.fileName = sc.get("fileName").as_str();
             s.schematic.state = sc.get("state").as_str("idle");
+            s.schematic.statusText = sc.get("statusText").as_str();
             s.schematic.rotation = sc.get("rotation").as_int(0);
             s.schematic.cornerAnchor = sc.get("cornerAnchor").as_str("nw");
+            s.schematic.width = sc.get("width").as_int(0);
+            s.schematic.height = sc.get("height").as_int(0);
+            s.schematic.length = sc.get("length").as_int(0);
+            s.schematic.teamSlot = sc.get("teamSlot").as_int(0);
+            s.schematic.teamTotal = std::max(1, sc.get("teamTotal").as_int(1));
+            s.schematic.missingMaterial = sc.get("missingMaterial").as_str();
             const auto& stats = sc.get("stats");
             if (stats.is_object()) {
                 s.schematic.totalBlocks = stats.get("totalBlocks").as_int(0);
                 s.schematic.builtBlocks = stats.get("builtBlocks").as_int(0);
+                s.schematic.wrongBlocks = stats.get("wrongBlocks").as_int(0);
+                s.schematic.currentLayerY = stats.get("currentLayerY").as_int(0);
+                s.schematic.totalLayers = stats.get("totalLayers").as_int(0);
+            }
+            const auto& ep = sc.get("easyplace");
+            if (ep.is_object()) {
+                s.schematic.epMode = ep.get("mode").as_str("verified");
+                s.schematic.epAutoSelect = ep.get("autoSelectMaterial").as_bool(true);
+                s.schematic.epTakeFromInv = ep.get("takeFromInventory").as_bool(true);
+                s.schematic.epAutoSwapBack = ep.get("autoSwapBack").as_bool(true);
+                s.schematic.epReturnSlot = ep.get("returnHotbarSlot").as_int(0);
+                s.schematic.epBlockWrongFacing = ep.get("blockWrongFacing").as_bool(true);
+                s.schematic.epClearWrong = ep.get("clearWrongBlocks").as_bool(true);
+                s.schematic.epLayerByLayer = ep.get("layerByLayer").as_bool(true);
+                s.schematic.epTeamMode = ep.get("teamMode").as_bool(false);
+                s.schematic.epMaxReach = static_cast<float>(ep.get("maxReach").as_double(4.35));
+                s.schematic.epPlaceDelayMs = ep.get("placeDelayMs").as_int(210);
             }
             const auto& org = sc.get("origin");
             if (org.is_object()) {
@@ -449,6 +477,9 @@ bool BackendClient::parse_bots_json(const std::string& body, std::vector<BotSnap
             s.quarry.laneTotal = qr.get("laneTotal").as_int(0);
             s.quarry.layerCurrent = qr.get("layerCurrent").as_int(0);
             s.quarry.layerTotal = qr.get("layerTotal").as_int(0);
+            s.quarry.teamMode = qr.get("teamMode").as_bool(false);
+            s.quarry.teamSlot = qr.get("teamSlot").as_int(0);
+            s.quarry.teamTotal = std::max(1, qr.get("teamTotal").as_int(1));
             const auto& tn = qr.get("tunnel");
             if (tn.is_object()) {
                 s.quarry.tunnelDir = tn.get("dir").as_str();
@@ -473,6 +504,9 @@ bool BackendClient::parse_bots_json(const std::string& body, std::vector<BotSnap
             s.autoLava.running = al.get("running").as_bool();
             s.autoLava.state = al.get("state").as_str("idle");
             s.autoLava.statusText = al.get("statusText").as_str("Idle");
+            s.autoLava.teamMode = al.get("teamMode").as_bool(false);
+            s.autoLava.teamSlot = al.get("teamSlot").as_int(0);
+            s.autoLava.teamTotal = std::max(1, al.get("teamTotal").as_int(1));
             const auto& als = al.get("stats");
             if (als.is_object()) {
                 s.autoLava.balance = als.get("balance").as_i64(0);
@@ -667,6 +701,24 @@ bool BackendClient::parse_app_config_json(const std::string& body, AppConfigData
     out.maxBotsPerProxy = c.get("maxBotsPerProxy").as_int(2);
     out.renderDistanceTarget = c.get("renderDistanceTarget").as_int(96);
     out.discordWebhookUrl = c.get("discordWebhookUrl").as_str();
+    out.uiScale = static_cast<float>(c.get("uiScale").as_double(1.0));
+    out.enableAnimations = c.get("enableAnimations").as_bool(true);
+    out.enableIntroAnim = c.get("enableIntroAnim").as_bool(true);
+    out.sfxEnabled = c.get("sfxEnabled").as_bool(true);
+    out.sfxVolume = static_cast<float>(c.get("sfxVolume").as_double(0.55));
+    out.defaultSprint = c.get("defaultSprint").as_bool(true);
+    out.rotSpeedDeg = static_cast<float>(c.get("rotSpeedDeg").as_double(36.0));
+    out.combatReach = static_cast<float>(c.get("combatReach").as_double(3.0));
+    out.blockReach = static_cast<float>(c.get("blockReach").as_double(4.5));
+    out.silenceTimeoutSec = c.get("silenceTimeoutSec").as_int(18);
+    std::string tp = c.get("transportPref").as_str();
+    out.transportPref = tp.empty() ? "auto" : tp;
+    out.teamModeDefault = c.get("teamModeDefault").as_bool(false);
+    std::string epm = c.get("easyplaceMode").as_str();
+    out.easyplaceMode = epm.empty() ? "verified" : epm;
+    std::string asm_def = c.get("autoSellModeDefault").as_str();
+    out.autoSellModeDefault = asm_def.empty() ? "container" : asm_def;
+    out.autoPacketBatch = c.get("autoPacketBatch").as_bool(true);
     return true;
 }
 

@@ -5,9 +5,11 @@ pub mod notify;
 pub mod pathfinder;
 pub mod quarry;
 pub mod schematic;
+pub mod team;
 
 pub use autolava::{AutoLavaConfig, AutoLavaEngine, AutoLavaSnapshot};
 pub use executor::{ScriptExecutor, ScriptLogEntry, ScriptRunInfo};
 pub use notify::{is_friend_or_self, normalize_player_name, Notifier};
 pub use quarry::{QuarryAction, QuarryConfig, QuarryEngine, QuarrySnapshot};
-pub use schematic::{SchematicEngine, SchematicSnapshot};
+pub use schematic::{AutoBuildAction, EasyPlaceConfig, SchematicEngine, SchematicSnapshot, SolvedPlacement};
+pub use team::{TeamCoordinator, TeamGroupStatus};

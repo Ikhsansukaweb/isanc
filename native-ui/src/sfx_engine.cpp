@@ -219,14 +219,21 @@ void SfxEngine::play(SfxKind kind) {
 
     switch (kind) {
         case SfxKind::IntroChime:
-            // Lush futuristic rising crystal chord (C5-G5-B5-D6-G6) + soft warm sub pad
-            spawn_voice_locked(make_note(0.00f, 1.45f, 0.25f, 130.81f, 130.81f, 0.20f,  0.00f, 0.12f)); // C3 sub
-            spawn_voice_locked(make_note(0.05f, 1.15f, 0.04f, 523.25f, 523.25f, 0.17f, -0.35f, 0.25f)); // C5
-            spawn_voice_locked(make_note(0.14f, 1.10f, 0.04f, 783.99f, 783.99f, 0.16f,  0.30f, 0.25f)); // G5
-            spawn_voice_locked(make_note(0.24f, 1.05f, 0.04f, 987.77f, 987.77f, 0.13f, -0.20f, 0.30f)); // B5
-            spawn_voice_locked(make_note(0.35f, 1.25f, 0.05f, 1174.66f, 1174.66f, 0.14f, 0.25f, 0.35f)); // D6
-            spawn_voice_locked(make_note(0.46f, 1.35f, 0.06f, 1567.98f, 1567.98f, 0.10f, 0.00f, 0.20f)); // G6 shimmer
-            spawn_voice_locked(make_note(0.00f, 0.45f, 0.12f, 220.0f, 880.0f, 0.05f, 0.00f, 0.0f, 0.65f)); // soft air swell
+            // Rocket thruster ignition whoosh rising into space
+            spawn_voice_locked(make_note(0.00f, 1.05f, 0.14f, 95.0f, 360.0f, 0.22f, -0.35f, 0.18f, 0.72f));
+            spawn_voice_locked(make_note(0.08f, 0.95f, 0.18f, 180.0f, 640.0f, 0.12f, 0.10f, 0.25f, 0.40f));
+            spawn_voice_locked(make_note(0.00f, 1.00f, 0.10f, 68.0f, 120.0f, 0.18f, 0.00f, 0.10f, 0.12f));
+            break;
+
+        case SfxKind::PlanetImpact:
+            // Dramatic cinematic planet shatter: sub-bass shockwave + debris crackle + crystalline ISANC emerge chord
+            spawn_voice_locked(make_note(0.00f, 0.85f, 0.004f, 145.0f, 34.0f, 0.42f,  0.00f, 0.15f, 0.22f)); // sub-bass boom
+            spawn_voice_locked(make_note(0.00f, 0.55f, 0.003f, 900.0f, 120.0f, 0.30f, -0.25f, 0.08f, 0.88f)); // shatter burst L
+            spawn_voice_locked(make_note(0.02f, 0.62f, 0.005f, 750.0f, 95.0f, 0.28f,  0.25f, 0.08f, 0.88f)); // shatter burst R
+            spawn_voice_locked(make_note(0.22f, 1.25f, 0.18f, 261.63f, 261.63f, 0.16f, -0.30f, 0.22f)); // C4 pad
+            spawn_voice_locked(make_note(0.30f, 1.25f, 0.12f, 523.25f, 523.25f, 0.15f,  0.30f, 0.28f)); // C5 shimmer
+            spawn_voice_locked(make_note(0.38f, 1.30f, 0.10f, 783.99f, 783.99f, 0.14f, -0.18f, 0.30f)); // G5 shimmer
+            spawn_voice_locked(make_note(0.46f, 1.35f, 0.10f, 1174.66f, 1174.66f, 0.12f, 0.18f, 0.26f)); // D6 gleam
             break;
 
         case SfxKind::Hover:
