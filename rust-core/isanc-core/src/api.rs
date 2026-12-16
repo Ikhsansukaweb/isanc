@@ -870,7 +870,10 @@ pub fn dispatch(core: &IsancCore, method: &str, raw_path: &str, body_str: &str) 
                                 }
                             }
                         } else if let Some(t) = body.get("text").and_then(|v| v.as_str()) {
-                            lines[0] = t.to_string();
+                            let st = bot.state.lock().unwrap();
+                            lines = st.sign_editor.lines.clone();
+                            let idx = st.sign_editor.input_line.clamp(0, 3) as usize;
+                            lines[idx] = t.to_string();
                         }
                         bot.send(BotCmd::SignSubmit { lines });
                     }

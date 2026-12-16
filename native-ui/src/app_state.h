@@ -118,8 +118,8 @@ struct SchematicInfo {
     int teamSlot = 0;
     int teamTotal = 1;
     std::string missingMaterial;
-    // EasyPlace V2 + DonutSMP Auto-Order config mirrored from server
-    std::string epMode = "verified";
+    // SeaTech AutoRotate (Verified) + DonutSMP Auto-Order config mirrored from server
+    std::string epMode = "autorotate_verified";
     bool epAutoSelect = true;
     bool epTakeFromInv = true;
     bool epAutoSwapBack = true;
@@ -130,6 +130,9 @@ struct SchematicInfo {
     bool epTeamMode = false;
     float epMaxReach = 4.35f;
     int epPlaceDelayMs = 210;
+    int epPickDelayTicks = 4;
+    bool epRefreshHeldSlot = true;
+    bool epStrictMaterial = false;
     bool epAutoOrder = true;
     bool epTryAhFirst = true;
     int epOrderMarkupPct = 5;
@@ -466,7 +469,7 @@ struct AppConfigData {
     int silenceTimeoutSec = 18;
     std::string transportPref = "auto";
     bool teamModeDefault = false;
-    std::string easyplaceMode = "verified";
+    std::string easyplaceMode = "autorotate_verified";
     std::string autoSellModeDefault = "container";
     bool autoPacketBatch = true;
 };
@@ -559,13 +562,13 @@ struct UiState {
     char auto_drop_buf[512] = "cobblestone,cobbled_deepslate,dirt,gravel,andesite,diorite,granite,tuff,netherrack,rotten_flesh,bone,arrow";
     int antiafk_mode_idx = 0; // 0:strafe_jump, 1:look_spin, 2:pulse_only
 
-    // Auto-Builder (EasyPlace Verified) & Quarry inputs
+    // Auto-Builder (SeaTech AutoRotate Verified) & Quarry inputs
     int schem_file_idx = 0;
     int schem_orig_x = 0, schem_orig_y = -50, schem_orig_z = 0;
     int schem_anchor_idx = 0;
     int schem_rot_idx = 0;
     char schem_chest_bulk[1024] = "";
-    int ep_mode_idx = 0; // 0:verified, 1:strict, 2:fast
+    int ep_mode_idx = 0; // 0:autorotate_verified, 1:strict, 2:fast
     bool ep_auto_select = true;
     bool ep_take_inv = true;
     bool ep_swap_back = true;
@@ -576,6 +579,9 @@ struct UiState {
     bool ep_team_mode = false;
     float ep_max_reach = 4.35f;
     int ep_delay_ms = 210;
+    int ep_pick_delay_ticks = 4;
+    bool ep_refresh_slot = true;
+    bool ep_strict_mat = false;
     bool ep_auto_order = true;
     bool ep_try_ah_first = true;
     int ep_order_markup_pct = 5;

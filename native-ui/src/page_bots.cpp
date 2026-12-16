@@ -470,6 +470,9 @@ static void sync_bot_edit_buffers(UiState& ui, const BotSnapshot& b, const Backe
     ui.ep_team_mode = b.schematic.epTeamMode;
     ui.ep_max_reach = b.schematic.epMaxReach;
     ui.ep_delay_ms = b.schematic.epPlaceDelayMs;
+    ui.ep_pick_delay_ticks = b.schematic.epPickDelayTicks;
+    ui.ep_refresh_slot = b.schematic.epRefreshHeldSlot;
+    ui.ep_strict_mat = b.schematic.epStrictMaterial;
     ui.ep_auto_order = b.schematic.epAutoOrder;
     ui.ep_try_ah_first = b.schematic.epTryAhFirst;
     ui.ep_order_markup_pct = b.schematic.epOrderMarkupPct;
@@ -1486,9 +1489,10 @@ static void render_sign_and_form_banner(UiState& ui, const BotSnapshot& b) {
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14, 12));
         if (ImGui::BeginChild("##sign_editor_banner", ImVec2(0, 218), ImGuiChildFlags_Borders)) {
             ImGui::TextColored(ImVec4(0.98f, 0.80f, 0.42f, 1.0f),
-                               "SIGN INPUT  (%d, %d, %d)%s",
+                               "SIGN INPUT  (%d, %d, %d)%s  [Target: Line %d]",
                                b.signEditor.x, b.signEditor.y, b.signEditor.z,
-                               b.signEditor.isFront ? "" : " [Back]");
+                               b.signEditor.isFront ? "" : " [Back]",
+                               focus_idx + 1);
             ImGui::Spacing();
 
             bool submit_now = false;
@@ -2577,19 +2581,23 @@ static void render_subtab_automation(UiState& ui, const BotSnapshot& b, const Ba
                     ImGui::TextColored(g_theme.text_muted, "Put .litematic or .schem files in data/schematics/");
                 }
 
-                // EasyPlace V2 Configuration
+                // SeaTech AutoRotate (Verified) Configuration
                 ImGui::Spacing();
-                const char* ep_modes[] = { "Verified (Best)", "Strict (Slow/Safe)", "Fast" };
-                if (ImGui::BeginTable("##ep_top", 3, ImGuiTableFlags_SizingStretchSame)) {
+                const char* ep_modes[] = { "AutoRotate (Verified)", "Strict (Slow/Safe)", "Fast" };
+                if (ImGui::BeginTable("##ep_top", 4, ImGuiTableFlags_SizingStretchSame)) {
                     ImGui::TableNextRow();
                     ImGui::TableNextColumn();
-                    ImGui::TextColored(g_theme.text_muted, "EasyPlace Mode");
+                    ImGui::TextColored(g_theme.text_muted, "Placement Mode");
                     ImGui::SetNextItemWidth(-1);
                     ImGui::Combo("##ep_m", &ui.ep_mode_idx, ep_modes, 3);
                     ImGui::TableNextColumn();
                     ImGui::TextColored(g_theme.text_muted, "Delay (ms)");
                     ImGui::SetNextItemWidth(-1);
                     ImGui::InputInt("##ep_dl", &ui.ep_delay_ms, 10, 50);
+                    ImGui::TableNextColumn();
+                    ImGui::TextColored(g_theme.text_muted, "Pick Delay (ticks)");
+                    ImGui::SetNextItemWidth(-1);
+                    ImGui::InputInt("##ep_pd", &ui.ep_pick_delay_ticks, 1, 2);
                     ImGui::TableNextColumn();
                     ImGui::TextColored(g_theme.text_muted, "Return Slot");
                     ImGui::SetNextItemWidth(-1);
@@ -2602,8 +2610,11 @@ static void render_subtab_automation(UiState& ui, const BotSnapshot& b, const Ba
                     ImGui::TableNextColumn(); ImGui::Checkbox("Auto-Select Material##ep1", &ui.ep_auto_select);
                     ImGui::TableNextColumn(); ImGui::Checkbox("Take From Bag##ep2", &ui.ep_take_inv);
                     ImGui::TableNextRow();
+                    ImGui::TableNextColumn(); ImGui::Checkbox("Refresh Held Slot (SlotFlip)##ep_rf", &ui.ep_refresh_slot);
                     ImGui::TableNextColumn(); ImGui::Checkbox("Hotbar Swap Back##ep3", &ui.ep_swap_back);
+                    ImGui::TableNextRow();
                     ImGui::TableNextColumn(); ImGui::Checkbox("Block Wrong Facing##ep4", &ui.ep_block_wrong);
+                    ImGui::TableNextColumn(); ImGui::Checkbox("Strict Material##ep_sm", &ui.ep_strict_mat);
                     ImGui::TableNextRow();
                     ImGui::TableNextColumn(); ImGui::Checkbox("Clear Wrong Blocks##ep5", &ui.ep_clear_wrong);
                     ImGui::TableNextColumn(); ImGui::Checkbox("Layer-by-Layer##ep6", &ui.ep_layer_by_layer);
@@ -2632,7 +2643,7 @@ static void render_subtab_automation(UiState& ui, const BotSnapshot& b, const Ba
                 }
 
                 auto send_ep_cfg = [&]() {
-                    static const char* mkeys[] = { "verified", "strict", "fast" };
+                    static const char* mkeys[] = { "autorotate_verified", "strict", "fast" };
                     auto p = mini_json::Value::make_obj();
                     p.obj["mode"] = mini_json::Value::make_str(mkeys[std::clamp(ui.ep_mode_idx, 0, 2)]);
                     p.obj["autoSelectMaterial"] = mini_json::Value::make_bool(ui.ep_auto_select);
@@ -2645,6 +2656,9 @@ static void render_subtab_automation(UiState& ui, const BotSnapshot& b, const Ba
                     p.obj["teamMode"] = mini_json::Value::make_bool(ui.ep_team_mode);
                     p.obj["maxReach"] = mini_json::Value::make_num(std::clamp(ui.ep_max_reach, 2.5f, 4.45f));
                     p.obj["placeDelayMs"] = mini_json::Value::make_num(std::clamp(ui.ep_delay_ms, 150, 1000));
+                    p.obj["pickDelayTicks"] = mini_json::Value::make_num(std::clamp(ui.ep_pick_delay_ticks, 1, 20));
+                    p.obj["refreshHeldSlot"] = mini_json::Value::make_bool(ui.ep_refresh_slot);
+                    p.obj["strictMaterial"] = mini_json::Value::make_bool(ui.ep_strict_mat);
                     p.obj["autoOrderEnabled"] = mini_json::Value::make_bool(ui.ep_auto_order);
                     p.obj["tryAhFirst"] = mini_json::Value::make_bool(ui.ep_try_ah_first);
                     p.obj["orderMarkupPct"] = mini_json::Value::make_num(std::max(0, ui.ep_order_markup_pct));
@@ -2713,7 +2727,7 @@ static void render_subtab_automation(UiState& ui, const BotSnapshot& b, const Ba
                         post_bot(b.id, "/schematic/start", p);
                         ui.show_toast("Auto-Builder started");
                     }
-                    ImGui::TableNextColumn(); if (SubtleButton("Save Cfg##epcfg", ImVec2(-1, btn_h))) { send_ep_cfg(); ui.show_toast("EasyPlace saved"); }
+                    ImGui::TableNextColumn(); if (SubtleButton("Save Cfg##epcfg", ImVec2(-1, btn_h))) { send_ep_cfg(); ui.show_toast("AutoRotate saved"); }
                     ImGui::TableNextColumn(); if (SubtleButton("Pause##epp", ImVec2(-1, btn_h))) post_bot(b.id, "/schematic/pause");
                     ImGui::TableNextColumn(); if (SubtleButton("Stop##epst", ImVec2(-1, btn_h))) post_bot(b.id, "/schematic/stop");
                     ImGui::EndTable();

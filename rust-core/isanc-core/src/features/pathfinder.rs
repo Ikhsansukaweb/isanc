@@ -43,6 +43,18 @@ pub fn is_passable(world: &WorldTracker, x: i32, y: i32, z: i32) -> bool {
 }
 
 #[inline]
+pub fn has_adjacent_lava(world: &WorldTracker, x: i32, y: i32, z: i32) -> bool {
+    for &(dx, dz) in &[(1, 0), (-1, 0), (0, 1), (0, -1)] {
+        if world.is_lava_any(x + dx, y, z + dz)
+            || world.is_lava_any(x + dx, y + 1, z + dz)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[inline]
 pub fn is_walkable_stand(world: &WorldTracker, x: i32, y: i32, z: i32) -> bool {
     world.is_standable_solid(x, y - 1, z)
         && !world.is_lava_any(x, y - 1, z)
@@ -50,7 +62,25 @@ pub fn is_walkable_stand(world: &WorldTracker, x: i32, y: i32, z: i32) -> bool {
         && is_passable(world, x, y + 1, z)
 }
 
-/// Snap a raw (x, y, z) coordinate vertically (within ±4 blocks) to the nearest valid standing cell.
+#[inline]
+fn is_walkable_stand_safe(world: &WorldTracker, x: i32, y: i32, z: i32, avoid_lava_margin: bool) -> bool {
+    is_walkable_stand(world, x, y, z) && (!avoid_lava_margin || !has_adjacent_lava(world, x, y, z))
+}
+
+#[inline]
+fn wall_hug_penalty(world: &WorldTracker, x: i32, y: i32, z: i32) -> i32 {
+    let mut pen = 0;
+    for &(dx, dz) in &[(1, 0), (-1, 0), (0, 1), (0, -1)] {
+        if world.is_full_horizontal_solid(x + dx, y, z + dz)
+            || world.is_full_horizontal_solid(x + dx, y + 1, z + dz)
+        {
+            pen += 10;
+        }
+    }
+    pen
+}
+
+/// Snap a raw (x, y, z) coordinate vertically (within ±4 blocks) or horizontally (radius 1..2) to the nearest valid standing cell.
 pub fn snap_to_walkable(world: &WorldTracker, x: i32, y: i32, z: i32) -> Node3 {
     if is_walkable_stand(world, x, y, z) {
         return Node3 { x, y, z };
@@ -63,11 +93,17 @@ pub fn snap_to_walkable(world: &WorldTracker, x: i32, y: i32, z: i32) -> Node3 {
             return Node3 { x, y: y - d, z };
         }
     }
-    // Check immediate horizontal neighbors if clicked inside a solid wall/pillar
-    for &(dx, dz) in &[(1, 0), (-1, 0), (0, 1), (0, -1)] {
-        for dy in -2..=2 {
-            if is_walkable_stand(world, x + dx, y + dy, z + dz) {
-                return Node3 { x: x + dx, y: y + dy, z: z + dz };
+    for r in 1..=2i32 {
+        for dz in -r..=r {
+            for dx in -r..=r {
+                if dx.abs().max(dz.abs()) != r {
+                    continue;
+                }
+                for dy in -2..=2 {
+                    if is_walkable_stand(world, x + dx, y + dy, z + dz) {
+                        return Node3 { x: x + dx, y: y + dy, z: z + dz };
+                    }
+                }
             }
         }
     }
@@ -101,6 +137,21 @@ pub fn find_path_3d(
     goal_feet_y: f64,
     goal_z: f64,
     max_expansions: usize,
+) -> Vec<(f64, f64, f64)> {
+    find_path_3d_ex(world, start_x, start_eye_y, start_z, goal_x, goal_feet_y, goal_z, max_expansions, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn find_path_3d_ex(
+    world: &WorldTracker,
+    start_x: f64,
+    start_eye_y: f64,
+    start_z: f64,
+    goal_x: f64,
+    goal_feet_y: f64,
+    goal_z: f64,
+    max_expansions: usize,
+    avoid_lava_margin: bool,
 ) -> Vec<(f64, f64, f64)> {
     let sx = start_x.floor() as i32;
     let sy = (start_eye_y - 1.62 + 0.1).floor() as i32;
@@ -158,7 +209,8 @@ pub fn find_path_3d(
 
         let mut try_push = |next: Node3, step_cost: i32| {
             let water_pen = if world.is_water(next.x, next.y, next.z) { 120 } else { 0 };
-            let ng = cur.g_cost + step_cost + water_pen;
+            let wall_pen = wall_hug_penalty(world, next.x, next.y, next.z);
+            let ng = cur.g_cost + step_cost + water_pen + wall_pen;
             if ng < *g_scores.get(&next).unwrap_or(&i32::MAX) {
                 g_scores.insert(next, ng);
                 came_from.insert(next, u);
@@ -175,9 +227,9 @@ pub fn find_path_3d(
         for &(dx, dz) in &CARDINALS {
             let nx = u.x + dx;
             let nz = u.z + dz;
-            if is_walkable_stand(world, nx, u.y, nz) {
+            if is_walkable_stand_safe(world, nx, u.y, nz, avoid_lava_margin) {
                 try_push(Node3 { x: nx, y: u.y, z: nz }, 100);
-            } else if can_jump_head && is_walkable_stand(world, nx, u.y + 1, nz) {
+            } else if can_jump_head && is_walkable_stand_safe(world, nx, u.y + 1, nz, avoid_lava_margin) {
                 // 1-block step up (jump!)
                 try_push(Node3 { x: nx, y: u.y + 1, z: nz }, 155);
             } else if is_passable(world, nx, u.y, nz) && is_passable(world, nx, u.y + 1, nz) {
@@ -187,7 +239,10 @@ pub fn find_path_3d(
                     if !is_passable(world, nx, ny, nz) {
                         break;
                     }
-                    if world.is_standable_solid(nx, ny - 1, nz) && !world.is_lava_any(nx, ny - 1, nz) {
+                    if world.is_standable_solid(nx, ny - 1, nz)
+                        && !world.is_lava_any(nx, ny - 1, nz)
+                        && (!avoid_lava_margin || !has_adjacent_lava(world, nx, ny, nz))
+                    {
                         try_push(Node3 { x: nx, y: ny, z: nz }, 115 + drop * 25);
                         break;
                     }
@@ -195,15 +250,17 @@ pub fn find_path_3d(
             }
         }
 
-        // 2) Corner-safe flat diagonal moves (never squeeze through solid corners)
+        // 2) Corner-safe flat diagonal moves (never squeeze through solid corners or clip over cliffs/lava!)
         for &(dx, dz) in &DIAGONALS {
             let nx = u.x + dx;
             let nz = u.z + dz;
-            if is_walkable_stand(world, nx, u.y, nz)
+            if is_walkable_stand_safe(world, nx, u.y, nz, avoid_lava_margin)
                 && is_passable(world, u.x + dx, u.y, u.z)
                 && is_passable(world, u.x + dx, u.y + 1, u.z)
                 && is_passable(world, u.x, u.y, u.z + dz)
                 && is_passable(world, u.x, u.y + 1, u.z + dz)
+                && world.is_standable_solid(u.x + dx, u.y - 1, u.z)
+                && world.is_standable_solid(u.x, u.y - 1, u.z + dz)
             {
                 try_push(Node3 { x: nx, y: u.y, z: nz }, 141);
             }
@@ -330,5 +387,28 @@ mod tests {
         let path = find_path_3d(&wt, 1.5, 65.62, 0.5, 5.5, 64.0, 0.5, 1024);
         assert!(!path.is_empty());
         assert!(!path.iter().any(|p| p.1 > 65.8), "must detour around fence instead of jumping onto it");
+    }
+
+    #[test]
+    fn astar_lava_margin_detours_safely_away_from_lava_edge() {
+        let mut wt = WorldTracker::new();
+        let stone = PALETTE.find_first_state("stone").unwrap_or(1);
+        let lava = PALETTE.find_first_state("lava").expect("lava");
+        for x in 0..=8 {
+            for z in -3..=3 {
+                wt.set_block(x, 63, z, stone);
+            }
+        }
+        // Lava pit at (4, 64, 0)
+        wt.set_block(4, 64, 0, lava);
+
+        let path = find_path_3d_ex(&wt, 0.5, 65.62, 0.5, 8.5, 64.0, 0.5, 2048, true);
+        assert!(!path.is_empty());
+        for &(wx, wy, wz) in &path {
+            let bx = wx.floor() as i32;
+            let by = (wy - 1.62 + 0.1).floor() as i32;
+            let bz = wz.floor() as i32;
+            assert!(!has_adjacent_lava(&wt, bx, by, bz), "path stepped adjacent to lava at ({},{},{})", bx, by, bz);
+        }
     }
 }

@@ -593,6 +593,12 @@ fn nbt_net_int(w: &mut Writer, key: &str, val: i32) {
     w.write_zigzag32(val);
 }
 
+fn nbt_net_long(w: &mut Writer, key: &str, val: i64) {
+    w.write_u8(4); // TAG_Long
+    w.write_string(key);
+    w.write_zigzag64(val);
+}
+
 fn write_sign_side_nbt(w: &mut Writer, side_name: &str, text: &str) {
     w.write_u8(10); // TAG_Compound
     w.write_string(side_name);
@@ -625,6 +631,7 @@ pub fn encode_sign_block_entity_data(
     nbt_net_int(&mut w, "y", y);
     nbt_net_int(&mut w, "z", z);
     nbt_net_byte(&mut w, "IsWaxed", 0);
+    nbt_net_long(&mut w, "LockedForEditingBy", -1);
     let joined = lines.join("\n");
     if is_front {
         write_sign_side_nbt(&mut w, "FrontText", &joined);

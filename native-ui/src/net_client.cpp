@@ -444,7 +444,7 @@ bool BackendClient::parse_bots_json(const std::string& body, std::vector<BotSnap
             }
             const auto& ep = sc.get("easyplace");
             if (ep.is_object()) {
-                s.schematic.epMode = ep.get("mode").as_str("verified");
+                s.schematic.epMode = ep.get("mode").as_str("autorotate_verified");
                 s.schematic.epAutoSelect = ep.get("autoSelectMaterial").as_bool(true);
                 s.schematic.epTakeFromInv = ep.get("takeFromInventory").as_bool(true);
                 s.schematic.epAutoSwapBack = ep.get("autoSwapBack").as_bool(true);
@@ -455,6 +455,9 @@ bool BackendClient::parse_bots_json(const std::string& body, std::vector<BotSnap
                 s.schematic.epTeamMode = ep.get("teamMode").as_bool(false);
                 s.schematic.epMaxReach = static_cast<float>(ep.get("maxReach").as_double(4.35));
                 s.schematic.epPlaceDelayMs = ep.get("placeDelayMs").as_int(210);
+                s.schematic.epPickDelayTicks = ep.get("pickDelayTicks").as_int(4);
+                s.schematic.epRefreshHeldSlot = ep.get("refreshHeldSlot").as_bool(true);
+                s.schematic.epStrictMaterial = ep.get("strictMaterial").as_bool(false);
                 s.schematic.epAutoOrder = ep.get("autoOrderEnabled").as_bool(true);
                 s.schematic.epTryAhFirst = ep.get("tryAhFirst").as_bool(true);
                 s.schematic.epOrderMarkupPct = static_cast<int>(ep.get("orderMarkupPct").as_double(5.0));
@@ -720,7 +723,7 @@ bool BackendClient::parse_app_config_json(const std::string& body, AppConfigData
     out.transportPref = tp.empty() ? "auto" : tp;
     out.teamModeDefault = c.get("teamModeDefault").as_bool(false);
     std::string epm = c.get("easyplaceMode").as_str();
-    out.easyplaceMode = epm.empty() ? "verified" : epm;
+    out.easyplaceMode = (epm.empty() || epm == "verified") ? "autorotate_verified" : epm;
     std::string asm_def = c.get("autoSellModeDefault").as_str();
     out.autoSellModeDefault = asm_def.empty() ? "container" : asm_def;
     out.autoPacketBatch = c.get("autoPacketBatch").as_bool(true);

@@ -1146,10 +1146,10 @@ void render_page_settings(UiState& ui, const BackendSnapshot& snap) {
         if (BeginCard("set_auto_def", FA_GEAR "  Automation Defaults", ImVec2(col_w, 0))) {
             if (toggle_row("Enable Team Mode by Default", "##set_tm_def", &ui.app_cfg_edit.teamModeDefault)) changed = true;
 
-            const char* ep_modes[] = { "verified", "strict", "fast" };
-            const char* ep_labels[] = { "Verified (Recommended)", "Strict (Slow/Safe)", "Fast" };
+            const char* ep_modes[] = { "autorotate_verified", "strict", "fast" };
+            const char* ep_labels[] = { "AutoRotate (Verified)", "Strict (Slow/Safe)", "Fast" };
             int ep_i = (ui.app_cfg_edit.easyplaceMode == "strict") ? 1 : ((ui.app_cfg_edit.easyplaceMode == "fast") ? 2 : 0);
-            ImGui::TextColored(g_theme.text_muted, "Default EasyPlace Mode");
+            ImGui::TextColored(g_theme.text_muted, "Default Auto-Builder Mode");
             ImGui::SetNextItemWidth(-1);
             if (ImGui::Combo("##set_ep_m", &ep_i, ep_labels, 3)) {
                 ui.app_cfg_edit.easyplaceMode = ep_modes[ep_i];
@@ -1235,7 +1235,7 @@ void render_page_settings(UiState& ui, const BackendSnapshot& snap) {
             if (g_fonts.semibold) ImGui::PushFont(g_fonts.semibold);
             ImGui::TextColored(g_theme.text_primary, "ISANC v3.0 — Native Bedrock 1.26.60 Suite");
             if (g_fonts.semibold) ImGui::PopFont();
-            ImGui::TextColored(g_theme.text_muted, "Rust Native Protocol Core • SeaTech EasyPlace Verified • Team Co-op • Rhai API");
+            ImGui::TextColored(g_theme.text_muted, "Rust Native Protocol Core • SeaTech AutoRotate (Verified) • Team Co-op • Rhai API");
         }
         EndCard();
         ImGui::EndGroup();

@@ -55,6 +55,15 @@ pub struct EasyPlaceConfig {
     pub place_delay_ms: i32,
     #[serde(default = "def_rot_margin")]
     pub rotation_margin: f32,
+    /// SeaTech AutoRotate `pickDelayTicks` (wait ticks after moving item from bag to hotbar).
+    #[serde(default = "def_pick_delay")]
+    pub pick_delay_ticks: i32,
+    /// SeaTech AutoRotate `slotFlip` (`refresh-held-slot` before placement click).
+    #[serde(default = "def_true")]
+    pub refresh_held_slot: bool,
+    /// SeaTech AutoRotate `strict` (`strict-material` — never place wrong material).
+    #[serde(default)]
+    pub strict_material: bool,
     /// Automatically restock missing schematic materials via DonutSMP `/ah` & `/order` (no supply chests!).
     #[serde(default = "def_true")]
     pub auto_order_enabled: bool,
@@ -75,11 +84,12 @@ pub struct EasyPlaceConfig {
     pub reserve_balance: i64,
 }
 
-fn def_ep_mode() -> String { "verified".into() }
+fn def_ep_mode() -> String { "autorotate_verified".into() }
 fn def_true() -> bool { true }
 fn def_reach() -> f32 { 4.35 }
 fn def_delay() -> i32 { 210 }
-fn def_rot_margin() -> f32 { 2.5 }
+fn def_rot_margin() -> f32 { 1.5 }
+fn def_pick_delay() -> i32 { 4 }
 fn def_order_markup() -> f64 { 5.0 }
 fn def_fallback_price() -> i64 { 150 }
 
@@ -97,7 +107,10 @@ impl Default for EasyPlaceConfig {
             team_mode: false,
             max_reach: 4.35,
             place_delay_ms: 210,
-            rotation_margin: 2.5,
+            rotation_margin: 1.5,
+            pick_delay_ticks: 4,
+            refresh_held_slot: true,
+            strict_material: false,
             auto_order_enabled: true,
             try_ah_first: true,
             order_markup_pct: 5.0,
@@ -165,7 +178,8 @@ pub enum AutoBuildAction {
 struct PendingVerify {
     pos: [i32; 3],
     expected_name: String,
-    placed_at_ms: i64,
+    queued_at_ms: i64,
+    sent_at_ms: Option<i64>,
 }
 
 #[derive(Default)]
@@ -284,6 +298,14 @@ impl SchematicEngine {
         self.last_action_ms = 0;
     }
 
+    /// Called by `bot.rs` when Stage 1 of SeaTech AutoRotate (Verified) actually transmits `USE_ITEM`,
+    /// starting the server `UPDATE_BLOCK` confirmation window cleanly.
+    pub fn mark_place_sent(&mut self, now_ms: i64) {
+        if let Some(ref mut pv) = self.pending_verify {
+            pv.sent_at_ms = Some(now_ms);
+        }
+    }
+
     pub fn material_summary(&self) -> HashMap<String, usize> {
         let mut counts = HashMap::new();
         for b in &self.blocks {
@@ -299,7 +321,12 @@ impl SchematicEngine {
             self.skipped_until.clear();
             self.pending_verify = None;
             self.missing_material.clear();
-            self.status_text = format!("EasyPlace [{}] active", self.easyplace.mode);
+            let mode_label = match self.easyplace.mode.as_str() {
+                "strict" => "AutoRotate (Strict)",
+                "fast" => "AutoRotate (Fast)",
+                _ => "AutoRotate (Verified)",
+            };
+            self.status_text = format!("{} active", mode_label);
         } else if self.origin.is_none() {
             self.status_text = "Set build origin first!".into();
         }
@@ -386,7 +413,7 @@ impl SchematicEngine {
             return AutoBuildAction::Idle;
         };
 
-        // 1) Verify previous placement against live WorldTracker (SeaTech Verified Mode!)
+        // 1) Verify previous placement against live WorldTracker (SeaTech AutoRotate Verified!)
         if let Some(pv) = self.pending_verify.clone() {
             let actual = normalize_block_id(world.get_block_name(pv.pos[0], pv.pos[1], pv.pos[2]));
             if block_matches(&actual, &pv.expected_name) {
@@ -396,10 +423,14 @@ impl SchematicEngine {
                 if let Some(tc) = team {
                     tc.release_block("autobuild", bot_id, (pv.pos[0], pv.pos[1], pv.pos[2]));
                 }
-            } else if now_ms - pv.placed_at_ms < 520 {
-                // Still awaiting server UPDATE_BLOCK confirmation
-                return AutoBuildAction::Idle;
             } else {
+                let timed_out = match pv.sent_at_ms {
+                    Some(sent_ms) => now_ms - sent_ms >= 1300,
+                    None => now_ms - pv.queued_at_ms >= 2200,
+                };
+                if !timed_out {
+                    return AutoBuildAction::Idle;
+                }
                 // Server didn't confirm -> retry or temporarily skip
                 self.pending_verify = None;
                 let tries = self.retry_counts.entry(pv.pos).or_insert(0);
@@ -609,7 +640,7 @@ impl SchematicEngine {
             }
 
             let blk = &self.blocks[cand.block_idx];
-            if let Some(solved) = solve_verified_easyplace(self, world, cand.world_pos, blk, bot_x, bot_y, bot_z, max_reach) {
+            if let Some(solved) = solve_autorotate_verified(self, world, cand.world_pos, blk, bot_x, bot_y, bot_z, max_reach) {
                 if self.easyplace.team_mode {
                     if let Some(tc) = team {
                         if !tc.claim_block("autobuild", bot_id, (cand.world_pos[0], cand.world_pos[1], cand.world_pos[2]), 3500) {
@@ -622,11 +653,11 @@ impl SchematicEngine {
                 self.pending_verify = Some(PendingVerify {
                     pos: cand.world_pos,
                     expected_name: normalize_block_id(&blk.name),
-                    placed_at_ms: now_ms,
+                    queued_at_ms: now_ms,
+                    sent_at_ms: None,
                 });
                 self.status_text = format!(
-                    "EasyPlace [{}] {} @ ({},{},{}) [{}/{}]",
-                    self.easyplace.mode,
+                    "AutoRotate [Verified] {} @ ({},{},{}) [{}/{}]",
                     blk.name,
                     cand.world_pos[0],
                     cand.world_pos[1],
@@ -638,14 +669,15 @@ impl SchematicEngine {
             }
         }
 
-        // Pass B: Nearest actionable block is out of reach (or bot stands inside it) -> walk to a safe vantage point!
+        // Pass B: Nearest actionable block is out of reach (or bot stands on wrong side for AutoRotate facing!)
         if let Some(best) = candidates.iter().find(|c| c.has_material) {
             let [tx, ty, tz] = best.world_pos;
-            let stand = find_stand_near(world, tx, ty, tz, bot_x, bot_z, org.y);
+            let blk = &self.blocks[best.block_idx];
+            let stand = find_stand_for_block(self, world, tx, ty, tz, blk, bot_x, bot_z, org.y);
             self.last_action_ms = now_ms;
             self.status_text = format!(
                 "Moving to ({},{},{}) for '{}' [Y={}]",
-                tx, ty, tz, self.blocks[best.block_idx].name, ty
+                tx, ty, tz, blk.name, ty
             );
             return AutoBuildAction::WalkTo(stand.0, stand.1, stand.2);
         }
@@ -687,8 +719,43 @@ impl SchematicEngine {
 /// - solid support block `ref_pos` & `face` (NEVER air-places!)
 /// - exact Bedrock `click_pos` (`cy > 0.5` for upper slab / top stair / top trapdoor; `cy < 0.5` for bottom)
 /// - exact player `(aim_yaw, aim_pitch)` required for directional blocks (stairs, pistons, observers, chests, furnaces, repeaters, hoppers, logs, doors)
-/// - `need_sneak` when clicking against an interactive container/workstation (SeaTech `shouldFakeSneak`).
+/// Backwards-compatible alias forwarding to SeaTech `AutoRotate (Verified)` solver.
 pub fn solve_verified_easyplace(
+    engine: &SchematicEngine,
+    world: &WorldTracker,
+    target: [i32; 3],
+    blk: &SchematicBlock,
+    bot_x: f64,
+    bot_y: f64,
+    bot_z: f64,
+    max_reach: f64,
+) -> Option<SolvedPlacement> {
+    solve_autorotate_verified(engine, world, target, blk, bot_x, bot_y, bot_z, max_reach)
+}
+
+fn angle_diff_deg(a: f32, b: f32) -> f32 {
+    ((a - b + 540.0).rem_euclid(360.0) - 180.0).abs()
+}
+
+fn face_normal(face: u8) -> [f64; 3] {
+    match face {
+        0 => [0.0, -1.0, 0.0],
+        1 => [0.0, 1.0, 0.0],
+        2 => [0.0, 0.0, -1.0],
+        3 => [0.0, 0.0, 1.0],
+        4 => [-1.0, 0.0, 0.0],
+        5 => [1.0, 0.0, 0.0],
+        _ => [0.0, 1.0, 0.0],
+    }
+}
+
+/// SeaTech **AutoRotate (Verified)** `StateSolver` adapted for Minecraft Bedrock 1.26.60 + GeyserMC!
+/// - Rejects back-face / occluded clicks (Paper & GrimAC strictly check front-face visibility!)
+/// - Verifies exact 3D reach to the actual `click_pos` (`<= max_reach - 0.12`)
+/// - Solves verified `(aim_yaw, aim_pitch)` via SeaTech orientation rules within legal forward hemisphere
+///   (if the bot is on the wrong side for a directional block, returns `None` so Auto-Builder walks to the right side!)
+/// - Enables `need_sneak` (`shouldFakeSneak`) whenever clicking against interactive blocks.
+pub fn solve_autorotate_verified(
     engine: &SchematicEngine,
     world: &WorldTracker,
     target: [i32; 3],
@@ -701,36 +768,7 @@ pub fn solve_verified_easyplace(
     let [tx, ty, tz] = target;
     let name = normalize_block_id(&blk.name);
 
-    // 1) Collect all valid solid support neighbors `(ref_pos, face)` within reach
-    // face codes: 0=-Y(bottom), 1=+Y(top), 2=-Z(north), 3=+Z(south), 4=-X(west), 5=+X(east)
-    const NEIGHBORS: [([i32; 3], u8); 6] = [
-        ([0, -1, 0], 1), // click top (+Y) of block below
-        ([0, 1, 0], 0),  // click bottom (-Y) of block above
-        ([0, 0, 1], 2),  // click north (-Z) of block to south
-        ([0, 0, -1], 3), // click south (+Z) of block to north
-        ([1, 0, 0], 4),  // click west (-X) of block to east
-        ([-1, 0, 0], 5), // click east (+X) of block to west
-    ];
-
-    let mut supports: Vec<([i32; 3], u8)> = Vec::new();
-    for &(off, face) in &NEIGHBORS {
-        let rp = [tx + off[0], ty + off[1], tz + off[2]];
-        if !world.is_solid(rp[0], rp[1], rp[2]) {
-            continue;
-        }
-        let d = ((rp[0] as f64 + 0.5 - bot_x).powi(2)
-            + (rp[1] as f64 + 0.5 - bot_y).powi(2)
-            + (rp[2] as f64 + 0.5 - bot_z).powi(2))
-        .sqrt();
-        if d <= max_reach {
-            supports.push((rp, face));
-        }
-    }
-    if supports.is_empty() {
-        return None;
-    }
-
-    // 2) Inspect schematic state properties (rotated into world orientation!)
+    // 1) Inspect schematic state properties (rotated into world orientation!)
     let facing_raw = blk.props.get("facing").map(|s| s.as_str()).unwrap_or("");
     let facing = if !facing_raw.is_empty() {
         engine.rotate_facing(facing_raw)
@@ -745,74 +783,138 @@ pub fn solve_verified_easyplace(
     } else {
         String::new()
     };
-
     let want_top_half = half == "top" || slab_type == "top";
     let want_bot_half = half == "bottom" || slab_type == "bottom";
 
-    // 3) Choose best support face for orientation-sensitive blocks (logs/pillars/hoppers/torches/slabs/stairs)
-    let preferred_faces: Vec<u8> = if !axis.is_empty() && (name.contains("log") || name.contains("pillar") || name.contains("wood") || name.contains("basalt") || name.contains("stem") || name.contains("chain") || name.contains("hay")) {
+    let preferred_faces: Vec<u8> = if !axis.is_empty()
+        && (name.contains("log")
+            || name.contains("pillar")
+            || name.contains("wood")
+            || name.contains("basalt")
+            || name.contains("stem")
+            || name.contains("chain")
+            || name.contains("hay"))
+    {
         match axis.as_str() {
             "x" => vec![4, 5],
             "z" => vec![2, 3],
             _ => vec![1, 0],
         }
     } else if name.contains("hopper") && !facing.is_empty() {
-        // Hopper output points INTO the clicked support block!
         match facing.as_str() {
             "down" => vec![1],
-            "north" => vec![3], // click +Z face of north neighbor -> output faces north (-Z)
-            "south" => vec![2], // click -Z face of south neighbor -> output faces south (+Z)
-            "west" => vec![5],  // click +X face of west neighbor -> output faces west (-X)
-            "east" => vec![4],  // click -X face of east neighbor -> output faces east (+X)
+            "north" => vec![3],
+            "south" => vec![2],
+            "west" => vec![5],
+            "east" => vec![4],
             _ => vec![1],
         }
     } else if want_top_half {
-        // Upper slab / upside-down stairs / top trapdoor: underside of block above (face=0) OR upper half of any side face (2..5)
         vec![0, 2, 3, 4, 5]
     } else if want_bot_half {
-        // Bottom slab / upright stairs / bottom trapdoor: top of block below (face=1) OR lower half of any side face (2..5)
         vec![1, 2, 3, 4, 5]
     } else {
         vec![1, 2, 3, 4, 5, 0]
     };
 
-    let chosen = preferred_faces
-        .iter()
-        .find_map(|&pf| supports.iter().find(|&&(_, f)| f == pf).copied())
-        .or_else(|| {
-            if engine.easyplace.block_wrong_facing && (want_top_half || !axis.is_empty()) {
-                None
-            } else {
-                supports.first().copied()
-            }
-        })?;
+    const NEIGHBORS: [([i32; 3], u8); 6] = [
+        ([0, -1, 0], 1), // click top (+Y) of block below
+        ([0, 1, 0], 0),  // click bottom (-Y) of block above
+        ([0, 0, 1], 2),  // click north (-Z) of block to south
+        ([0, 0, -1], 3), // click south (+Z) of block to north
+        ([1, 0, 0], 4),  // click west (-X) of block to east
+        ([-1, 0, 0], 5), // click east (+X) of block to west
+    ];
 
-    let (ref_pos, face) = chosen;
-
-    // 4) Compute exact Bedrock `click_pos` (0..1 within reference block)
-    let click_y: f32 = if face == 0 {
-        0.0
-    } else if face == 1 {
-        1.0
-    } else if want_top_half {
-        0.78
-    } else if want_bot_half {
-        0.22
-    } else {
-        0.50
-    };
-    let click_pos = match face {
-        0 => [0.50, 0.00, 0.50],
-        1 => [0.50, 1.00, 0.50],
-        2 => [0.50, click_y, 0.00],
-        3 => [0.50, click_y, 1.00],
-        4 => [0.00, click_y, 0.50],
-        5 => [1.00, click_y, 0.50],
-        _ => [0.50, 0.50, 0.50],
+    let click_for_face = |face: u8| -> [f32; 3] {
+        let cy = if face == 0 {
+            0.0
+        } else if face == 1 {
+            1.0
+        } else if want_top_half {
+            0.78
+        } else if want_bot_half {
+            0.22
+        } else {
+            0.50
+        };
+        match face {
+            0 => [0.50, 0.00, 0.50],
+            1 => [0.50, 1.00, 0.50],
+            2 => [0.50, cy, 0.00],
+            3 => [0.50, cy, 1.00],
+            4 => [0.00, cy, 0.50],
+            5 => [1.00, cy, 0.50],
+            _ => [0.50, 0.50, 0.50],
+        }
     };
 
-    // 5) Compute player aim `(yaw, pitch)` to satisfy EasyPlace block facing!
-    // Default aim: straight at the clicked point on `ref_pos`
+    // 2) Collect all solid support neighbors with exact click-point reach & front-face visibility!
+    let eff_reach = (max_reach - 0.12).max(2.4);
+    struct SupCand {
+        ref_pos: [i32; 3],
+        face: u8,
+        click_pos: [f32; 3],
+        front_facing: bool,
+        pref_rank: usize,
+        dist: f64,
+    }
+    let mut cands: Vec<SupCand> = Vec::new();
+    for &(off, face) in &NEIGHBORS {
+        let rp = [tx + off[0], ty + off[1], tz + off[2]];
+        if !world.is_solid(rp[0], rp[1], rp[2]) {
+            continue;
+        }
+        let cp = click_for_face(face);
+        let cx = rp[0] as f64 + cp[0] as f64;
+        let cy = rp[1] as f64 + cp[1] as f64;
+        let cz = rp[2] as f64 + cp[2] as f64;
+        let dist = ((cx - bot_x).powi(2) + (cy - bot_y).powi(2) + (cz - bot_z).powi(2)).sqrt();
+        if dist > eff_reach {
+            continue;
+        }
+        let n = face_normal(face);
+        let vx = bot_x - cx;
+        let vy = bot_y - cy;
+        let vz = bot_z - cz;
+        // Positive dot product means eye is on the visible front side of the clicked face!
+        let front_dot = n[0] * vx + n[1] * vy + n[2] * vz;
+        let pref_idx = preferred_faces.iter().position(|&f| f == face);
+        if pref_idx.is_none() && engine.easyplace.block_wrong_facing && (want_top_half || !axis.is_empty() || name.contains("hopper")) {
+            continue;
+        }
+        cands.push(SupCand {
+            ref_pos: rp,
+            face,
+            click_pos: cp,
+            front_facing: front_dot >= -0.05,
+            pref_rank: pref_idx.unwrap_or(99),
+            dist,
+        });
+    }
+    if cands.is_empty() {
+        return None;
+    }
+
+    // Prefer: front-facing visible faces FIRST, then preferred orientation face, then closest!
+    cands.sort_by(|a, b| {
+        b.front_facing
+            .cmp(&a.front_facing)
+            .then(a.pref_rank.cmp(&b.pref_rank))
+            .then(a.dist.partial_cmp(&b.dist).unwrap_or(std::cmp::Ordering::Equal))
+    });
+
+    // Reject completely invisible back-faces unless no front-facing option exists (prevents Paper/GrimAC WallInteract rejections!)
+    let best = cands.iter().find(|c| c.front_facing).or_else(|| cands.first())?;
+    if !best.front_facing && engine.easyplace.block_wrong_facing {
+        return None;
+    }
+
+    let ref_pos = best.ref_pos;
+    let face = best.face;
+    let click_pos = best.click_pos;
+
+    // 3) Compute exact look-at (yaw, pitch) & solve SeaTech AutoRotate (Verified) orientation!
     let cx = ref_pos[0] as f64 + click_pos[0] as f64;
     let cy = ref_pos[1] as f64 + click_pos[1] as f64;
     let cz = ref_pos[2] as f64 + click_pos[2] as f64;
@@ -820,14 +922,13 @@ pub fn solve_verified_easyplace(
     let dy = cy - bot_y;
     let dz = cz - bot_z;
     let horiz = (dx * dx + dz * dz).sqrt().max(1e-4);
-    let mut aim_yaw = ((-dx).atan2(dz).to_degrees() as f32 + 180.0).rem_euclid(360.0) - 180.0;
-    let mut aim_pitch = (-dy).atan2(horiz).to_degrees().clamp(-89.0, 89.0) as f32;
+    let look_yaw = ((-dx).atan2(dz).to_degrees() as f32 + 180.0).rem_euclid(360.0) - 180.0;
+    let look_pitch = (-dy).atan2(horiz).to_degrees().clamp(-89.0, 89.0) as f32;
+
+    let mut aim_yaw = look_yaw;
+    let mut aim_pitch = look_pitch;
 
     if !facing.is_empty() && !name.contains("hopper") {
-        // Determine whether vanilla Minecraft places the block facing TOWARD the player (opposite of player yaw)
-        // or AWAY from the player (same as player yaw):
-        // - Stairs, Repeater, Comparator, Door, Fence Gate, Bed: face SAME direction as player looks
-        // - Piston, Observer, Dispenser, Dropper, Furnace, Chest, Barrel, Lectern, Loom, Crafter: face TOWARD player (opposite!)
         let same_as_player = name.contains("stairs")
             || name.contains("repeater")
             || name.contains("comparator")
@@ -852,19 +953,27 @@ pub fn solve_verified_easyplace(
             || name.contains("trapdoor");
 
         if facing == "up" && face_toward_player {
-            // Look straight down so piston/observer/dispenser faces UP toward player
             aim_pitch = 78.0;
         } else if facing == "down" && face_toward_player {
-            // Look straight up so piston/observer/dispenser faces DOWN toward player
             aim_pitch = -78.0;
-        } else if same_as_player {
-            aim_yaw = dir_to_yaw(&facing);
-        } else if face_toward_player {
-            aim_yaw = dir_to_yaw(opposite_dir(&facing));
+        } else if same_as_player || face_toward_player {
+            let req_yaw = if same_as_player {
+                dir_to_yaw(&facing)
+            } else {
+                dir_to_yaw(opposite_dir(&facing))
+            };
+            // SeaTech AutoRotate Verified: only rotate to `req_yaw` if within legal forward hemisphere of block!
+            // If standing on the opposite side (>110° off), return None so Auto-Builder walks to the right side first!
+            if engine.easyplace.block_wrong_facing && angle_diff_deg(req_yaw, look_yaw) > 110.0 {
+                return None;
+            }
+            // Pick closest angle inside the valid ±42° quadrant around `req_yaw` (minimizes head snap & passes GrimAC!)
+            let delta = ((look_yaw - req_yaw + 540.0).rem_euclid(360.0) - 180.0).clamp(-36.0, 36.0);
+            aim_yaw = ((req_yaw + delta + 180.0).rem_euclid(360.0)) - 180.0;
         }
     }
 
-    // 6) SeaTech `shouldFakeSneak`: crouch when placing against interactive containers/workstations so we place instead of opening UI!
+    // 4) SeaTech `shouldFakeSneak`: crouch when placing against interactive containers/workstations
     let ref_name = world.get_block_name(ref_pos[0], ref_pos[1], ref_pos[2]).to_ascii_lowercase();
     let need_sneak = is_interactive_block(&ref_name);
 
@@ -937,9 +1046,22 @@ fn overlaps_pos(bot_x: f64, bot_y: f64, bot_z: f64, pos: [i32; 3]) -> bool {
         && (pos[1] as f64 + 1.0) > feet_y + 0.02
 }
 
-fn find_stand_near(world: &WorldTracker, tx: i32, ty: i32, tz: i32, bot_x: f64, bot_z: f64, floor_hint: i32) -> (f64, f64, f64) {
+/// Find the best walkable standing cell near `(tx, ty, tz)` that puts the bot on the CORRECT side
+/// for SeaTech AutoRotate (Verified) directional placement and within clean reach!
+fn find_stand_for_block(
+    engine: &SchematicEngine,
+    world: &WorldTracker,
+    tx: i32,
+    ty: i32,
+    tz: i32,
+    blk: &SchematicBlock,
+    bot_x: f64,
+    bot_z: f64,
+    floor_hint: i32,
+) -> (f64, f64, f64) {
+    let max_reach = (engine.easyplace.max_reach as f64).clamp(2.5, 4.35);
     let mut best: Option<((f64, f64, f64), f64)> = None;
-    for r in 2..=3i32 {
+    for r in 1..=4i32 {
         for dz in -r..=r {
             for dx in -r..=r {
                 if dx.abs().max(dz.abs()) != r {
@@ -949,13 +1071,24 @@ fn find_stand_near(world: &WorldTracker, tx: i32, ty: i32, tz: i32, bot_x: f64, 
                 let sz = tz + dz;
                 for dy in -2..=2 {
                     let sy = ty + dy;
+                    if sx == tx && sz == tz && (sy == ty || sy + 1 == ty) {
+                        continue;
+                    }
                     if world.is_standable_solid(sx, sy - 1, sz)
                         && !world.is_solid(sx, sy, sz)
                         && !world.is_solid(sx, sy + 1, sz)
+                        && !world.is_lava_any(sx, sy, sz)
+                        && !world.is_lava_any(sx, sy - 1, sz)
                     {
-                        let d2 = (sx as f64 + 0.5 - bot_x).powi(2) + (sz as f64 + 0.5 - bot_z).powi(2);
-                        if best.map(|(_, bd)| d2 < bd).unwrap_or(true) {
-                            best = Some(((sx as f64 + 0.5, sy as f64, sz as f64 + 0.5), d2));
+                        let cx = sx as f64 + 0.5;
+                        let cy_eye = sy as f64 + 1.62;
+                        let cz = sz as f64 + 0.5;
+                        let solvable = solve_autorotate_verified(engine, world, [tx, ty, tz], blk, cx, cy_eye, cz, max_reach).is_some();
+                        let d_bot = ((cx - bot_x).powi(2) + (cz - bot_z).powi(2)).sqrt();
+                        // Strongly prioritize cells from which AutoRotate (Verified) immediately succeeds!
+                        let score = d_bot + if solvable { 0.0 } else { 50.0 } + (dy.abs() as f64) * 1.5;
+                        if best.map(|(_, bs)| score < bs).unwrap_or(true) {
+                            best = Some(((cx, sy as f64, cz), score));
                         }
                     }
                 }
@@ -967,20 +1100,29 @@ fn find_stand_near(world: &WorldTracker, tx: i32, ty: i32, tz: i32, bot_x: f64, 
 
 pub fn normalize_block_id(raw: &str) -> String {
     let s = raw.strip_prefix("minecraft:").unwrap_or(raw).to_ascii_lowercase();
-    // Map common Java <-> Bedrock block name aliases cleanly
     match s.as_str() {
         "powered_rail" => "golden_rail".into(),
         "cobweb" => "web".into(),
         "bricks" => "brick_block".into(),
         "nether_bricks" => "nether_brick".into(),
+        "stonebrick" => "stone_bricks".into(),
         "terracotta" => "hardened_clay".into(),
         "sugar_cane" => "reeds".into(),
         "lily_pad" => "waterlily".into(),
         "note_block" => "noteblock".into(),
         "slime_block" => "slime".into(),
         "magma_block" => "magma".into(),
-        "redstone_lamp" => "redstone_lamp".into(),
+        "redstone_lamp" | "lit_redstone_lamp" => "redstone_lamp".into(),
         "waxed_copper_block" => "waxed_copper".into(),
+        "unpowered_repeater" | "powered_repeater" => "repeater".into(),
+        "unpowered_comparator" | "powered_comparator" => "comparator".into(),
+        "unlit_redstone_torch" | "redstone_wall_torch" => "redstone_torch".into(),
+        "wall_torch" => "torch".into(),
+        "soul_wall_torch" => "soul_torch".into(),
+        "lit_furnace" => "furnace".into(),
+        "lit_smoker" => "smoker".into(),
+        "lit_blast_furnace" => "blast_furnace".into(),
+        "dirt_path" | "grass_path" => "grass_path".into(),
         other => other.to_string(),
     }
 }
@@ -989,27 +1131,43 @@ pub fn block_matches(world_name: &str, expected_name: &str) -> bool {
     if world_name == expected_name {
         return true;
     }
-    // Bedrock lit/unlit redstone or oak/planks equivalences
-    let w = world_name.trim_start_matches("lit_").trim_start_matches("powered_").trim_start_matches("unpowered_");
-    let e = expected_name.trim_start_matches("lit_").trim_start_matches("powered_").trim_start_matches("unpowered_");
+    let w = world_name
+        .trim_start_matches("lit_")
+        .trim_start_matches("unlit_")
+        .trim_start_matches("powered_")
+        .trim_start_matches("unpowered_");
+    let e = expected_name
+        .trim_start_matches("lit_")
+        .trim_start_matches("unlit_")
+        .trim_start_matches("powered_")
+        .trim_start_matches("unpowered_");
     w == e
+}
+
+/// Map a schematic block ID to the exact Bedrock inventory item ID needed to place it.
+pub fn required_item_for_block(expected_block: &str) -> &str {
+    match expected_block {
+        "redstone_wire" => "redstone",
+        "wall_torch" => "torch",
+        "redstone_wall_torch" | "unlit_redstone_torch" => "redstone_torch",
+        "soul_wall_torch" => "soul_torch",
+        "unpowered_repeater" | "powered_repeater" => "repeater",
+        "unpowered_comparator" | "powered_comparator" => "comparator",
+        "tripwire" | "trip_wire" => "string",
+        "wheat" => "wheat_seeds",
+        "carrots" => "carrot",
+        "potatoes" => "potato",
+        "beetroot" => "beetroot_seeds",
+        other => other,
+    }
 }
 
 pub fn has_item_for_block(available: &HashSet<String>, expected_block: &str) -> bool {
     if available.contains(expected_block) {
         return true;
     }
-    // Redstone wire uses "redstone" item; repeater/comparator/door/bed/slab aliases
-    let alt = match expected_block {
-        "redstone_wire" => "redstone",
-        "wall_torch" => "torch",
-        "redstone_wall_torch" => "redstone_torch",
-        "soul_wall_torch" => "soul_torch",
-        "tripwire" => "string",
-        "wheat" => "wheat_seeds",
-        _ => expected_block,
-    };
-    available.contains(alt) || available.iter().any(|it| block_matches(it, expected_block))
+    let alt = required_item_for_block(expected_block);
+    available.contains(alt) || available.iter().any(|it| block_matches(it, expected_block) || block_matches(it, alt))
 }
 
 struct ParsedSchematic {
@@ -1359,21 +1517,32 @@ mod tests {
         assert!(solved.click_pos[1] > 0.65, "upper half click_y expected");
         assert!(solved.need_sneak, "placing against chest must sneak");
 
-        // 2) Observer facing north -> player must aim SOUTH (yaw ~ 0) so observer face points north!
+        // 2) SeaTech AutoRotate (Verified): Observer facing north requires player aiming SOUTH (yaw ~ 0)!
+        //    Standing SOUTH of the block looking NORTH (180° opposite) MUST return None so bot walks around!
         let mut props_obs = HashMap::new();
         props_obs.insert("facing".into(), "north".into());
         let obs = SchematicBlock { x: 0, y: 0, z: 0, name: "observer".into(), props: props_obs };
-        let solved_obs = solve_verified_easyplace(&eng, &world, [0, 64, 0], &obs, 0.5, 65.62, 2.5, 4.35)
-            .expect("observer solved");
-        assert!((solved_obs.aim_yaw - 0.0).abs() < 1.0);
+        assert!(
+            solve_autorotate_verified(&eng, &world, [0, 64, 0], &obs, 0.5, 65.62, 2.5, 4.35).is_none(),
+            "standing 180 deg opposite must be rejected by AutoRotate Verified"
+        );
+        //    Standing NORTH of the block looking SOUTH (yaw ~ 0) succeeds cleanly!
+        let solved_obs = solve_autorotate_verified(&eng, &world, [0, 64, 0], &obs, 0.5, 65.62, -1.5, 4.35)
+            .expect("observer solved from north side");
+        assert!(solved_obs.aim_yaw.abs() < 42.0, "expected SOUTH-quadrant yaw, got {}", solved_obs.aim_yaw);
 
-        // 3) Stairs facing east + half=bottom -> player aims EAST (yaw ~ -90)
+        // 3) Stairs facing east + half=bottom from WEST side -> player aims EAST (yaw ~ -90)
         let mut props_st = HashMap::new();
         props_st.insert("facing".into(), "east".into());
         props_st.insert("half".into(), "bottom".into());
         let st = SchematicBlock { x: 0, y: 0, z: 0, name: "oak_stairs".into(), props: props_st };
-        let solved_st = solve_verified_easyplace(&eng, &world, [0, 64, 0], &st, 0.5, 65.62, 2.5, 4.35)
-            .expect("stairs solved");
-        assert!((solved_st.aim_yaw - (-90.0)).abs() < 1.0);
+        let solved_st = solve_autorotate_verified(&eng, &world, [0, 64, 0], &st, -1.5, 65.62, 0.5, 4.35)
+            .expect("stairs solved from west side");
+        assert!((solved_st.aim_yaw - (-90.0)).abs() < 42.0, "expected EAST-quadrant yaw, got {}", solved_st.aim_yaw);
+
+        // 4) Required inventory item alias mapping
+        assert_eq!(required_item_for_block("redstone_wire"), "redstone");
+        assert_eq!(required_item_for_block("unpowered_repeater"), "repeater");
+        assert_eq!(required_item_for_block("wall_torch"), "torch");
     }
 }

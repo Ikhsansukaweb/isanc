@@ -94,6 +94,7 @@ impl InvSlot {
 #[derive(Debug, Clone, Default)]
 pub struct SignEditorState {
     pub open: bool,
+    pub has_text: bool,
     pub is_front: bool,
     pub input_line: i32,
     pub opened_at: i64,
@@ -281,7 +282,7 @@ pub struct BotState {
     pub goto_target: Option<(f64, f64, f64)>,
     pub goto_goal: Option<(f64, f64, f64)>,
     pub goto_repath_count: u8,
-    pub sign_texts: HashMap<(i32, i32, i32), ([String; 4], [String; 4])>,
+    pub sign_texts: HashMap<(i32, i32, i32), ([String; 4], [String; 4], i64)>,
     pub manual_move: Option<(f64, f64, i64)>,
     pub hold_forward: bool,
     pub hold_back: bool,
@@ -336,6 +337,8 @@ pub struct BotState {
     pub anti_afk_phase: u8,
     pub auto_order: AutoOrderEngine,
     pub autobuild_order_retry_ms: i64,
+    pub autobuild_pick_wait_until_ms: i64,
+    pub deferred_swap_back: Option<(u8, i64)>,
 }
 
 #[derive(Debug, Clone)]
@@ -343,11 +346,18 @@ pub struct PendingPlace {
     pub ref_pos: [i32; 3],
     pub face: u8,
     pub click_pos: [f32; 3],
+    pub aim_yaw: f32,
+    pub aim_pitch: f32,
     pub hotbar_slot: u8,
+    /// 0 = wait smooth rotation + fake-sneak + equip/slotFlip; 1 = transmit USE_ITEM next tick.
+    pub stage: u8,
     pub ready_at_ms: i64,
+    pub queued_at_ms: i64,
     pub restore_rot: Option<(f32, f32)>,
     pub swap_back_slot: Option<u8>,
     pub fake_sneak: bool,
+    pub refresh_slot: bool,
+    pub from_autobuild: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -496,6 +506,8 @@ impl BotState {
             anti_afk_phase: 0,
             auto_order: AutoOrderEngine::new(),
             autobuild_order_retry_ms: 0,
+            autobuild_pick_wait_until_ms: 0,
+            deferred_swap_back: None,
         }
     }
 
@@ -508,10 +520,13 @@ impl BotState {
         self.container_slots.clear();
         self.entities.clear();
         self.sign_editor.open = false;
+        self.sign_editor.has_text = false;
         self.modal_form.open = false;
         self.break_task = None;
         self.pending_abort_break = None;
         self.pending_place = None;
+        self.deferred_swap_back = None;
+        self.autobuild_pick_wait_until_ms = 0;
         self.pending_scoop = None;
         self.pending_stack_req = None;
         self.pending_transaction = None;
@@ -772,12 +787,21 @@ impl BotInstance {
         own_bots_fn: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
     ) -> Arc<Self> {
         let username = cfg.username.clone();
-        let default_sprint = store.read().unwrap().app_config.default_sprint;
-        let default_sell_mode = store.read().unwrap().app_config.auto_sell_mode_default.clone();
+        let (default_sprint, default_sell_mode, default_ep_mode) = {
+            let ac = &store.read().unwrap().app_config;
+            (ac.default_sprint, ac.auto_sell_mode_default.clone(), ac.easyplace_mode.clone())
+        };
         let mut init_st = BotState::new(id.clone(), cfg, proxy_label);
         init_st.sprint_enabled = default_sprint;
         if !default_sell_mode.is_empty() {
             init_st.auto_sell_mode = default_sell_mode;
+        }
+        if !default_ep_mode.is_empty() {
+            init_st.schematic.easyplace.mode = if default_ep_mode == "verified" {
+                "autorotate_verified".to_string()
+            } else {
+                default_ep_mode
+            };
         }
         let state = Arc::new(Mutex::new(init_st));
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
@@ -1949,26 +1973,42 @@ async fn run_single_session(
                         }
                         id::BLOCK_ENTITY_DATA => {
                             if let Ok(Some((pos, front, back))) = packets::decode_sign_block_entity_data(body) {
+                                let now_ms = Utc::now().timestamp_millis();
                                 let mut st = state.lock().unwrap();
-                                st.sign_texts.insert((pos[0], pos[1], pos[2]), (front.clone(), back.clone()));
+                                st.sign_texts.insert((pos[0], pos[1], pos[2]), (front.clone(), back.clone(), now_ms));
                                 if st.sign_texts.len() > 256 {
                                     st.sign_texts.clear();
-                                    st.sign_texts.insert((pos[0], pos[1], pos[2]), (front.clone(), back.clone()));
+                                    st.sign_texts.insert((pos[0], pos[1], pos[2]), (front.clone(), back.clone(), now_ms));
                                 }
-                                // If the Sign Editor is already open for this sign, update its lines live!
+                                // If the Sign Editor is already open for this sign, update its lines & detected target line live!
                                 if st.sign_editor.open
                                     && st.sign_editor.x == pos[0]
                                     && st.sign_editor.y == pos[1]
                                     && st.sign_editor.z == pos[2]
                                 {
-                                    let chosen = if st.sign_editor.is_front { front } else { back };
-                                    let input_line = chosen
-                                        .iter()
-                                        .position(|l| l.trim().is_empty())
-                                        .unwrap_or(0) as i32;
+                                    let is_front = st.sign_editor.is_front;
+                                    let chosen = if is_front { front } else { back };
+                                    let input_line = detect_sign_input_line(&chosen);
+                                    let preview = format!(
+                                        "L1=\"{}\" | L2=\"{}\" | L3=\"{}\" | L4=\"{}\"",
+                                        chosen[0].trim(), chosen[1].trim(), chosen[2].trim(), chosen[3].trim()
+                                    );
                                     st.sign_editor.lines = chosen;
                                     st.sign_editor.input_line = input_line;
-                                    st.sign_editor.opened_at = Utc::now().timestamp_millis();
+                                    st.sign_editor.has_text = true;
+                                    st.sign_editor.opened_at = now_ms.max(st.sign_editor.opened_at + 1);
+                                    st.push_chat(
+                                        true,
+                                        "Sign",
+                                        &format!(
+                                            "Sign text ({},{},{}) [{}] {} -> Line #{}",
+                                            pos[0], pos[1], pos[2],
+                                            if is_front { "Front" } else { "Back" },
+                                            preview,
+                                            input_line + 1
+                                        ),
+                                        vec![],
+                                    );
                                 }
                             }
                         }
@@ -1980,26 +2020,41 @@ async fn run_single_session(
                                 br.read_zigzag32(),
                                 br.read_bool(),
                             ) {
+                                let now_ms = Utc::now().timestamp_millis();
                                 let mut st = state.lock().unwrap();
-                                let lines = st
+                                let cached = st
                                     .sign_texts
                                     .get(&(x, y, z))
-                                    .map(|(f, b)| if is_front { f.clone() } else { b.clone() })
-                                    .unwrap_or_default();
-                                let input_line = lines
-                                    .iter()
-                                    .position(|l| l.trim().is_empty())
-                                    .unwrap_or(0) as i32;
+                                    .filter(|(_, _, recv_at)| now_ms - *recv_at <= 3000)
+                                    .map(|(f, b, _)| if is_front { f.clone() } else { b.clone() });
+                                let has_text = cached.is_some();
+                                let lines = cached.unwrap_or_default();
+                                let input_line = detect_sign_input_line(&lines);
                                 st.sign_editor = SignEditorState {
                                     open: true,
+                                    has_text,
                                     is_front,
                                     input_line,
-                                    opened_at: Utc::now().timestamp_millis(),
+                                    opened_at: now_ms,
                                     x,
                                     y,
                                     z,
-                                    lines,
+                                    lines: lines.clone(),
                                 };
+                                if has_text {
+                                    st.push_chat(
+                                        true,
+                                        "Sign",
+                                        &format!(
+                                            "Opened ({},{},{}) [{}] L1=\"{}\" | L2=\"{}\" | L3=\"{}\" | L4=\"{}\" -> Line #{}",
+                                            x, y, z,
+                                            if is_front { "Front" } else { "Back" },
+                                            lines[0].trim(), lines[1].trim(), lines[2].trim(), lines[3].trim(),
+                                            input_line + 1
+                                        ),
+                                        vec![],
+                                    );
+                                }
                             }
                         }
                         id::MODAL_FORM_REQUEST => {
@@ -2195,28 +2250,7 @@ async fn run_single_session(
                     }
                     BotCmd::Goto { x, y, z } => {
                         let mut st = state.lock().unwrap();
-                        let gx = if (x - x.floor()).abs() < 1e-4 { x + 0.5 } else { x };
-                        let gz = if (z - z.floor()).abs() < 1e-4 { z + 0.5 } else { z };
-                        let route = crate::features::pathfinder::find_path_3d(
-                            &st.world,
-                            st.pos_x,
-                            st.pos_y,
-                            st.pos_z,
-                            gx,
-                            y,
-                            gz,
-                            4096,
-                        );
-                        st.goto_goal = Some((gx, y, gz));
-                        st.goto_repath_count = 0;
-                        st.goto_stuck_ticks = 0;
-                        if let Some(&first) = route.first() {
-                            st.goto_target = Some(first);
-                            st.path = route;
-                        } else {
-                            st.goto_target = Some((gx, y + 1.62, gz));
-                            st.path = vec![(gx, y + 1.62, gz)];
-                        }
+                        start_path_to(&mut st, x, y, z, false);
                     }
                     BotCmd::SelectHotbar(slot) => {
                         let mut st = state.lock().unwrap();
@@ -2322,20 +2356,21 @@ async fn run_single_session(
                             .get(slot as usize)
                             .map(|s| (s.stack_id, if s.empty { 1u8 } else { s.count.clamp(1, 64) as u8 }))
                             .unwrap_or((0, 1));
-                        // Target an empty slot in hotbar_and_inventory (12) so both fake GUI menus & real chests work!
-                        let mut dst_slot = st.selected_hotbar_slot.min(8);
-                        if st.inventory.get(dst_slot as usize).map(|s| !s.empty).unwrap_or(false) {
-                            if let Some(empty_i) = st.inventory.iter().position(|s| s.empty) {
-                                dst_slot = empty_i as u8;
-                            }
+                        // If an empty inventory slot exists, take to hotbar_and_inventory (12) so real chests work;
+                        // when inventory is completely full, click to cursor (59, slot 0, sid 0) so GUI buttons still work!
+                        if let Some(empty_i) = st.inventory.iter().take(36).position(|s| s.empty) {
+                            let dst_slot = empty_i as u8;
+                            let dst_sid = st.inventory.get(empty_i).map(|s| s.stack_id).unwrap_or(0);
+                            outgoing.push(packets::encode_item_stack_move(req_id, false, cnt, 7, slot, sid, 12, dst_slot, dst_sid));
+                        } else {
+                            outgoing.push(packets::encode_item_stack_move(req_id, false, cnt, 7, slot, sid, 59, 0, 0));
                         }
-                        let dst_sid = st.inventory.get(dst_slot as usize).map(|s| s.stack_id).unwrap_or(0);
-                        outgoing.push(packets::encode_item_stack_move(req_id, false, cnt, 7, slot, sid, 12, dst_slot, dst_sid));
                     }
                     BotCmd::ContainerClose => {
                         let wid = {
                             let mut st = state.lock().unwrap();
                             st.container_open = false;
+                            st.container_synced = false;
                             st.container_window_id
                         };
                         outgoing.push(packets::encode_container_close(wid));
@@ -2343,15 +2378,35 @@ async fn run_single_session(
                     BotCmd::SignSubmit { lines } => {
                         let (sx, sy, sz, is_front) = {
                             let mut st = state.lock().unwrap();
+                            let pos = (st.sign_editor.x, st.sign_editor.y, st.sign_editor.z);
+                            st.sign_texts.remove(&pos);
                             st.sign_editor.lines = lines.clone();
                             st.sign_editor.open = false;
+                            st.sign_editor.has_text = false;
                             st.push_chat(true, "Sign", &format!("Sign submitted: {}", lines.join(" | ")), vec![]);
-                            (st.sign_editor.x, st.sign_editor.y, st.sign_editor.z, st.sign_editor.is_front)
+                            (pos.0, pos.1, pos.2, st.sign_editor.is_front)
                         };
                         outgoing.push(packets::encode_sign_block_entity_data(sx, sy, sz, &lines, is_front));
                     }
                     BotCmd::SignCancel => {
-                        state.lock().unwrap().sign_editor.open = false;
+                        let cancel_pkt = {
+                            let mut st = state.lock().unwrap();
+                            let was_open = st.sign_editor.open;
+                            let pos = (st.sign_editor.x, st.sign_editor.y, st.sign_editor.z);
+                            let lines = st.sign_editor.lines.clone();
+                            let is_front = st.sign_editor.is_front;
+                            st.sign_texts.remove(&pos);
+                            st.sign_editor.open = false;
+                            st.sign_editor.has_text = false;
+                            if was_open {
+                                Some(packets::encode_sign_block_entity_data(pos.0, pos.1, pos.2, &lines, is_front))
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(pkt) = cancel_pkt {
+                            outgoing.push(pkt);
+                        }
                     }
                     BotCmd::FormRespond(data) => {
                         let fid = {
@@ -2644,49 +2699,64 @@ async fn run_single_session(
                                     } else {
                                         st.manual_move = None;
                                     }
-                                } else if let Some((gx, gy, gz)) = st.goto_target {
-                                    let dx = gx - st.pos_x;
-                                    let dz = gz - st.pos_z;
-                                    let dy = gy - st.pos_y;
-                                    let dist = (dx * dx + dz * dz).sqrt();
-                                    let wp_radius = if st.path.len() > 1 { 0.48 } else { 0.34 };
-                                    if dist < wp_radius && dy.abs() < 0.85 {
-                                        // Reached current waypoint -> smoothly flow into next A* waypoint!
-                                        if !st.path.is_empty() {
-                                            st.path.remove(0);
-                                        }
-                                        if let Some(&next_wp) = st.path.first() {
-                                            st.goto_target = Some(next_wp);
-                                            let ndx = next_wp.0 - st.pos_x;
-                                            let ndz = next_wp.2 - st.pos_z;
-                                            let ndist = (ndx * ndx + ndz * ndz).sqrt();
-                                            goto_rem_dist = ndist + (st.path.len().saturating_sub(1) as f64);
-                                            if ndist > 0.02 {
-                                                let tgt_yaw = normalize_yaw((-ndx).atan2(ndz).to_degrees() as f32);
-                                                st.desired_yaw = Some(tgt_yaw);
-                                                let ydiff = normalize_yaw(tgt_yaw - st.yaw).abs();
-                                                mv_z = if ydiff > 75.0 { 0.35 } else { 1.0 };
-                                                used_goto = true;
+                                } else if st.goto_target.is_some() {
+                                    // Waypoint lookahead: smoothly flow past intermediate corners without backtracking
+                                    if st.path.len() >= 2 {
+                                        let cur = st.path[0];
+                                        let nxt = st.path[1];
+                                        if (nxt.1 - st.pos_y).abs() < 0.65 {
+                                            let d0 = ((cur.0 - st.pos_x).powi(2) + (cur.2 - st.pos_z).powi(2)).sqrt();
+                                            let d1 = ((nxt.0 - st.pos_x).powi(2) + (nxt.2 - st.pos_z).powi(2)).sqrt();
+                                            if d1 < 0.85 || (d1 < d0 && d0 < 1.15) {
+                                                st.path.remove(0);
+                                                st.goto_target = Some(nxt);
                                             }
-                                            if st.on_ground && (next_wp.1 - st.pos_y) > 0.35 {
-                                                st.want_jump = true;
+                                        }
+                                    }
+                                    if let Some((gx, gy, gz)) = st.goto_target {
+                                        let dx = gx - st.pos_x;
+                                        let dz = gz - st.pos_z;
+                                        let dy = gy - st.pos_y;
+                                        let dist = (dx * dx + dz * dz).sqrt();
+                                        let wp_radius = if st.path.len() > 1 { 0.52 } else { 0.38 };
+                                        if dist < wp_radius && dy.abs() < 1.05 {
+                                            // Reached current waypoint -> smoothly flow into next A* waypoint!
+                                            if !st.path.is_empty() {
+                                                st.path.remove(0);
+                                            }
+                                            if let Some(&next_wp) = st.path.first() {
+                                                st.goto_target = Some(next_wp);
+                                                let ndx = next_wp.0 - st.pos_x;
+                                                let ndz = next_wp.2 - st.pos_z;
+                                                let ndist = (ndx * ndx + ndz * ndz).sqrt();
+                                                goto_rem_dist = ndist + (st.path.len().saturating_sub(1) as f64);
+                                                if ndist > 0.02 {
+                                                    let tgt_yaw = normalize_yaw((-ndx).atan2(ndz).to_degrees() as f32);
+                                                    st.desired_yaw = Some(tgt_yaw);
+                                                    let ydiff = normalize_yaw(tgt_yaw - st.yaw).abs();
+                                                    mv_z = if ydiff > 75.0 { 0.35 } else { 1.0 };
+                                                    used_goto = true;
+                                                }
+                                                if st.on_ground && (next_wp.1 - st.pos_y) > 0.35 && ndist < 1.40 {
+                                                    st.want_jump = true;
+                                                }
+                                            } else {
+                                                st.goto_target = None;
+                                                st.goto_goal = None;
+                                                st.vel_x *= 0.546;
+                                                st.vel_z *= 0.546;
                                             }
                                         } else {
-                                            st.goto_target = None;
-                                            st.goto_goal = None;
-                                            st.vel_x *= 0.546;
-                                            st.vel_z *= 0.546;
-                                        }
-                                    } else {
-                                        goto_rem_dist = dist + (st.path.len().saturating_sub(1) as f64);
-                                        let tgt_yaw = normalize_yaw((-dx).atan2(dz).to_degrees() as f32);
-                                        st.desired_yaw = Some(tgt_yaw);
-                                        let ydiff = normalize_yaw(tgt_yaw - st.yaw).abs();
-                                        mv_z = if ydiff > 75.0 { 0.35 } else { 1.0 };
-                                        used_goto = true;
-                                        // Automatically jump when climbing a 1-block step up!
-                                        if st.on_ground && dy > 0.35 && dist < 1.55 {
-                                            st.want_jump = true;
+                                            goto_rem_dist = dist + (st.path.len().saturating_sub(1) as f64);
+                                            let tgt_yaw = normalize_yaw((-dx).atan2(dz).to_degrees() as f32);
+                                            st.desired_yaw = Some(tgt_yaw);
+                                            let ydiff = normalize_yaw(tgt_yaw - st.yaw).abs();
+                                            mv_z = if ydiff > 75.0 { 0.35 } else { 1.0 };
+                                            used_goto = true;
+                                            // Trigger jump cleanly when climbing a 1-block step up!
+                                            if st.on_ground && dy > 0.35 && dist < 1.40 {
+                                                st.want_jump = true;
+                                            }
                                         }
                                     }
                                 }
@@ -2857,106 +2927,8 @@ async fn run_single_session(
                                 }
                             }
 
-                            if st.vel_x.abs() > 1e-5 {
-                                let nx = st.pos_x + st.vel_x;
-                                let edge_block = st.hold_sneak && st.on_ground && !in_kb_grace
-                                    && !has_solid_footprint(&st.world, nx, feet_y - 0.08, st.pos_z);
-                                if !edge_block && !collides_horizontal_h(&st.world, nx, feet_y, st.pos_z, body_height) {
-                                    st.pos_x = nx;
-                                } else {
-                                    st.vel_x = 0.0;
-                                    if !edge_block { horiz_coll = true; }
-                                }
-                            }
-                            if st.vel_z.abs() > 1e-5 {
-                                let nz = st.pos_z + st.vel_z;
-                                let edge_block = st.hold_sneak && st.on_ground && !in_kb_grace
-                                    && !has_solid_footprint(&st.world, st.pos_x, feet_y - 0.08, nz);
-                                if !edge_block && !collides_horizontal_h(&st.world, st.pos_x, feet_y, nz, body_height) {
-                                    st.pos_z = nz;
-                                } else {
-                                    st.vel_z = 0.0;
-                                    if !edge_block { horiz_coll = true; }
-                                }
-                            }
-
-                            // Apply vanilla drag AFTER displacement!
-                            st.vel_x *= drag;
-                            st.vel_z *= drag;
-                            if !has_input {
-                                if st.vel_x.abs() < 0.003 { st.vel_x = 0.0; }
-                                if st.vel_z.abs() < 0.003 { st.vel_z = 0.0; }
-                            }
-                            if horiz_coll {
-                                st.sprinting = false;
-                            }
-
-                            // Auto-jump ONLY if Walk-To hits a genuinely climbable 1-block solid ledge directly ahead
-                            // (NEVER jump at passable grass/foliage or 1.5-block unclimbable fences/walls/panes!)
-                            if used_goto && horiz_coll && st.on_ground && st.quarry.state != "running" {
-                                let step_x = st.pos_x + fx * 0.65;
-                                let step_z = st.pos_z + fz * 0.65;
-                                let sx_i = step_x.floor() as i32;
-                                let sy_i = (feet_y + 0.15).floor() as i32;
-                                let sz_i = step_z.floor() as i32;
-                                let climbable_ledge = st.world.is_standable_solid(sx_i, sy_i, sz_i)
-                                    && st.world.is_full_horizontal_solid(sx_i, sy_i, sz_i);
-                                if climbable_ledge
-                                    && !collides_horizontal_h(&st.world, step_x, feet_y + 1.02, step_z, body_height)
-                                {
-                                    st.want_jump = true;
-                                }
-                            }
-
-                            // Stuck recovery:
-                            if used_goto && st.on_ground {
-                                let moved_xz = ((st.pos_x - prev_x).powi(2) + (st.pos_z - prev_z).powi(2)).sqrt();
-                                if (horiz_coll || moved_xz < 0.015) && !st.want_jump {
-                                    st.goto_stuck_ticks = st.goto_stuck_ticks.saturating_add(1);
-                                    if st.quarry.state == "running" {
-                                        if st.goto_stuck_ticks >= 4 {
-                                            st.goto_target = None;
-                                            st.goto_stuck_ticks = 0;
-                                        }
-                                    } else if st.goto_stuck_ticks >= 16 {
-                                        st.goto_stuck_ticks = 0;
-                                        if st.goto_repath_count < 2 {
-                                            if let Some((fgx, fgy, fgz)) = st.goto_goal {
-                                                st.goto_repath_count += 1;
-                                                let route = crate::features::pathfinder::find_path_3d(
-                                                    &st.world, st.pos_x, st.pos_y, st.pos_z, fgx, fgy, fgz, 4096,
-                                                );
-                                                if let Some(&first) = route.first() {
-                                                    st.goto_target = Some(first);
-                                                    st.path = route;
-                                                } else {
-                                                    st.goto_target = None;
-                                                    st.goto_goal = None;
-                                                    st.path.clear();
-                                                }
-                                            } else {
-                                                st.goto_target = None;
-                                                st.path.clear();
-                                            }
-                                        } else {
-                                            st.goto_target = None;
-                                            st.goto_goal = None;
-                                            st.path.clear();
-                                        }
-                                    }
-                                } else {
-                                    st.goto_stuck_ticks = 0;
-                                }
-                            } else if !used_goto {
-                                st.goto_stuck_ticks = 0;
-                            }
-
-                            // Vertical physics: check ground support across 0.6x0.6 footprint
-                            let feet_now = st.pos_y - 1.62;
-                            if st.on_ground && !has_solid_footprint(&st.world, st.pos_x, feet_now - 0.08, st.pos_z) {
-                                st.on_ground = false;
-                            }
-
+                            // Exact Vanilla Entity.move() order: resolve Vertical (Y) BEFORE Horizontal (X, Z)!
+                            // This gives full vanilla air-arc clearance over 1-block ledges without horizontal clipping!
                             if in_water || in_lava {
                                 st.fall_distance = 0.0;
                                 st.on_ground = false;
@@ -2984,7 +2956,7 @@ async fn run_single_session(
                                 st.vel_y = (st.vel_y * liq_drag - 0.02).max(-0.5);
                             } else if on_climbable {
                                 st.fall_distance = 0.0;
-                                if st.want_jump || (has_input && horiz_coll) {
+                                if st.want_jump || has_input {
                                     st.vel_y = 0.18;
                                 } else if st.hold_sneak {
                                     st.vel_y = 0.0;
@@ -3064,6 +3036,133 @@ async fn run_single_session(
                                         st.fall_distance = 0.0;
                                     }
                                 }
+                            }
+
+                            // Resolve Horizontal (X, Z) using the updated Y position (+ vanilla 0.56 step-up for half-blocks!)
+                            let cur_feet_y = st.pos_y - 1.62;
+                            let y_margin = if st.on_ground { 0.18 } else { 0.02 };
+
+                            if st.vel_x.abs() > 1e-5 {
+                                let nx = st.pos_x + st.vel_x;
+                                let edge_block = st.hold_sneak && st.on_ground && !in_kb_grace
+                                    && !has_solid_footprint(&st.world, nx, cur_feet_y - 0.08, st.pos_z);
+                                if !edge_block && !collides_horizontal_h_at(&st.world, nx, cur_feet_y, st.pos_z, body_height, y_margin) {
+                                    st.pos_x = nx;
+                                } else if !edge_block && st.on_ground && !in_water && !in_lava
+                                    && !collides_horizontal_h_at(&st.world, nx, cur_feet_y + 0.56, st.pos_z, body_height, 0.04)
+                                {
+                                    // Vanilla <=0.6 block step-up (e.g., slab/farmland/path -> full block)
+                                    st.pos_x = nx;
+                                    st.pos_y = (cur_feet_y + 0.56).floor() + 1.62;
+                                } else {
+                                    st.vel_x = 0.0;
+                                    if !edge_block { horiz_coll = true; }
+                                }
+                            }
+                            if st.vel_z.abs() > 1e-5 {
+                                let nz = st.pos_z + st.vel_z;
+                                let cfy = st.pos_y - 1.62;
+                                let edge_block = st.hold_sneak && st.on_ground && !in_kb_grace
+                                    && !has_solid_footprint(&st.world, st.pos_x, cfy - 0.08, nz);
+                                if !edge_block && !collides_horizontal_h_at(&st.world, st.pos_x, cfy, nz, body_height, y_margin) {
+                                    st.pos_z = nz;
+                                } else if !edge_block && st.on_ground && !in_water && !in_lava
+                                    && !collides_horizontal_h_at(&st.world, st.pos_x, cfy + 0.56, nz, body_height, 0.04)
+                                {
+                                    st.pos_z = nz;
+                                    st.pos_y = (cfy + 0.56).floor() + 1.62;
+                                } else {
+                                    st.vel_z = 0.0;
+                                    if !edge_block { horiz_coll = true; }
+                                }
+                            }
+
+                            // Re-check ground support after horizontal displacement (for walking off cliffs)
+                            let feet_after_xz = st.pos_y - 1.62;
+                            if st.on_ground && !has_solid_footprint(&st.world, st.pos_x, feet_after_xz - 0.08, st.pos_z) {
+                                st.on_ground = false;
+                            }
+
+                            // Apply vanilla drag AFTER displacement!
+                            st.vel_x *= drag;
+                            st.vel_z *= drag;
+                            if !has_input {
+                                if st.vel_x.abs() < 0.003 { st.vel_x = 0.0; }
+                                if st.vel_z.abs() < 0.003 { st.vel_z = 0.0; }
+                            }
+                            if horiz_coll {
+                                st.sprinting = false;
+                            }
+
+                            // Auto-jump ONLY if Walk-To hits a genuinely climbable 1-block solid ledge directly ahead
+                            // (NEVER jump at passable grass/foliage or 1.5-block unclimbable fences/walls/panes!)
+                            if used_goto && horiz_coll && st.on_ground && st.quarry.state != "running" {
+                                let step_x = st.pos_x + fx * 0.65;
+                                let step_z = st.pos_z + fz * 0.65;
+                                let sx_i = step_x.floor() as i32;
+                                let sy_i = (feet_after_xz + 0.15).floor() as i32;
+                                let sz_i = step_z.floor() as i32;
+                                let climbable_ledge = st.world.is_standable_solid(sx_i, sy_i, sz_i)
+                                    && st.world.is_full_horizontal_solid(sx_i, sy_i, sz_i);
+                                if climbable_ledge
+                                    && !collides_horizontal_h(&st.world, step_x, feet_after_xz + 1.02, step_z, body_height)
+                                {
+                                    st.want_jump = true;
+                                }
+                            }
+
+                            // Smart corner un-wedge & A* repath recovery:
+                            if used_goto && st.on_ground {
+                                let moved_xz = ((st.pos_x - prev_x).powi(2) + (st.pos_z - prev_z).powi(2)).sqrt();
+                                if (horiz_coll || moved_xz < 0.015) && !st.want_jump && !jumping {
+                                    st.goto_stuck_ticks = st.goto_stuck_ticks.saturating_add(1);
+                                    if st.quarry.state == "running" {
+                                        if st.goto_stuck_ticks >= 4 {
+                                            st.goto_target = None;
+                                            st.goto_stuck_ticks = 0;
+                                        }
+                                    } else if st.goto_stuck_ticks == 8 {
+                                        // Nudge gently toward current cell center to un-wedge from block corners
+                                        let cx = st.pos_x.floor() + 0.5;
+                                        let cz = st.pos_z.floor() + 0.5;
+                                        let ux = (cx - st.pos_x).clamp(-0.14, 0.14);
+                                        let uz = (cz - st.pos_z).clamp(-0.14, 0.14);
+                                        if ux.abs() > 0.02 || uz.abs() > 0.02 {
+                                            st.vel_x = ux;
+                                            st.vel_z = uz;
+                                        }
+                                    } else if st.goto_stuck_ticks >= 18 {
+                                        st.goto_stuck_ticks = 0;
+                                        let avoid_lava = st.autolava.running || st.schematic.state == "building";
+                                        if st.goto_repath_count < 3 {
+                                            if let Some((fgx, fgy, fgz)) = st.goto_goal {
+                                                st.goto_repath_count += 1;
+                                                let route = crate::features::pathfinder::find_path_3d_ex(
+                                                    &st.world, st.pos_x, st.pos_y, st.pos_z, fgx, fgy, fgz, 4096, avoid_lava,
+                                                );
+                                                if let Some(&first) = route.first() {
+                                                    st.goto_target = Some(first);
+                                                    st.path = route;
+                                                } else {
+                                                    st.goto_target = None;
+                                                    st.goto_goal = None;
+                                                    st.path.clear();
+                                                }
+                                            } else {
+                                                st.goto_target = None;
+                                                st.path.clear();
+                                            }
+                                        } else {
+                                            st.goto_target = None;
+                                            st.goto_goal = None;
+                                            st.path.clear();
+                                        }
+                                    }
+                                } else {
+                                    st.goto_stuck_ticks = 0;
+                                }
+                            } else if !used_goto {
+                                st.goto_stuck_ticks = 0;
                             }
                         } else {
                             st.vel_x = 0.0;
@@ -3146,19 +3245,56 @@ async fn run_single_session(
                             }
                         }
 
-                        // Execute delayed PendingPlace (with SeaTech EasyPlace fake-sneak + HotbarSwapBack!)
+                        // Execute 2-stage SeaTech AutoRotate (Verified) PendingPlace!
+                        // Stage 0 (Tick N): wait smooth rotation lock + hold fake-sneak + equip/slotFlip hotbar.
+                        // Stage 1 (Tick N+1): transmit USE_ITEM + swing with server-synced rotation & slot,
+                        //                     then defer HotbarSwapBack by 220ms (never same batch as USE_ITEM!).
                         let mut post_pai_packets: Vec<Vec<u8>> = Vec::new();
                         let mut post_restore_rot: Option<(f32, f32)> = None;
                         let mut place_fake_sneak = false;
-                        if let Some(pp) = st.pending_place.take() {
-                            if now_ms < pp.ready_at_ms {
+                        if let Some(mut pp) = st.pending_place.take() {
+                            place_fake_sneak = pp.fake_sneak;
+                            if pp.stage == 0 {
+                                let rot_margin = if pp.from_autobuild {
+                                    st.schematic.easyplace.rotation_margin.max(1.0)
+                                } else {
+                                    3.5
+                                };
+                                let dy = normalize_yaw(pp.aim_yaw - st.yaw).abs();
+                                let dp = (pp.aim_pitch - st.pitch).abs();
+                                let rot_settled = (st.desired_yaw.is_none() && st.desired_pitch.is_none())
+                                    || (dy <= rot_margin && dp <= rot_margin)
+                                    || (now_ms - pp.queued_at_ms >= 600);
+                                if now_ms < pp.ready_at_ms || !rot_settled {
+                                    st.pending_place = Some(pp);
+                                } else {
+                                    if dy <= rot_margin && dp <= rot_margin {
+                                        st.yaw = quantize_gcd_rot(normalize_yaw(pp.aim_yaw));
+                                        st.pitch = quantize_gcd_rot(pp.aim_pitch.clamp(-89.5, 89.5)).clamp(-89.5, 89.5);
+                                        st.desired_yaw = None;
+                                        st.desired_pitch = None;
+                                    }
+                                    let sl = pp.hotbar_slot.min(8);
+                                    if pp.refresh_slot {
+                                        force_refresh_hotbar(&mut st, sl, &mut post_pai_packets);
+                                    } else {
+                                        sync_hotbar_if_changed(&mut st, sl, &mut post_pai_packets);
+                                    }
+                                    pp.stage = 1;
+                                    pp.ready_at_ms = now_ms + 50;
+                                    st.pending_place = Some(pp);
+                                }
+                            } else if now_ms < pp.ready_at_ms {
                                 st.pending_place = Some(pp);
-                            } else if st.world.is_solid(pp.ref_pos[0], pp.ref_pos[1], pp.ref_pos[2]) {
-                                place_fake_sneak = pp.fake_sneak;
+                            } else {
+                                let dst = offset_by_face(pp.ref_pos, pp.face);
+                                let can_place = st.world.is_solid(pp.ref_pos[0], pp.ref_pos[1], pp.ref_pos[2])
+                                    && !st.world.is_solid(dst[0], dst[1], dst[2])
+                                    && !overlaps_bot_body(&st, dst[0], dst[1], dst[2]);
                                 let sl = pp.hotbar_slot.min(8);
                                 sync_hotbar_if_changed(&mut st, sl, &mut post_pai_packets);
                                 let (hsl, item) = held_item_v4(&st);
-                                if item.network_id != 0 {
+                                if can_place && item.network_id != 0 {
                                     let rid = st.runtime_entity_id;
                                     let ppos = [st.pos_x as f32, st.pos_y as f32, st.pos_z as f32];
                                     let ref_rid = st.world.get_runtime_id(pp.ref_pos[0], pp.ref_pos[1], pp.ref_pos[2]).unwrap_or(0);
@@ -3176,13 +3312,21 @@ async fn run_single_session(
                                         post_pai_packets.push(packets::encode_animate_swing(rid));
                                     }
                                     st.last_block_action_ms = now_ms;
-                                    if let Some(ret_slot) = pp.swap_back_slot {
-                                        sync_hotbar_if_changed(&mut st, ret_slot.min(8), &mut post_pai_packets);
+                                    if pp.from_autobuild {
+                                        st.schematic.mark_place_sent(now_ms);
                                     }
+                                    if let Some(ret_slot) = pp.swap_back_slot {
+                                        st.deferred_swap_back = Some((ret_slot.min(8), now_ms + 220));
+                                    }
+                                } else if pp.from_autobuild {
+                                    st.schematic.cancel_pending_verify();
                                 }
                                 post_restore_rot = pp.restore_rot;
-                            } else {
-                                post_restore_rot = pp.restore_rot;
+                            }
+                        } else if let Some((ret_slot, swap_at)) = st.deferred_swap_back {
+                            if now_ms >= swap_at {
+                                st.deferred_swap_back = None;
+                                sync_hotbar_if_changed(&mut st, ret_slot.min(8), &mut post_pai_packets);
                             }
                         }
 
@@ -3725,12 +3869,18 @@ async fn run_single_session(
                                     .collect();
                                 let can_cmd = now_ms - st.last_cmd_sent_ms >= 1800;
                                 let cont_open = st.container_open;
+                                let cont_synced = st.container_synced;
                                 let sign_open = st.sign_editor.open;
+                                // Ready immediately once BLOCK_ENTITY_DATA populates sign text, or after 500ms fallback from open
+                                let sign_ready = st.sign_editor.has_text
+                                    || (sign_open && now_ms - st.sign_editor.opened_at >= 500);
                                 let order_act = st.auto_order.tick(
                                     now_ms,
                                     cont_open,
+                                    cont_synced,
                                     &gui_views,
                                     sign_open,
+                                    sign_ready,
                                     &inv_sum,
                                     can_cmd,
                                 );
@@ -3767,7 +3917,7 @@ async fn run_single_session(
                                         st.last_cmd_sent_ms = now_ms;
                                         outgoing.push(packets::encode_command_request(&cmd));
                                     }
-                                    AutoOrderAction::ClickContainer(slot) => {
+                                    AutoOrderAction::ClickGuiButton(slot) => {
                                         if st.container_open && (slot as usize) < st.container_slots.len().max(54) {
                                             let req_id = st.next_stack_req_id;
                                             st.next_stack_req_id += 2;
@@ -3777,16 +3927,30 @@ async fn run_single_session(
                                                 .get(slot as usize)
                                                 .map(|s| (s.stack_id, if s.empty { 1u8 } else { s.count.clamp(1, 64) as u8 }))
                                                 .unwrap_or((0, 1));
-                                            let mut dst_slot = st.selected_hotbar_slot.min(8);
-                                            if st.inventory.get(dst_slot as usize).map(|s| !s.empty).unwrap_or(false) {
-                                                if let Some(empty_i) = st.inventory.iter().take(36).position(|s| s.empty) {
-                                                    dst_slot = empty_i as u8;
-                                                }
-                                            }
-                                            let dst_sid = st.inventory.get(dst_slot as usize).map(|s| s.stack_id).unwrap_or(0);
+                                            // Exact GeyserMC 1x Left-Click on GUI button: container(7) -> cursor(59, slot 0, sid 0)!
+                                            // Works reliably on DonutSMP even when player inventory is 100% full!
                                             outgoing.push(packets::encode_item_stack_move(
-                                                req_id, false, cnt, 7, slot, sid, 12, dst_slot, dst_sid,
+                                                req_id, false, cnt, 7, slot, sid, 59, 0, 0,
                                             ));
+                                        }
+                                    }
+                                    AutoOrderAction::TakeStorageItem(slot) => {
+                                        if st.container_open && (slot as usize) < st.container_slots.len().max(54) {
+                                            if let Some(empty_i) = st.inventory.iter().take(36).position(|s| s.empty) {
+                                                let req_id = st.next_stack_req_id;
+                                                st.next_stack_req_id += 2;
+                                                st.last_inv_tx_ms = now_ms;
+                                                let (sid, cnt) = st
+                                                    .container_slots
+                                                    .get(slot as usize)
+                                                    .map(|s| (s.stack_id, if s.empty { 1u8 } else { s.count.clamp(1, 64) as u8 }))
+                                                    .unwrap_or((0, 1));
+                                                let dst_slot = empty_i as u8;
+                                                let dst_sid = st.inventory.get(empty_i).map(|s| s.stack_id).unwrap_or(0);
+                                                outgoing.push(packets::encode_item_stack_move(
+                                                    req_id, false, cnt, 7, slot, sid, 12, dst_slot, dst_sid,
+                                                ));
+                                            }
                                         }
                                     }
                                     AutoOrderAction::CloseContainer => {
@@ -3807,13 +3971,38 @@ async fn run_single_session(
                                                 st.sign_editor.z,
                                                 st.sign_editor.is_front,
                                             );
+                                            st.sign_texts.remove(&(sx, sy, sz));
                                             st.sign_editor.lines = lines.clone();
                                             st.sign_editor.open = false;
+                                            st.sign_editor.has_text = false;
+                                            st.push_chat(
+                                                true,
+                                                "Sign",
+                                                &format!(
+                                                    "AutoOrder submitted '{}' on Line #{} [{}]",
+                                                    val,
+                                                    line_idx + 1,
+                                                    if is_front { "Front" } else { "Back" }
+                                                ),
+                                                vec![],
+                                            );
                                             outgoing.push(packets::encode_sign_block_entity_data(sx, sy, sz, &lines, is_front));
                                         }
                                     }
                                     AutoOrderAction::CancelSign => {
-                                        st.sign_editor.open = false;
+                                        if st.sign_editor.open {
+                                            let (sx, sy, sz, is_front) = (
+                                                st.sign_editor.x,
+                                                st.sign_editor.y,
+                                                st.sign_editor.z,
+                                                st.sign_editor.is_front,
+                                            );
+                                            let lines = st.sign_editor.lines.clone();
+                                            st.sign_texts.remove(&(sx, sy, sz));
+                                            st.sign_editor.open = false;
+                                            st.sign_editor.has_text = false;
+                                            outgoing.push(packets::encode_sign_block_entity_data(sx, sy, sz, &lines, is_front));
+                                        }
                                     }
                                     AutoOrderAction::Log(msg) => {
                                         st.push_chat(true, "AutoOrder", &msg, vec![]);
@@ -3869,13 +4058,14 @@ async fn run_single_session(
                                 }
                             }
 
-                            // 2B) Auto-Builder (SeaTech EasyPlace V2 Verified Mode + HotbarSwapBack + Auto-Order/AH + Team Mode!)
+                            // 2B) Auto-Builder (SeaTech AutoRotate Verified Mode + pickDelayTicks + slotFlip + Auto-Order/AH + Team Mode!)
                             if !st.auto_order.is_active()
                                 && (st.schematic.state == "building" || st.schematic.state == "restocking")
                                 && st.break_task.is_none()
                                 && st.pending_place.is_none()
                                 && st.goto_target.is_none()
                                 && !st.container_open
+                                && now_ms >= st.autobuild_pick_wait_until_ms
                             {
                                 let take_inv = st.schematic.easyplace.take_from_inventory;
                                 let inv_limit = if take_inv { 36 } else { 9 };
@@ -3896,16 +4086,7 @@ async fn run_single_session(
                                 };
                                 match act {
                                     AutoBuildAction::WalkTo(tx, ty, tz) => {
-                                        let route = crate::features::pathfinder::find_path_3d(
-                                            &st.world, st.pos_x, st.pos_y, st.pos_z, tx, ty, tz, 4096,
-                                        );
-                                        if let Some(&first) = route.first() {
-                                            st.goto_target = Some(first);
-                                            st.goto_goal = Some((tx, ty, tz));
-                                            st.path = route;
-                                        } else {
-                                            st.goto_target = Some((tx, ty, tz));
-                                        }
+                                        start_path_to(&mut st, tx, ty, tz, true);
                                     }
                                     AutoBuildAction::BreakWrong(pos) => {
                                         if let Some(best_pick) = find_best_tool_in_hotbar(&st.inventory, "pickaxe") {
@@ -3916,14 +4097,17 @@ async fn run_single_session(
                                     AutoBuildAction::PlaceVerified(solved) => {
                                         let ret_slot = st.schematic.easyplace.return_hotbar_slot.min(8);
                                         let swap_back = st.schematic.easyplace.auto_swap_back;
+                                        let refresh_slot = st.schematic.easyplace.refresh_held_slot;
+                                        let pick_delay_ms = (st.schematic.easyplace.pick_delay_ticks.clamp(1, 20) as i64) * 50;
                                         if let Some(idx) = find_item_for_block(&st.inventory, &solved.block_name, take_inv) {
                                             if idx >= 9 {
-                                                // SeaTech HotbarSwapBack staging: pull from bag into non-clobbering hotbar slot!
+                                                // SeaTech AutoRotate `pickFromInventory` + `pickDelayTicks`: pull from bag into staging slot & wait!
                                                 let stage_hb = find_staging_hotbar_slot(&st.inventory, ret_slot);
                                                 queue_inv_swap(&mut st, "hotbar_and_inventory", idx as u8, "hotbar_and_inventory", stage_hb, &mut outgoing);
+                                                st.autobuild_pick_wait_until_ms = now_ms + pick_delay_ms;
                                                 st.schematic.cancel_pending_verify();
                                             } else {
-                                                queue_place_block_easyplace(
+                                                let queued = queue_place_block_easyplace(
                                                     &mut st,
                                                     solved.ref_pos,
                                                     solved.face,
@@ -3934,9 +4118,15 @@ async fn run_single_session(
                                                     now_ms,
                                                     if swap_back && idx as u8 != ret_slot { Some(ret_slot) } else { None },
                                                     solved.need_sneak,
+                                                    refresh_slot,
                                                     block_reach_cfg,
                                                 );
+                                                if !queued {
+                                                    st.schematic.cancel_pending_verify();
+                                                }
                                             }
+                                        } else {
+                                            st.schematic.cancel_pending_verify();
                                         }
                                     }
                                     AutoBuildAction::OrderMaterial { item_name, needed_amount } => {
@@ -4018,7 +4208,17 @@ async fn run_single_session(
                                 };
                                 match act {
                                     QuarryAction::WalkTo(tx, ty, tz) => {
-                                        st.goto_target = Some((tx, ty, tz));
+                                        // QuarryAction::WalkTo uses eye_y (= stand_y + 1.62); route via 3D A* for lane transitions/steps!
+                                        let horiz_d = ((tx - st.pos_x).powi(2) + (tz - st.pos_z).powi(2)).sqrt();
+                                        if horiz_d > 1.75 || (ty - st.pos_y).abs() > 0.55 {
+                                            start_path_to(&mut st, tx, ty - 1.62, tz, true);
+                                        } else {
+                                            st.path.clear();
+                                            st.goto_goal = Some((tx, ty - 1.62, tz));
+                                            st.goto_target = Some((tx, ty, tz));
+                                            st.goto_stuck_ticks = 0;
+                                            st.goto_repath_count = 0;
+                                        }
                                     }
                                     QuarryAction::BreakBlock(x, y, z) => {
                                         start_break_task_ext(&mut st, [x, y, z], None, now_ms, block_reach_cfg, false, &mut outgoing);
@@ -4147,7 +4347,16 @@ async fn run_single_session(
                                         st.auto_order.start_job(OrderOwner::AutoLavaFood, job, now_ms, cur_cnt);
                                     }
                                     AutoLavaStep::WalkTo(tx, ty, tz) => {
-                                        st.goto_target = Some((tx, ty, tz));
+                                        // AutoLavaStep::WalkTo uses feet_y! Route via 3D A* with lava-margin avoidance,
+                                        // and avoid resetting the active A* route every 250ms while heading to the same target!
+                                        let same_goal = st.goto_target.is_some()
+                                            && st.goto_goal.map(|(gx, gy, gz)| {
+                                                ((gx - tx).powi(2) + (gz - tz).powi(2)).sqrt() < 1.25
+                                                    && (gy - ty).abs() < 0.75
+                                            }).unwrap_or(false);
+                                        if !same_goal {
+                                            start_path_to(&mut st, tx, ty, tz, true);
+                                        }
                                     }
                                     AutoLavaStep::ScoopSource(x, y, z) => {
                                         let (dyaw, dpitch) = aim_smooth_or_step(
@@ -4674,19 +4883,90 @@ fn find_sell_axe_slot(inv: &[InvSlot]) -> Option<usize> {
 }
 
 /// Find inventory slot matching a schematic block material (prefers hotbar 0..9 first, then bag 9..36).
+/// Uses `required_item_for_block` aliases (e.g. `redstone_wire` -> `redstone`, `wall_torch` -> `torch`).
 fn find_item_for_block(inv: &[InvSlot], target_block: &str, include_bag: bool) -> Option<usize> {
     let tgt = normalize_block_id(target_block);
-    if let Some(i) = (0..9.min(inv.len())).find(|&i| {
-        !inv[i].empty && inv[i].count > 0 && block_matches(&normalize_block_id(&inv[i].name), &tgt)
-    }) {
+    let req_item = crate::features::schematic::required_item_for_block(&tgt);
+    let matches_slot = |s: &InvSlot| -> bool {
+        if s.empty || s.count <= 0 {
+            return false;
+        }
+        let nm = normalize_block_id(&s.name);
+        block_matches(&nm, &tgt) || nm == req_item || block_matches(&nm, req_item)
+    };
+    if let Some(i) = (0..9.min(inv.len())).find(|&i| matches_slot(&inv[i])) {
         return Some(i);
     }
     if include_bag {
-        return (9..36.min(inv.len())).find(|&i| {
-            !inv[i].empty && inv[i].count > 0 && block_matches(&normalize_block_id(&inv[i].name), &tgt)
-        });
+        return (9..36.min(inv.len())).find(|&i| matches_slot(&inv[i]));
     }
     None
+}
+
+/// Detect which Sign line (0..3) the server expects input on:
+/// 1) Downward prompt arrow (`↓`, `⬇`, `vvv`, `"below"`, `"bawah"`) on line `i` -> line `i + 1` (DonutSMP Line 4 = index 3!).
+/// 2) Upward prompt arrow (`↑`, `⬆`, `^^^`, `"above"`, `"atas"`) on line `i` -> line `i - 1` (SignGUI Line 1 = index 0!).
+/// 3) Non-empty prompt on Line 3 (index 2) with empty Line 4 (index 3) -> index 3 (Line 4!).
+/// 4) Fallback: first empty line `0..4`, else 0.
+pub fn detect_sign_input_line(lines: &[String; 4]) -> i32 {
+    for i in 0..3 {
+        let cur = lines[i].trim();
+        let low = cur.to_ascii_lowercase();
+        let points_down = cur.contains('↓')
+            || cur.contains('⬇')
+            || low.contains("vvv")
+            || low.contains("below")
+            || low.contains("bawah");
+        if points_down && lines[i + 1].trim().is_empty() {
+            return (i + 1) as i32;
+        }
+    }
+    for i in 1..4 {
+        let cur = lines[i].trim();
+        let low = cur.to_ascii_lowercase();
+        let points_up = cur.contains('↑')
+            || cur.contains('⬆')
+            || cur.contains("^^^")
+            || low.contains("above")
+            || low.contains("atas");
+        if points_up && lines[i - 1].trim().is_empty() {
+            return (i - 1) as i32;
+        }
+    }
+    if !lines[2].trim().is_empty() && lines[3].trim().is_empty() {
+        return 3;
+    }
+    lines
+        .iter()
+        .position(|l| l.trim().is_empty())
+        .unwrap_or(0) as i32
+}
+
+/// Compute a 3D A* path to `(tx, feet_y, tz)` and prime `goto_target` (always in EYE Y = feet_y + 1.62!).
+fn start_path_to(st: &mut BotState, tx: f64, feet_y: f64, tz: f64, avoid_lava_margin: bool) {
+    let gx = if (tx - tx.floor()).abs() < 1e-4 { tx + 0.5 } else { tx };
+    let gz = if (tz - tz.floor()).abs() < 1e-4 { tz + 0.5 } else { tz };
+    let route = crate::features::pathfinder::find_path_3d_ex(
+        &st.world,
+        st.pos_x,
+        st.pos_y,
+        st.pos_z,
+        gx,
+        feet_y,
+        gz,
+        4096,
+        avoid_lava_margin,
+    );
+    st.goto_goal = Some((gx, feet_y, gz));
+    st.goto_repath_count = 0;
+    st.goto_stuck_ticks = 0;
+    if let Some(&first) = route.first() {
+        st.goto_target = Some(first);
+        st.path = route;
+    } else {
+        st.goto_target = Some((gx, feet_y + 1.62, gz));
+        st.path = vec![(gx, feet_y + 1.62, gz)];
+    }
 }
 
 /// SeaTech EasyPlace `HotbarSwapBack` staging slot picker: avoids clobbering `return_slot` or tools.
@@ -4761,6 +5041,21 @@ fn sync_hotbar_if_changed(st: &mut BotState, slot: u8, outgoing: &mut Vec<Vec<u8
     if st.last_sent_hotbar_slot == Some(sl) && st.last_sent_held_nid == nid {
         return;
     }
+    st.last_sent_hotbar_slot = Some(sl);
+    st.last_sent_held_nid = nid;
+    outgoing.push(packets::encode_player_hotbar(sl as u32));
+    if st.runtime_entity_id != 0 {
+        let (_, item) = held_item_v4(st);
+        outgoing.push(packets::encode_mob_equipment(st.runtime_entity_id, sl, item));
+    }
+}
+
+/// SeaTech AutoRotate `slotFlip` (`refresh-held-slot`): unconditionally sends PLAYER_HOTBAR + MOB_EQUIPMENT
+/// so GeyserMC refreshes the held item state on Tick N before Stage 1 `USE_ITEM` on Tick N+1.
+fn force_refresh_hotbar(st: &mut BotState, slot: u8, outgoing: &mut Vec<Vec<u8>>) {
+    let sl = slot.min(8);
+    st.selected_hotbar_slot = sl;
+    let nid = st.inventory.get(sl as usize).map(|s| if s.empty { 0 } else { s.network_id }).unwrap_or(0);
     st.last_sent_hotbar_slot = Some(sl);
     st.last_sent_held_nid = nid;
     outgoing.push(packets::encode_player_hotbar(sl as u32));
@@ -5167,19 +5462,28 @@ fn queue_place_block_ext(
     }
 
     let (dyaw, dpitch) = aim_smooth_or_step(st, aim_x, aim_y, aim_z, true);
+    let target_yaw = st.desired_yaw.unwrap_or(st.yaw);
+    let target_pitch = st.desired_pitch.unwrap_or(st.pitch);
     let turn_ticks = ((dyaw.max(dpitch) / 36.0).ceil() as i64).max(1);
-    let rot_wait = if dyaw > 4.0 || dpitch > 4.0 { (turn_ticks * 55).clamp(110, 360) } else { 50 };
-    let cd_wait = (st.last_block_action_ms + 180 - now_ms).max(0);
+    let rot_wait = if dyaw > 4.0 || dpitch > 4.0 { (turn_ticks * 50).clamp(50, 320) } else { 0 };
+    let cd_wait = (st.last_block_action_ms + 160 - now_ms).max(0);
     let wait_ms = rot_wait.max(cd_wait);
+    st.deferred_swap_back = None;
     st.pending_place = Some(PendingPlace {
         ref_pos,
         face,
         click_pos: cpos,
+        aim_yaw: target_yaw,
+        aim_pitch: target_pitch,
         hotbar_slot: hotbar_slot.min(8),
+        stage: 0,
         ready_at_ms: now_ms + wait_ms,
+        queued_at_ms: now_ms,
         restore_rot,
         swap_back_slot: None,
         fake_sneak: false,
+        refresh_slot: false,
+        from_autobuild: false,
     });
 }
 
@@ -5195,41 +5499,51 @@ fn queue_place_block_easyplace(
     now_ms: i64,
     swap_back_slot: Option<u8>,
     fake_sneak: bool,
+    refresh_slot: bool,
     max_reach: f64,
-) {
+) -> bool {
     if face > 5 || !st.world.is_solid(ref_pos[0], ref_pos[1], ref_pos[2]) {
-        return;
+        return false;
     }
     let dst = offset_by_face(ref_pos, face);
     if st.world.is_solid(dst[0], dst[1], dst[2]) || overlaps_bot_body(st, dst[0], dst[1], dst[2]) {
-        return;
+        return false;
     }
     let aim_x = ref_pos[0] as f64 + click_pos[0] as f64;
     let aim_y = ref_pos[1] as f64 + click_pos[1] as f64;
     let aim_z = ref_pos[2] as f64 + click_pos[2] as f64;
     let reach = ((aim_x - st.pos_x).powi(2) + (aim_y - st.pos_y).powi(2) + (aim_z - st.pos_z).powi(2)).sqrt();
     if reach > max_reach {
-        return;
+        return false;
     }
-    let dyaw = normalize_yaw(aim_yaw - st.yaw).abs();
-    let dpitch = (aim_pitch - st.pitch).abs();
-    st.desired_yaw = Some(normalize_yaw(aim_yaw));
-    st.desired_pitch = Some(aim_pitch.clamp(-89.5, 89.5));
+    let norm_yaw = normalize_yaw(aim_yaw);
+    let clamp_pitch = aim_pitch.clamp(-89.5, 89.5);
+    let dyaw = normalize_yaw(norm_yaw - st.yaw).abs();
+    let dpitch = (clamp_pitch - st.pitch).abs();
+    st.desired_yaw = Some(norm_yaw);
+    st.desired_pitch = Some(clamp_pitch);
     step_smooth_rotation(st);
-    let turn_ticks = ((dyaw.max(dpitch) / 36.0).ceil() as i64).max(1);
-    let rot_wait = if dyaw > 4.0 || dpitch > 4.0 { (turn_ticks * 55).clamp(110, 360) } else { 55 };
-    let cd_wait = (st.last_block_action_ms + 180 - now_ms).max(0);
+    let cd_wait = (st.last_block_action_ms + 140 - now_ms).max(0);
+    let rot_wait = if dyaw > 2.5 || dpitch > 2.5 { 45 } else { 0 };
     let wait_ms = rot_wait.max(cd_wait);
+    st.deferred_swap_back = None;
     st.pending_place = Some(PendingPlace {
         ref_pos,
         face,
         click_pos,
+        aim_yaw: norm_yaw,
+        aim_pitch: clamp_pitch,
         hotbar_slot: hotbar_slot.min(8),
+        stage: 0,
         ready_at_ms: now_ms + wait_ms,
+        queued_at_ms: now_ms,
         restore_rot: None,
         swap_back_slot,
         fake_sneak,
+        refresh_slot,
+        from_autobuild: true,
     });
+    true
 }
 
 fn offset_by_face(pos: [i32; 3], face: u8) -> [i32; 3] {
@@ -5261,9 +5575,19 @@ fn overlaps_bot_body(st: &BotState, bx: i32, by: i32, bz: i32) -> bool {
 }
 
 fn collides_horizontal_h(world: &WorldTracker, x: f64, feet_y: f64, z: f64, body_height: f64) -> bool {
+    collides_horizontal_h_at(world, x, feet_y, z, body_height, 0.18)
+}
+
+fn collides_horizontal_h_at(
+    world: &WorldTracker,
+    x: f64,
+    feet_y: f64,
+    z: f64,
+    body_height: f64,
+    bottom_margin: f64,
+) -> bool {
     let r = 0.299;
-    // Start at feet_y + 0.18 and check is_full_horizontal_solid so carpets/slabs/paths/farmland/soulsand never snag walking!
-    let y_samples = [feet_y + 0.18, feet_y + body_height * 0.5, feet_y + body_height - 0.06];
+    let y_samples = [feet_y + bottom_margin, feet_y + body_height * 0.5, feet_y + body_height - 0.06];
     let corners = [(x - r, z - r), (x + r, z - r), (x - r, z + r), (x + r, z + r)];
     for &ys in &y_samples {
         let by = ys.floor() as i32;
@@ -5621,6 +5945,70 @@ mod anti_flag_tests {
         assert!(is_grindable_mob("minecraft:blaze"));
         assert!(!is_grindable_mob("minecraft:item"));
         assert!(!is_grindable_mob("minecraft:xp_orb"));
+    }
+
+    #[test]
+    fn sign_input_line_detects_donutsmp_line4_and_classic_line1() {
+        // DonutSMP Search/Amount/Price signs have down-arrow on Line 3 -> input MUST be Line 4 (index 3)!
+        let donut_arrow = [
+            "".to_string(),
+            "Search Orders".to_string(),
+            "↓↓↓↓↓↓↓↓↓↓↓↓".to_string(),
+            " ".to_string(),
+        ];
+        assert_eq!(detect_sign_input_line(&donut_arrow), 3);
+
+        let donut_vvv = [
+            "".to_string(),
+            "Enter Amount".to_string(),
+            "vvvvvvvv".to_string(),
+            "".to_string(),
+        ];
+        assert_eq!(detect_sign_input_line(&donut_vvv), 3);
+
+        // Prompt on Line 3 above blank Line 4 without unicode arrows -> still Line 4 (index 3)!
+        let prompt_line3 = [
+            "Order Price".to_string(),
+            "Type number".to_string(),
+            "-----------".to_string(),
+            "".to_string(),
+        ];
+        assert_eq!(detect_sign_input_line(&prompt_line3), 3);
+
+        // Classic SignGUI upward arrow on Line 2 -> Line 1 (index 0)
+        let classic_up = [
+            "".to_string(),
+            "^^^^^^^^^^^^^^^".to_string(),
+            "Enter item name".to_string(),
+            "".to_string(),
+        ];
+        assert_eq!(detect_sign_input_line(&classic_up), 0);
+
+        // Packet encode + decode roundtrip preserves BackText lines & LockedForEditingBy
+        let submit = [
+            "".to_string(),
+            "Search Orders".to_string(),
+            "↓↓↓↓↓↓↓↓↓↓↓↓".to_string(),
+            "bucket".to_string(),
+        ];
+        let pkt = packets::encode_sign_block_entity_data(-10, -47, 20, &submit, false);
+        let mut r = crate::bedrock::codec::Reader::new(&pkt);
+        let hdr = r.read_var_u32().unwrap();
+        assert_eq!(hdr & 0x3FF, id::BLOCK_ENTITY_DATA);
+        let body = r.rest();
+        let (pos, _front, back) = packets::decode_sign_block_entity_data(body).unwrap().expect("decoded sign");
+        assert_eq!(pos, [-10, -47, 20]);
+        assert_eq!(back[3], "bucket");
+    }
+
+    #[test]
+    fn find_item_for_block_resolves_redstone_and_torch_aliases() {
+        let mut inv = vec![InvSlot { empty: true, ..Default::default() }; 36];
+        inv[2] = InvSlot { empty: false, name: "redstone".into(), count: 64, ..Default::default() };
+        inv[14] = InvSlot { empty: false, name: "torch".into(), count: 32, ..Default::default() };
+        assert_eq!(find_item_for_block(&inv, "redstone_wire", true), Some(2));
+        assert_eq!(find_item_for_block(&inv, "wall_torch", true), Some(14));
+        assert_eq!(find_item_for_block(&inv, "wall_torch", false), None);
     }
 }
 

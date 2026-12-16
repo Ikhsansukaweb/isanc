@@ -73,7 +73,10 @@ pub struct OrderJobConfig {
 pub enum AutoOrderAction {
     Idle,
     SendCommand(String),
-    ClickContainer(u8),
+    /// Left-click a GUI menu button (`container -> cursor#0`, container_id=59, works even with full inventory!).
+    ClickGuiButton(u8),
+    /// Take an actual item from Collect storage into player inventory (`container -> hotbar_and_inventory`).
+    TakeStorageItem(u8),
     CloseContainer,
     SubmitSign(String),
     CancelSign,
@@ -360,8 +363,10 @@ impl AutoOrderEngine {
         &mut self,
         now_ms: i64,
         container_open: bool,
+        container_synced: bool,
         container_slots: &[GuiSlotView],
         sign_open: bool,
+        sign_has_text: bool,
         inv: &AutoOrderInvSummary,
         can_send_cmd: bool,
     ) -> AutoOrderAction {
@@ -376,6 +381,7 @@ impl AutoOrderEngine {
             return AutoOrderAction::Idle;
         }
 
+        let cont_ready = container_open && container_synced && !container_slots.is_empty();
         let fp = container_fingerprint(container_slots);
         let elapsed = now_ms.saturating_sub(self.phase_since_ms);
 
@@ -417,7 +423,7 @@ impl AutoOrderEngine {
             }
 
             OrderPhase::AhWaitOpen => {
-                if container_open && !container_slots.is_empty() {
+                if cont_ready {
                     self.set_phase(OrderPhase::AhSortLowest, now_ms, 320, format!("Sorting /ah {} by lowest price...", cfg.item_id));
                     return AutoOrderAction::Idle;
                 }
@@ -437,13 +443,16 @@ impl AutoOrderEngine {
                     self.fallback_or_fail_ah(&cfg, now_ms, "AH window closed unexpectedly");
                     return AutoOrderAction::Idle;
                 }
+                if !cont_ready {
+                    return AutoOrderAction::Idle;
+                }
                 if self.sort_clicks < 4 {
                     if let Some(sort_slot) = find_ah_sort_button(container_slots) {
                         if !is_lowest_price_active(&sort_slot.lore) {
                             self.prev_fp = fp;
                             self.sort_clicks += 1;
-                            self.next_act_ms = now_ms + 480;
-                            return AutoOrderAction::ClickContainer(sort_slot.slot as u8);
+                            self.next_act_ms = now_ms + 520;
+                            return AutoOrderAction::ClickGuiButton(sort_slot.slot as u8);
                         }
                     }
                 }
@@ -454,6 +463,9 @@ impl AutoOrderEngine {
             OrderPhase::AhScanPage => {
                 if !container_open {
                     self.fallback_or_fail_ah(&cfg, now_ms, "AH closed during scan");
+                    return AutoOrderAction::Idle;
+                }
+                if !cont_ready {
                     return AutoOrderAction::Idle;
                 }
                 if !self.prev_fp.is_empty() && fp == self.prev_fp && elapsed < 4500 {
@@ -470,11 +482,10 @@ impl AutoOrderEngine {
                         self.phase_since_ms = now_ms;
                         self.next_act_ms = now_ms + 320;
                         self.status_text = format!("Scanning /ah {} page {}...", cfg.item_id, self.page_num);
-                        return AutoOrderAction::ClickContainer(next_slot as u8);
+                        return AutoOrderAction::ClickGuiButton(next_slot as u8);
                     }
                 }
                 if matches.is_empty() {
-                    // Fallback to smaller stacks on current page (>= 1)
                     matches = find_cheapest_ah_listings(container_slots, &cfg.item_id, cfg.max_ah_listing_price, 1);
                 }
                 if let Some(best) = matches.first() {
@@ -490,24 +501,22 @@ impl AutoOrderEngine {
                         320,
                         format!("Confirming /ah {} x{} (${})...", cfg.item_id, best.count, best.price),
                     );
-                    return AutoOrderAction::ClickContainer(best.slot as u8);
+                    return AutoOrderAction::ClickGuiButton(best.slot as u8);
                 }
 
-                // Nothing affordable on AH!
                 self.fallback_or_fail_ah(&cfg, now_ms, &format!("No affordable {} on /ah", cfg.item_id));
                 AutoOrderAction::Idle
             }
 
             OrderPhase::AhWaitConfirmGui => {
                 if !container_open {
-                    // Some servers instant-buy without confirm window
                     self.set_phase(OrderPhase::AhWaitBuyResult, now_ms, 250, "Checking purchase result...".to_string());
                     return AutoOrderAction::Idle;
                 }
-                if fp != self.prev_fp || elapsed > 1200 {
+                if cont_ready && (fp != self.prev_fp || elapsed > 1200) {
                     if let Some(conf) = find_confirm_button(container_slots) {
-                        self.set_phase(OrderPhase::AhWaitBuyResult, now_ms, 300, "Waiting for /ah item delivery...".to_string());
-                        return AutoOrderAction::ClickContainer(conf as u8);
+                        self.set_phase(OrderPhase::AhWaitBuyResult, now_ms, 320, "Waiting for /ah item delivery...".to_string());
+                        return AutoOrderAction::ClickGuiButton(conf as u8);
                     }
                 }
                 if elapsed > 6000 {
@@ -584,12 +593,11 @@ impl AutoOrderEngine {
             }
 
             OrderPhase::OrderWaitMarketOpen => {
-                if container_open && !container_slots.is_empty() {
+                if cont_ready {
                     self.set_phase(OrderPhase::OrderScanMarketPage, now_ms, 300, format!("Scanning market orders for {} (p1)...", cfg.item_id));
                     return AutoOrderAction::Idle;
                 }
                 if elapsed > 10_000 {
-                    // Fallback to configured unit price & open /order directly
                     self.highest_market_price = cfg.fallback_unit_price.max(1);
                     self.compute_target_order_price(&cfg);
                     self.set_phase(OrderPhase::OrderOpenYourOrders, now_ms, 200, "Using fallback price -> opening /order...".to_string());
@@ -601,6 +609,9 @@ impl AutoOrderEngine {
                 if !container_open {
                     self.compute_target_order_price(&cfg);
                     self.set_phase(OrderPhase::OrderOpenYourOrders, now_ms, 200, "Opening /order -> Your Orders...".to_string());
+                    return AutoOrderAction::Idle;
+                }
+                if !cont_ready {
                     return AutoOrderAction::Idle;
                 }
                 if !self.prev_fp.is_empty() && fp == self.prev_fp && elapsed < 5000 {
@@ -624,7 +635,6 @@ impl AutoOrderEngine {
                         "Market {} price: ${}/ea -> target bid ${}/ea (+{}%)",
                         cfg.item_id, self.last_market_price, self.active_order_price, cfg.markup_pct as i32
                     ));
-                    // Proceed straight to Your Orders from current /order window!
                     self.set_phase(OrderPhase::OrderOpenYourOrders, now_ms, 220, "Opening Your Orders...".to_string());
                     return AutoOrderAction::Idle;
                 }
@@ -633,9 +643,9 @@ impl AutoOrderEngine {
                     self.prev_fp = fp;
                     self.page_num += 1;
                     self.phase_since_ms = now_ms;
-                    self.next_act_ms = now_ms + 300;
+                    self.next_act_ms = now_ms + 320;
                     self.status_text = format!("Scanning {} orders (page {})...", cfg.item_id, self.page_num);
-                    return AutoOrderAction::ClickContainer(next_slot as u8);
+                    return AutoOrderAction::ClickGuiButton(next_slot as u8);
                 }
 
                 self.compute_target_order_price(&cfg);
@@ -645,17 +655,18 @@ impl AutoOrderEngine {
 
             OrderPhase::OrderOpenYourOrders => {
                 if container_open {
-                    // Already inside Your Orders?
+                    if !cont_ready {
+                        return AutoOrderAction::Idle;
+                    }
                     if find_new_order_button(container_slots).is_some() {
-                        self.set_phase(OrderPhase::OrderInspectYourOrders, now_ms, 240, "Checking Your Orders...".to_string());
+                        self.set_phase(OrderPhase::OrderInspectYourOrders, now_ms, 260, "Checking Your Orders...".to_string());
                         return AutoOrderAction::Idle;
                     }
                     if let Some(yo_slot) = find_your_orders_button(container_slots) {
                         self.prev_fp = fp;
-                        self.set_phase(OrderPhase::OrderWaitYourOrders, now_ms, 300, "Entering Your Orders...".to_string());
-                        return AutoOrderAction::ClickContainer(yo_slot as u8);
+                        self.set_phase(OrderPhase::OrderWaitYourOrders, now_ms, 320, "Entering Your Orders...".to_string());
+                        return AutoOrderAction::ClickGuiButton(yo_slot as u8);
                     }
-                    // Different container -> close and send /order
                     self.next_act_ms = now_ms + 300;
                     return AutoOrderAction::CloseContainer;
                 }
@@ -667,20 +678,19 @@ impl AutoOrderEngine {
             }
 
             OrderPhase::OrderWaitYourOrders => {
-                if container_open && !container_slots.is_empty() {
+                if cont_ready {
                     if find_new_order_button(container_slots).is_some()
                         || (self.prev_fp != fp && find_your_orders_button(container_slots).is_none())
                     {
                         self.set_phase(OrderPhase::OrderInspectYourOrders, now_ms, 300, "Inspecting Your Orders...".to_string());
                         return AutoOrderAction::Idle;
                     }
-                    // Opened `/order` main screen -> click Your Orders button now!
                     if let Some(yo_slot) = find_your_orders_button(container_slots) {
-                        if elapsed > 350 {
+                        if elapsed > 380 {
                             self.prev_fp = fp;
                             self.phase_since_ms = now_ms;
-                            self.next_act_ms = now_ms + 320;
-                            return AutoOrderAction::ClickContainer(yo_slot as u8);
+                            self.next_act_ms = now_ms + 340;
+                            return AutoOrderAction::ClickGuiButton(yo_slot as u8);
                         }
                     }
                 }
@@ -695,7 +705,9 @@ impl AutoOrderEngine {
                     self.finish_now(false, "Your Orders closed unexpectedly", now_ms);
                     return AutoOrderAction::Idle;
                 }
-                // 1) Check if an active order for this item ALREADY exists!
+                if !cont_ready {
+                    return AutoOrderAction::Idle;
+                }
                 if let Some((slot_idx, del_opt)) = find_existing_order_slot(container_slots, &cfg.item_id) {
                     if let Some((del, tot)) = del_opt {
                         self.delivered_count = del;
@@ -708,10 +720,9 @@ impl AutoOrderEngine {
                             self.prev_fp = fp;
                             self.detail_retries = 0;
                             self.set_phase(OrderPhase::CollectWaitOrderDetail, now_ms, 380, format!("Opening {} order detail...", cfg.item_id));
-                            return AutoOrderAction::ClickContainer(slot_idx as u8);
+                            return AutoOrderAction::ClickGuiButton(slot_idx as u8);
                         }
                     }
-                    // Active order exists with 0 delivered -> close GUI & wait for delivery!
                     self.pending_log = Some(format!("Existing {} order active — waiting for delivery...", cfg.item_id));
                     self.last_recheck_ms = now_ms;
                     self.set_phase(
@@ -723,7 +734,6 @@ impl AutoOrderEngine {
                     return AutoOrderAction::CloseContainer;
                 }
 
-                // 2) No existing order -> compute affordable quantity & click New Order!
                 let amount = calculate_order_amount(
                     self.last_balance,
                     self.active_order_price,
@@ -754,7 +764,7 @@ impl AutoOrderEngine {
                         320,
                         format!("Creating order: {}x {} @ ${}...", amount, cfg.item_id, self.active_order_price),
                     );
-                    return AutoOrderAction::ClickContainer(new_btn as u8);
+                    return AutoOrderAction::ClickGuiButton(new_btn as u8);
                 }
 
                 self.finish_now(false, "No empty New Order slot available in Your Orders", now_ms);
@@ -768,11 +778,11 @@ impl AutoOrderEngine {
                     }
                     return AutoOrderAction::Idle;
                 }
-                if fp != self.prev_fp || elapsed > 1200 {
+                if cont_ready && (fp != self.prev_fp || elapsed > 1200) {
                     if let Some(item_btn) = find_new_order_item_btn(container_slots) {
                         self.prev_fp = fp;
-                        self.set_phase(OrderPhase::OrderWaitItemSelectScreen, now_ms, 300, "Selecting order item...".to_string());
-                        return AutoOrderAction::ClickContainer(item_btn as u8);
+                        self.set_phase(OrderPhase::OrderWaitItemSelectScreen, now_ms, 320, "Selecting order item...".to_string());
+                        return AutoOrderAction::ClickGuiButton(item_btn as u8);
                     }
                 }
                 if elapsed > 8_000 {
@@ -788,16 +798,15 @@ impl AutoOrderEngine {
                     }
                     return AutoOrderAction::Idle;
                 }
-                if fp != self.prev_fp || elapsed > 1200 {
-                    // Sometimes target item is already visible on page 1!
+                if cont_ready && (fp != self.prev_fp || elapsed > 1200) {
                     if let Some(direct) = find_search_result_slot(container_slots, &cfg.item_id) {
                         self.prev_fp = fp;
                         self.set_phase(OrderPhase::OrderWaitAfterPickItem, now_ms, 320, format!("Picked {}...", cfg.item_id));
-                        return AutoOrderAction::ClickContainer(direct as u8);
+                        return AutoOrderAction::ClickGuiButton(direct as u8);
                     }
                     if let Some(search_btn) = find_search_button(container_slots) {
-                        self.set_phase(OrderPhase::OrderWaitSearchSign, now_ms, 260, format!("Searching '{}'...", cfg.sign_search_query));
-                        return AutoOrderAction::ClickContainer(search_btn as u8);
+                        self.set_phase(OrderPhase::OrderWaitSearchSign, now_ms, 280, format!("Searching '{}'...", cfg.sign_search_query));
+                        return AutoOrderAction::ClickGuiButton(search_btn as u8);
                     }
                 }
                 if elapsed > 8_000 {
@@ -807,119 +816,120 @@ impl AutoOrderEngine {
             }
 
             OrderPhase::OrderWaitSearchSign => {
-                if sign_open {
+                // Wait for BLOCK_ENTITY_DATA sign text (or opened_at fallback from bot.rs) so server-targeted line (e.g. Line 4) is known!
+                if sign_open && sign_has_text {
                     self.prev_fp = fp;
-                    self.set_phase(OrderPhase::OrderWaitSearchResults, now_ms, 360, format!("Submitting search '{}'...", cfg.sign_search_query));
+                    self.set_phase(OrderPhase::OrderWaitSearchResults, now_ms, 380, format!("Submitting search '{}'...", cfg.sign_search_query));
                     return AutoOrderAction::SubmitSign(cfg.sign_search_query.clone());
                 }
-                if elapsed > 8_000 {
+                if elapsed > 8_500 {
                     self.finish_now(false, "Search Sign Editor did not open", now_ms);
                 }
                 AutoOrderAction::Idle
             }
 
             OrderPhase::OrderWaitSearchResults => {
-                if container_open && !container_slots.is_empty() && elapsed > 260 {
+                if cont_ready && elapsed > 280 {
                     if let Some(choice) = find_search_result_slot(container_slots, &cfg.item_id) {
                         self.prev_fp = fp;
-                        self.set_phase(OrderPhase::OrderWaitAfterPickItem, now_ms, 320, format!("Selected {}...", cfg.item_id));
-                        return AutoOrderAction::ClickContainer(choice as u8);
+                        self.set_phase(OrderPhase::OrderWaitAfterPickItem, now_ms, 340, format!("Selected {}...", cfg.item_id));
+                        return AutoOrderAction::ClickGuiButton(choice as u8);
                     }
-                    if elapsed > 4_000 {
+                    if elapsed > 4_500 {
                         self.finish_now(false, format!("Item '{}' not found in /order search results", cfg.item_id), now_ms);
                         return AutoOrderAction::Idle;
                     }
                 }
-                if elapsed > 9_000 {
+                if elapsed > 9_500 {
                     self.finish_now(false, "Order search results did not open", now_ms);
                 }
                 AutoOrderAction::Idle
             }
 
             OrderPhase::OrderWaitAfterPickItem => {
-                if container_open && (fp != self.prev_fp || elapsed > 1200) {
+                if cont_ready && (fp != self.prev_fp || elapsed > 1200) {
                     if let Some(amt_btn) = find_amount_button(container_slots) {
                         self.set_phase(
                             OrderPhase::OrderWaitAmountSign,
                             now_ms,
-                            260,
+                            280,
                             format!("Setting amount {}...", self.cur_order_amount),
                         );
-                        return AutoOrderAction::ClickContainer(amt_btn as u8);
+                        return AutoOrderAction::ClickGuiButton(amt_btn as u8);
                     }
                 }
-                if elapsed > 8_000 {
+                if elapsed > 8_500 {
                     self.finish_now(false, "Amount button not found on New Order screen", now_ms);
                 }
                 AutoOrderAction::Idle
             }
 
             OrderPhase::OrderWaitAmountSign => {
-                if sign_open {
+                if sign_open && sign_has_text {
                     let s = self.cur_order_amount.to_string();
                     self.prev_fp = fp;
-                    self.set_phase(OrderPhase::OrderWaitAfterAmount, now_ms, 350, format!("Submitted amount {}...", s));
+                    self.set_phase(OrderPhase::OrderWaitAfterAmount, now_ms, 380, format!("Submitted amount {}...", s));
                     return AutoOrderAction::SubmitSign(s);
                 }
-                if elapsed > 8_000 {
+                if elapsed > 8_500 {
                     self.finish_now(false, "Amount Sign Editor did not open", now_ms);
                 }
                 AutoOrderAction::Idle
             }
 
             OrderPhase::OrderWaitAfterAmount => {
-                if container_open && !container_slots.is_empty() && elapsed > 260 {
+                if cont_ready && elapsed > 280 {
                     if self.order_confirm_attempt == 0 {
                         if let Some(price_btn) = find_price_button(container_slots) {
                             self.set_phase(
                                 OrderPhase::OrderWaitPriceSign,
                                 now_ms,
-                                260,
+                                280,
                                 format!("Setting price ${}...", self.active_order_price),
                             );
-                            return AutoOrderAction::ClickContainer(price_btn as u8);
+                            return AutoOrderAction::ClickGuiButton(price_btn as u8);
                         }
                     } else if let Some(conf_btn) = find_order_confirm_button(container_slots) {
                         self.chat_order_confirmed = false;
                         self.chat_no_money = false;
-                        self.set_phase(OrderPhase::OrderWaitConfirmResult, now_ms, 350, "Confirming adjusted order...".to_string());
-                        return AutoOrderAction::ClickContainer(conf_btn as u8);
+                        self.set_phase(OrderPhase::OrderWaitConfirmResult, now_ms, 360, "Confirming adjusted order...".to_string());
+                        return AutoOrderAction::ClickGuiButton(conf_btn as u8);
                     }
                 }
-                if elapsed > 9_000 {
+                if elapsed > 9_500 {
                     self.finish_now(false, "Container did not return after Amount sign", now_ms);
                 }
                 AutoOrderAction::Idle
             }
 
             OrderPhase::OrderWaitPriceSign => {
-                if sign_open {
+                if sign_open && sign_has_text {
                     let s = self.active_order_price.to_string();
                     self.prev_fp = fp;
-                    self.set_phase(OrderPhase::OrderWaitAfterPrice, now_ms, 350, format!("Submitted price ${}...", s));
+                    self.set_phase(OrderPhase::OrderWaitAfterPrice, now_ms, 380, format!("Submitted price ${}...", s));
                     return AutoOrderAction::SubmitSign(s);
                 }
-                if elapsed > 8_000 {
+                if elapsed > 8_500 {
                     self.finish_now(false, "Price Sign Editor did not open", now_ms);
                 }
                 AutoOrderAction::Idle
             }
 
             OrderPhase::OrderWaitAfterPrice => {
-                if container_open && !container_slots.is_empty() && elapsed > 280 {
+                if cont_ready && elapsed > 280 {
                     if let Some(conf_btn) = find_order_confirm_button(container_slots) {
                         self.chat_order_confirmed = false;
                         self.chat_no_money = false;
                         self.set_phase(
                             OrderPhase::OrderWaitConfirmResult,
                             now_ms,
-                            350,
+                            360,
                             format!("Confirming order {}x {} @ ${}...", self.cur_order_amount, cfg.item_id, self.active_order_price),
                         );
-                        return AutoOrderAction::ClickContainer(conf_btn as u8);
+                        return AutoOrderAction::ClickGuiButton(conf_btn as u8);
                     }
                 }
-                if elapsed > 9_000 {
+                if elapsed > 9_500 {
                     self.finish_now(false, "Confirm button not found after Price sign", now_ms);
                 }
                 AutoOrderAction::Idle
@@ -1019,15 +1029,15 @@ impl AutoOrderEngine {
             }
 
             OrderPhase::CollectWaitOrderOpen => {
-                if container_open && !container_slots.is_empty() {
+                if cont_ready {
                     if find_new_order_button(container_slots).is_some() {
                         self.set_phase(OrderPhase::CollectClickOrderSlot, now_ms, 350, "Finding active order...".to_string());
                         return AutoOrderAction::Idle;
                     }
                     if let Some(yo) = find_your_orders_button(container_slots) {
                         self.prev_fp = fp;
-                        self.set_phase(OrderPhase::CollectWaitYourOrders, now_ms, 320, "Opening Your Orders...".to_string());
-                        return AutoOrderAction::ClickContainer(yo as u8);
+                        self.set_phase(OrderPhase::CollectWaitYourOrders, now_ms, 340, "Opening Your Orders...".to_string());
+                        return AutoOrderAction::ClickGuiButton(yo as u8);
                     }
                 }
                 if elapsed > 9_000 {
@@ -1037,7 +1047,7 @@ impl AutoOrderEngine {
             }
 
             OrderPhase::CollectWaitYourOrders => {
-                if container_open && (fp != self.prev_fp || elapsed > 1200) {
+                if cont_ready && (fp != self.prev_fp || elapsed > 1200) {
                     self.set_phase(OrderPhase::CollectClickOrderSlot, now_ms, 420, "Opening order detail...".to_string());
                     return AutoOrderAction::Idle;
                 }
@@ -1052,12 +1062,14 @@ impl AutoOrderEngine {
                     self.set_phase(OrderPhase::OrderWaitingDelivery, now_ms, 2000, "Waiting delivery...".to_string());
                     return AutoOrderAction::Idle;
                 }
+                if !cont_ready {
+                    return AutoOrderAction::Idle;
+                }
                 if let Some((slot_idx, del_opt)) = find_existing_order_slot(container_slots, &cfg.item_id) {
                     if let Some((del, tot)) = del_opt {
                         self.delivered_count = del;
                         self.ordered_amount = tot;
                         if del == 0 {
-                            // Still 0 delivered -> close and keep waiting cleanly!
                             self.last_recheck_ms = now_ms;
                             self.set_phase(
                                 OrderPhase::OrderWaitingDelivery,
@@ -1070,14 +1082,12 @@ impl AutoOrderEngine {
                     }
                     self.prev_fp = fp;
                     self.detail_retries = 0;
-                    self.set_phase(OrderPhase::CollectWaitOrderDetail, now_ms, 360, format!("Opening {} collect menu...", cfg.item_id));
-                    return AutoOrderAction::ClickContainer(slot_idx as u8);
+                    self.set_phase(OrderPhase::CollectWaitOrderDetail, now_ms, 380, format!("Opening {} collect menu...", cfg.item_id));
+                    return AutoOrderAction::ClickGuiButton(slot_idx as u8);
                 }
-                // Order no longer listed in Your Orders -> finished or cancelled
                 if self.acquired_total > 0 {
                     self.finish_now(true, format!("Collected {} {}", self.acquired_total, cfg.item_id), now_ms);
                 } else {
-                    // Re-check / place new order
                     self.set_phase(OrderPhase::OrderCheckBal, now_ms, 400, "Order gone — rechecking...".to_string());
                 }
                 AutoOrderAction::Idle
@@ -1088,21 +1098,21 @@ impl AutoOrderEngine {
                     self.set_phase(OrderPhase::OrderWaitingDelivery, now_ms, 1500, "Order detail closed, retrying...".to_string());
                     return AutoOrderAction::Idle;
                 }
-                if fp != self.prev_fp {
+                if cont_ready && fp != self.prev_fp {
                     if let Some(collect_btn) = find_collect_button(container_slots) {
                         self.prev_fp = fp;
                         self.before_item_count = inv.target_count;
                         self.collect_steps = 0;
-                        self.set_phase(OrderPhase::CollectWaitStorageOpen, now_ms, 320, format!("Collecting {}...", cfg.item_id));
-                        return AutoOrderAction::ClickContainer(collect_btn as u8);
+                        self.set_phase(OrderPhase::CollectWaitStorageOpen, now_ms, 340, format!("Collecting {}...", cfg.item_id));
+                        return AutoOrderAction::ClickGuiButton(collect_btn as u8);
                     }
                 }
                 if elapsed > 2_500 && self.detail_retries < 2 {
                     self.detail_retries += 1;
                     if let Some((slot_idx, _)) = find_existing_order_slot(container_slots, &cfg.item_id) {
                         self.phase_since_ms = now_ms;
-                        self.next_act_ms = now_ms + 360;
-                        return AutoOrderAction::ClickContainer(slot_idx as u8);
+                        self.next_act_ms = now_ms + 380;
+                        return AutoOrderAction::ClickGuiButton(slot_idx as u8);
                     }
                 }
                 if elapsed > 7_000 {
@@ -1112,7 +1122,7 @@ impl AutoOrderEngine {
             }
 
             OrderPhase::CollectWaitStorageOpen => {
-                if container_open && (fp != self.prev_fp || elapsed > 1200) {
+                if cont_ready && (fp != self.prev_fp || elapsed > 1200) {
                     self.set_phase(OrderPhase::CollectTakeItems, now_ms, 260, format!("Taking {} into inventory...", cfg.item_id));
                     return AutoOrderAction::Idle;
                 }
@@ -1161,7 +1171,7 @@ impl AutoOrderEngine {
                 {
                     self.collect_steps += 1;
                     self.next_act_ms = now_ms + 240;
-                    return AutoOrderAction::ClickContainer(s.slot as u8);
+                    return AutoOrderAction::TakeStorageItem(s.slot as u8);
                 }
 
                 // No more matching items in storage right now
@@ -1658,5 +1668,55 @@ mod tests {
         assert_eq!(best.len(), 2);
         assert_eq!(best[0].slot, 1);
         assert_eq!(best[0].count, 64);
+    }
+
+    #[test]
+    fn autoorder_waits_for_container_sync_and_sign_text_and_clicks_gui_via_cursor() {
+        let mut eng = AutoOrderEngine::new();
+        let job = OrderJobConfig {
+            item_id: "bucket".into(),
+            market_query: "buckets".into(),
+            sign_search_query: "bucket".into(),
+            desired_amount: 16,
+            min_order_amount: 1,
+            max_order_amount: 64,
+            markup_pct: 5.0,
+            price_offset: 0,
+            max_price_per_item: 5000,
+            fallback_unit_price: 2000,
+            reserve_balance: 0,
+            collect_half_inventory: false,
+            max_ah_listing_price: 0,
+            preferred_ah_stack: 16,
+            try_ah_first: false,
+            ah_only: false,
+        };
+        eng.start_job(OrderOwner::AutoLavaBucket, job, 1000, 0);
+        // Advance straight into OrderWaitSearchSign to test sign_has_text gating
+        eng.phase = OrderPhase::OrderWaitSearchSign;
+        eng.phase_since_ms = 2000;
+        eng.next_act_ms = 2000;
+        let inv = AutoOrderInvSummary { target_count: 0, target_slots: 0, free_slots: 10, reserve_extra_slots: 0 };
+
+        // Sign opened BEFORE BLOCK_ENTITY_DATA arrived (sign_has_text = false) -> MUST wait (Idle)!
+        let act1 = eng.tick(2100, false, false, &[], true, false, &inv, true);
+        assert!(matches!(act1, AutoOrderAction::Idle), "must wait for sign text before submitting");
+
+        // Once BLOCK_ENTITY_DATA populates sign text (sign_has_text = true) -> submits immediately!
+        let act2 = eng.tick(2150, false, false, &[], true, true, &inv, true);
+        assert!(matches!(act2, AutoOrderAction::SubmitSign(ref s) if s == "bucket"));
+
+        // GUI menu clicks wait for container_synced == true and emit ClickGuiButton (cursor=59)!
+        eng.phase = OrderPhase::OrderWaitAfterPickItem;
+        eng.phase_since_ms = 3000;
+        eng.next_act_ms = 3000;
+        eng.prev_fp.clear();
+        let slots = vec![GuiSlotView {
+            slot: 13, empty: false, name: "paper".into(), display_name: "§eAmount".into(), count: 1, lore: vec![],
+        }];
+        let unsynced = eng.tick(3100, true, false, &slots, false, false, &inv, true);
+        assert!(matches!(unsynced, AutoOrderAction::Idle), "must not click unsynced container");
+        let synced = eng.tick(3150, true, true, &slots, false, false, &inv, true);
+        assert!(matches!(synced, AutoOrderAction::ClickGuiButton(13)), "GUI buttons must use ClickGuiButton");
     }
 }

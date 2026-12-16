@@ -76,7 +76,7 @@ fn default_combat_reach() -> f32 { 3.0 }
 fn default_block_reach() -> f32 { 4.35 }
 fn default_silence_sec() -> i32 { 22 }
 fn default_transport() -> String { "auto".into() }
-fn default_easyplace_mode() -> String { "verified".into() }
+fn default_easyplace_mode() -> String { "autorotate_verified".into() }
 fn default_autosell_mode() -> String { "container".into() }
 fn default_friends() -> Vec<String> {
     vec!["Isan1".into(), "Isan3".into(), "Sannbets".into()]
