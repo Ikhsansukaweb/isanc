@@ -339,6 +339,21 @@ pub struct BotState {
     pub autobuild_order_retry_ms: i64,
     pub autobuild_pick_wait_until_ms: i64,
     pub deferred_swap_back: Option<(u8, i64)>,
+    pub last_place_verify: Option<PlaceVerifyTrack>,
+    pub runtime_log_path: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PlaceVerifyTrack {
+    pub target_pos: [i32; 3],
+    pub ref_pos: [i32; 3],
+    pub face: u8,
+    pub item_name: String,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub reach: f64,
+    pub sent_at_ms: i64,
+    pub from_autobuild: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -508,6 +523,8 @@ impl BotState {
             autobuild_order_retry_ms: 0,
             autobuild_pick_wait_until_ms: 0,
             deferred_swap_back: None,
+            last_place_verify: None,
+            runtime_log_path: None,
         }
     }
 
@@ -526,6 +543,7 @@ impl BotState {
         self.pending_abort_break = None;
         self.pending_place = None;
         self.deferred_swap_back = None;
+        self.last_place_verify = None;
         self.autobuild_pick_wait_until_ms = 0;
         self.pending_scoop = None;
         self.pending_stack_req = None;
@@ -594,6 +612,22 @@ impl BotState {
         });
         while self.packet_logs.len() > 120 {
             self.packet_logs.pop_front();
+        }
+    }
+
+    pub fn log_runtime(&self, tag: &str, msg: &str) {
+        let Some(ref path) = self.runtime_log_path else {
+            return;
+        };
+        if let Ok(meta) = std::fs::metadata(path) {
+            if meta.len() > 1_048_576 {
+                let _ = std::fs::write(path, "");
+            }
+        }
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            use std::io::Write;
+            let ts = Utc::now().format("%H:%M:%S%.3f");
+            let _ = writeln!(f, "[{}] [{}] [{}] {}", ts, self.config.username, tag, msg);
         }
     }
 
@@ -792,6 +826,12 @@ impl BotInstance {
             (ac.default_sprint, ac.auto_sell_mode_default.clone(), ac.easyplace_mode.clone())
         };
         let mut init_st = BotState::new(id.clone(), cfg, proxy_label);
+        init_st.runtime_log_path = Some(
+            auth_cache_dir
+                .parent()
+                .unwrap_or(&auth_cache_dir)
+                .join("isanc_runtime.log"),
+        );
         init_st.sprint_enabled = default_sprint;
         if !default_sell_mode.is_empty() {
             init_st.auto_sell_mode = default_sell_mode;
@@ -1724,6 +1764,19 @@ async fn run_single_session(
                                 if layer == 0 {
                                     let mut st = state.lock().unwrap();
                                     st.world.set_block(x, y, z, rid);
+                                    if let Some(ref pv) = st.last_place_verify {
+                                        if pv.target_pos == [x, y, z] && st.world.is_solid(x, y, z) {
+                                            let elapsed = Utc::now().timestamp_millis() - pv.sent_at_ms;
+                                            let bnm = st.world.get_block_name(x, y, z).to_string();
+                                            let msg = format!(
+                                                "OK '{}' at ({},{},{}) in {}ms",
+                                                bnm, x, y, z, elapsed
+                                            );
+                                            st.push_packet("in", "place_ok", &msg);
+                                            st.log_runtime("PLACE_OK", &msg);
+                                            st.last_place_verify = None;
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1733,6 +1786,19 @@ async fn run_single_session(
                                     let mut st = state.lock().unwrap();
                                     for (pos, rid) in changes {
                                         st.world.set_block(pos[0], pos[1], pos[2], rid);
+                                        if let Some(ref pv) = st.last_place_verify {
+                                            if pv.target_pos == pos && st.world.is_solid(pos[0], pos[1], pos[2]) {
+                                                let elapsed = Utc::now().timestamp_millis() - pv.sent_at_ms;
+                                                let bnm = st.world.get_block_name(pos[0], pos[1], pos[2]).to_string();
+                                                let msg = format!(
+                                                    "OK '{}' at ({},{},{}) in {}ms",
+                                                    bnm, pos[0], pos[1], pos[2], elapsed
+                                                );
+                                                st.push_packet("in", "place_ok", &msg);
+                                                st.log_runtime("PLACE_OK", &msg);
+                                                st.last_place_verify = None;
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -2524,16 +2590,23 @@ async fn run_single_session(
                         }
                     }
                     BotCmd::Place => {
+                        let reach_cfg = store.read().unwrap().app_config.block_reach.clamp(2.5, 4.5) as f64;
                         let mut st = state.lock().unwrap();
                         let sl = st.selected_hotbar_slot.min(8);
                         if st.inventory.get(sl as usize).map(|s| s.empty).unwrap_or(true) {
                             st.push_chat(true, "Place", "Cannot place: active hotbar slot is empty.", vec![]);
-                        } else if let Some((ref_pos, face, is_fallback)) = find_place_target_in_front(&st) {
+                            st.log_runtime("PLACE_SKIP", "manual place skipped: active hotbar slot is empty");
+                        } else if let Some((ref_pos, face, is_fallback)) = find_place_target_in_front(&st, reach_cfg) {
                             let now_ms = Utc::now().timestamp_millis();
                             let restore = if is_fallback { Some((st.yaw, st.pitch)) } else { None };
-                            queue_place_block_ext(&mut st, ref_pos, face, sl, now_ms, restore);
+                            queue_place_block_ext(&mut st, ref_pos, face, sl, now_ms, restore, reach_cfg);
                         } else {
-                            st.push_chat(true, "Place", "No solid target block within reach in front.", vec![]);
+                            let msg = format!(
+                                "No visible solid block within {:.2}m in front (pos={:.1},{:.1},{:.1} yaw={:.1} pitch={:.1}).",
+                                reach_cfg, st.pos_x, st.pos_y, st.pos_z, st.yaw, st.pitch
+                            );
+                            st.push_chat(true, "Place", &msg, vec![]);
+                            st.log_runtime("PLACE_SKIP", &msg);
                         }
                     }
                     BotCmd::Interact => {
@@ -2699,7 +2772,7 @@ async fn run_single_session(
                                     } else {
                                         st.manual_move = None;
                                     }
-                                } else if st.goto_target.is_some() {
+                                } else if st.goto_target.is_some() && st.pending_place.is_none() {
                                     // Waypoint lookahead: smoothly flow past intermediate corners without backtracking
                                     if st.path.len() >= 2 {
                                         let cur = st.path[0];
@@ -3245,9 +3318,39 @@ async fn run_single_session(
                             }
                         }
 
+                        // Check timeout/rejection of previous block placement against live WorldTracker
+                        if let Some(pv) = st.last_place_verify.clone() {
+                            if st.world.is_solid(pv.target_pos[0], pv.target_pos[1], pv.target_pos[2]) {
+                                let bnm = st.world.get_block_name(pv.target_pos[0], pv.target_pos[1], pv.target_pos[2]).to_string();
+                                let msg = format!(
+                                    "OK '{}' at ({},{},{}) in {}ms",
+                                    bnm, pv.target_pos[0], pv.target_pos[1], pv.target_pos[2],
+                                    now_ms - pv.sent_at_ms
+                                );
+                                st.push_packet("in", "place_ok", &msg);
+                                st.log_runtime("PLACE_OK", &msg);
+                                st.last_place_verify = None;
+                            } else if now_ms - pv.sent_at_ms >= 1400 {
+                                let cur_nm = st.world.get_block_name(pv.target_pos[0], pv.target_pos[1], pv.target_pos[2]).to_string();
+                                let msg = format!(
+                                    "Server rejected/timeout '{}' @ ({},{},{}) ref=({},{},{}) f={} yaw={:.1} pitch={:.1} reach={:.2}m (now='{}')",
+                                    pv.item_name,
+                                    pv.target_pos[0], pv.target_pos[1], pv.target_pos[2],
+                                    pv.ref_pos[0], pv.ref_pos[1], pv.ref_pos[2],
+                                    pv.face, pv.yaw, pv.pitch, pv.reach, cur_nm
+                                );
+                                st.push_packet("in", "place_fail", &msg);
+                                st.log_runtime("PLACE_FAIL", &msg);
+                                if !pv.from_autobuild {
+                                    st.push_chat(true, "Place", &msg, vec![]);
+                                }
+                                st.last_place_verify = None;
+                            }
+                        }
+
                         // Execute 2-stage SeaTech AutoRotate (Verified) PendingPlace!
-                        // Stage 0 (Tick N): wait smooth rotation lock + hold fake-sneak + equip/slotFlip hotbar.
-                        // Stage 1 (Tick N+1): transmit USE_ITEM + swing with server-synced rotation & slot,
+                        // Stage 0 (Tick N): wait smooth rotation lock + hold fake-sneak + sync hotbar via MOB_EQUIPMENT.
+                        // Stage 1 (Tick N+1): keep exact aim locked, transmit USE_ITEM + swing, log full telemetry,
                         //                     then defer HotbarSwapBack by 220ms (never same batch as USE_ITEM!).
                         let mut post_pai_packets: Vec<Vec<u8>> = Vec::new();
                         let mut post_restore_rot: Option<(f32, f32)> = None;
@@ -3268,36 +3371,41 @@ async fn run_single_session(
                                 if now_ms < pp.ready_at_ms || !rot_settled {
                                     st.pending_place = Some(pp);
                                 } else {
-                                    if dy <= rot_margin && dp <= rot_margin {
-                                        st.yaw = quantize_gcd_rot(normalize_yaw(pp.aim_yaw));
-                                        st.pitch = quantize_gcd_rot(pp.aim_pitch.clamp(-89.5, 89.5)).clamp(-89.5, 89.5);
-                                        st.desired_yaw = None;
-                                        st.desired_pitch = None;
-                                    }
+                                    st.yaw = quantize_gcd_rot(normalize_yaw(pp.aim_yaw));
+                                    st.pitch = quantize_gcd_rot(pp.aim_pitch.clamp(-89.5, 89.5)).clamp(-89.5, 89.5);
+                                    st.desired_yaw = None;
+                                    st.desired_pitch = None;
                                     let sl = pp.hotbar_slot.min(8);
-                                    if pp.refresh_slot {
-                                        force_refresh_hotbar(&mut st, sl, &mut post_pai_packets);
-                                    } else {
-                                        sync_hotbar_if_changed(&mut st, sl, &mut post_pai_packets);
-                                    }
+                                    sync_hotbar_if_changed(&mut st, sl, &mut post_pai_packets);
                                     pp.stage = 1;
                                     pp.ready_at_ms = now_ms + 50;
                                     st.pending_place = Some(pp);
                                 }
                             } else if now_ms < pp.ready_at_ms {
+                                st.yaw = quantize_gcd_rot(normalize_yaw(pp.aim_yaw));
+                                st.pitch = quantize_gcd_rot(pp.aim_pitch.clamp(-89.5, 89.5)).clamp(-89.5, 89.5);
                                 st.pending_place = Some(pp);
                             } else {
+                                st.yaw = quantize_gcd_rot(normalize_yaw(pp.aim_yaw));
+                                st.pitch = quantize_gcd_rot(pp.aim_pitch.clamp(-89.5, 89.5)).clamp(-89.5, 89.5);
                                 let dst = offset_by_face(pp.ref_pos, pp.face);
-                                let can_place = st.world.is_solid(pp.ref_pos[0], pp.ref_pos[1], pp.ref_pos[2])
-                                    && !st.world.is_solid(dst[0], dst[1], dst[2])
-                                    && !overlaps_bot_body(&st, dst[0], dst[1], dst[2]);
+                                let ref_ok = st.world.is_solid(pp.ref_pos[0], pp.ref_pos[1], pp.ref_pos[2]);
+                                let dst_free = !st.world.is_solid(dst[0], dst[1], dst[2]);
+                                let no_body = !overlaps_bot_body(&st, dst[0], dst[1], dst[2]);
                                 let sl = pp.hotbar_slot.min(8);
                                 sync_hotbar_if_changed(&mut st, sl, &mut post_pai_packets);
+                                let held_name = st.inventory.get(sl as usize).map(|s| s.name.clone()).unwrap_or_default();
                                 let (hsl, item) = held_item_v4(&st);
-                                if can_place && item.network_id != 0 {
+                                let item_nid = item.network_id;
+                                let item_brid = item.block_runtime_id;
+                                if ref_ok && dst_free && no_body && item_nid != 0 {
                                     let rid = st.runtime_entity_id;
                                     let ppos = [st.pos_x as f32, st.pos_y as f32, st.pos_z as f32];
                                     let ref_rid = st.world.get_runtime_id(pp.ref_pos[0], pp.ref_pos[1], pp.ref_pos[2]).unwrap_or(0);
+                                    let cx = pp.ref_pos[0] as f64 + pp.click_pos[0] as f64;
+                                    let cy = pp.ref_pos[1] as f64 + pp.click_pos[1] as f64;
+                                    let cz = pp.ref_pos[2] as f64 + pp.click_pos[2] as f64;
+                                    let reach = ((cx - st.pos_x).powi(2) + (cy - st.pos_y).powi(2) + (cz - st.pos_z).powi(2)).sqrt();
                                     post_pai_packets.push(packets::encode_inventory_transaction_use_item(
                                         0, // click_block
                                         pp.ref_pos,
@@ -3312,14 +3420,57 @@ async fn run_single_session(
                                         post_pai_packets.push(packets::encode_animate_swing(rid));
                                     }
                                     st.last_block_action_ms = now_ms;
+                                    let log_msg = format!(
+                                        "SEND '{}' (sl={} nid={} brid={}) dst=({},{},{}) ref=({},{},{}) f={} click=({:.2},{:.2},{:.2}) yaw={:.1} pitch={:.1} reach={:.2}m sneak={} refRid={}",
+                                        held_name, hsl, item_nid, item_brid,
+                                        dst[0], dst[1], dst[2],
+                                        pp.ref_pos[0], pp.ref_pos[1], pp.ref_pos[2],
+                                        pp.face, pp.click_pos[0], pp.click_pos[1], pp.click_pos[2],
+                                        st.yaw, st.pitch, reach, place_fake_sneak, ref_rid
+                                    );
+                                    st.push_packet("out", "place_block", &log_msg);
+                                    st.log_runtime("PLACE_SEND", &log_msg);
+                                    st.last_place_verify = Some(PlaceVerifyTrack {
+                                        target_pos: dst,
+                                        ref_pos: pp.ref_pos,
+                                        face: pp.face,
+                                        item_name: held_name,
+                                        yaw: st.yaw,
+                                        pitch: st.pitch,
+                                        reach,
+                                        sent_at_ms: now_ms,
+                                        from_autobuild: pp.from_autobuild,
+                                    });
                                     if pp.from_autobuild {
                                         st.schematic.mark_place_sent(now_ms);
                                     }
                                     if let Some(ret_slot) = pp.swap_back_slot {
                                         st.deferred_swap_back = Some((ret_slot.min(8), now_ms + 220));
                                     }
-                                } else if pp.from_autobuild {
-                                    st.schematic.cancel_pending_verify();
+                                } else {
+                                    let reason = if !ref_ok {
+                                        "ref_not_solid"
+                                    } else if !dst_free {
+                                        "dst_already_solid"
+                                    } else if !no_body {
+                                        "overlaps_bot_body"
+                                    } else {
+                                        "empty_held_item"
+                                    };
+                                    let skip_msg = format!(
+                                        "ABORT ({}) dst=({},{},{}) ref=({},{},{}) f={} sl={} item='{}' nid={}",
+                                        reason, dst[0], dst[1], dst[2],
+                                        pp.ref_pos[0], pp.ref_pos[1], pp.ref_pos[2],
+                                        pp.face, sl, held_name, item_nid
+                                    );
+                                    st.push_packet("out", "place_skip", &skip_msg);
+                                    st.log_runtime("PLACE_SKIP", &skip_msg);
+                                    if !pp.from_autobuild {
+                                        st.push_chat(true, "Place", &format!("Place aborted: {}", reason), vec![]);
+                                    }
+                                    if pp.from_autobuild {
+                                        st.schematic.cancel_pending_verify();
+                                    }
                                 }
                                 post_restore_rot = pp.restore_rot;
                             }
@@ -4080,9 +4231,12 @@ async fn run_single_session(
                                 let by = st.pos_y;
                                 let bz = st.pos_z;
                                 let team_ref = team.as_ref();
+                                let eff_reach = (st.schematic.easyplace.max_reach as f64)
+                                    .min(block_reach_cfg)
+                                    .clamp(2.5, 4.45);
                                 let act = {
                                     let BotState { ref mut schematic, ref world, .. } = *st;
-                                    schematic.tick(now_ms, &bot_id_local, world, bx, by, bz, &available, Some(team_ref))
+                                    schematic.tick(now_ms, &bot_id_local, world, bx, by, bz, eff_reach, &available, Some(team_ref))
                                 };
                                 match act {
                                     AutoBuildAction::WalkTo(tx, ty, tz) => {
@@ -4104,6 +4258,7 @@ async fn run_single_session(
                                                 // SeaTech AutoRotate `pickFromInventory` + `pickDelayTicks`: pull from bag into staging slot & wait!
                                                 let stage_hb = find_staging_hotbar_slot(&st.inventory, ret_slot);
                                                 queue_inv_swap(&mut st, "hotbar_and_inventory", idx as u8, "hotbar_and_inventory", stage_hb, &mut outgoing);
+                                                st.last_sent_hotbar_slot = None;
                                                 st.autobuild_pick_wait_until_ms = now_ms + pick_delay_ms;
                                                 st.schematic.cancel_pending_verify();
                                             } else {
@@ -4119,13 +4274,14 @@ async fn run_single_session(
                                                     if swap_back && idx as u8 != ret_slot { Some(ret_slot) } else { None },
                                                     solved.need_sneak,
                                                     refresh_slot,
-                                                    block_reach_cfg,
+                                                    eff_reach + 0.15,
                                                 );
                                                 if !queued {
                                                     st.schematic.cancel_pending_verify();
                                                 }
                                             }
                                         } else {
+                                            st.log_runtime("AUTOBUILD_SKIP", &format!("no inv item for '{}'", solved.block_name));
                                             st.schematic.cancel_pending_verify();
                                         }
                                     }
@@ -4502,10 +4658,10 @@ async fn run_single_session(
                             {
                                 let sl = st.automation.auto_place.hotbar_slot.clamp(0, 8) as u8;
                                 if !st.inventory[sl as usize].empty {
-                                    if let Some((ref_pos, face, is_fb)) = find_place_target_in_front(&st) {
+                                    if let Some((ref_pos, face, is_fb)) = find_place_target_in_front(&st, block_reach_cfg) {
                                         st.last_auto_place_ms = now_ms;
                                         let restore = if is_fb { Some((st.yaw, st.pitch)) } else { None };
-                                        queue_place_block_ext(&mut st, ref_pos, face, sl, now_ms, restore);
+                                        queue_place_block_ext(&mut st, ref_pos, face, sl, now_ms, restore, block_reach_cfg);
                                     }
                                 }
                             }
@@ -5033,7 +5189,8 @@ fn is_grindable_mob(entity_type: &str) -> bool {
     !IGNORED.iter().any(|&ig| t == ig || t.ends_with(&format!(":{}", ig)))
 }
 
-/// Deduplicated hotbar select + mob_equipment sync (lightweight packet management!).
+/// Deduplicated hotbar select via `mob_equipment` (Bedrock C2S packet 31).
+/// NOTE: Never send serverbound `player_hotbar` (packet 48 is S2C only in Bedrock/GeyserMC!).
 fn sync_hotbar_if_changed(st: &mut BotState, slot: u8, outgoing: &mut Vec<Vec<u8>>) {
     let sl = slot.min(8);
     st.selected_hotbar_slot = sl;
@@ -5043,22 +5200,6 @@ fn sync_hotbar_if_changed(st: &mut BotState, slot: u8, outgoing: &mut Vec<Vec<u8
     }
     st.last_sent_hotbar_slot = Some(sl);
     st.last_sent_held_nid = nid;
-    outgoing.push(packets::encode_player_hotbar(sl as u32));
-    if st.runtime_entity_id != 0 {
-        let (_, item) = held_item_v4(st);
-        outgoing.push(packets::encode_mob_equipment(st.runtime_entity_id, sl, item));
-    }
-}
-
-/// SeaTech AutoRotate `slotFlip` (`refresh-held-slot`): unconditionally sends PLAYER_HOTBAR + MOB_EQUIPMENT
-/// so GeyserMC refreshes the held item state on Tick N before Stage 1 `USE_ITEM` on Tick N+1.
-fn force_refresh_hotbar(st: &mut BotState, slot: u8, outgoing: &mut Vec<Vec<u8>>) {
-    let sl = slot.min(8);
-    st.selected_hotbar_slot = sl;
-    let nid = st.inventory.get(sl as usize).map(|s| if s.empty { 0 } else { s.network_id }).unwrap_or(0);
-    st.last_sent_hotbar_slot = Some(sl);
-    st.last_sent_held_nid = nid;
-    outgoing.push(packets::encode_player_hotbar(sl as u32));
     if st.runtime_entity_id != 0 {
         let (_, item) = held_item_v4(st);
         outgoing.push(packets::encode_mob_equipment(st.runtime_entity_id, sl, item));
@@ -5434,7 +5575,7 @@ fn start_break_task_ext(
 }
 
 fn queue_place_block(st: &mut BotState, ref_pos: [i32; 3], face: u8, hotbar_slot: u8, now_ms: i64) {
-    queue_place_block_ext(st, ref_pos, face, hotbar_slot, now_ms, None);
+    queue_place_block_ext(st, ref_pos, face, hotbar_slot, now_ms, None, 4.45);
 }
 
 fn queue_place_block_ext(
@@ -5444,12 +5585,15 @@ fn queue_place_block_ext(
     hotbar_slot: u8,
     now_ms: i64,
     restore_rot: Option<(f32, f32)>,
+    max_reach: f64,
 ) {
     if face > 5 || !st.world.is_solid(ref_pos[0], ref_pos[1], ref_pos[2]) {
+        st.log_runtime("PLACE_SKIP", &format!("queue_ext: ref ({},{},{}) not solid (f={})", ref_pos[0], ref_pos[1], ref_pos[2], face));
         return;
     }
     let dst = offset_by_face(ref_pos, face);
     if st.world.is_solid(dst[0], dst[1], dst[2]) || overlaps_bot_body(st, dst[0], dst[1], dst[2]) {
+        st.log_runtime("PLACE_SKIP", &format!("queue_ext: dst ({},{},{}) occupied or overlaps bot", dst[0], dst[1], dst[2]));
         return;
     }
     let cpos = face_click_pos(face);
@@ -5457,7 +5601,10 @@ fn queue_place_block_ext(
     let aim_y = ref_pos[1] as f64 + cpos[1] as f64;
     let aim_z = ref_pos[2] as f64 + cpos[2] as f64;
     let reach = ((aim_x - st.pos_x).powi(2) + (aim_y - st.pos_y).powi(2) + (aim_z - st.pos_z).powi(2)).sqrt();
-    if reach > 4.5 {
+    if reach > max_reach + 0.10 {
+        let msg = format!("Place out of reach ({:.2}m > {:.2}m) for ({},{},{})", reach, max_reach, dst[0], dst[1], dst[2]);
+        st.push_chat(true, "Place", &msg, vec![]);
+        st.log_runtime("PLACE_SKIP", &msg);
         return;
     }
 
@@ -5503,10 +5650,12 @@ fn queue_place_block_easyplace(
     max_reach: f64,
 ) -> bool {
     if face > 5 || !st.world.is_solid(ref_pos[0], ref_pos[1], ref_pos[2]) {
+        st.log_runtime("AUTOBUILD_SKIP", &format!("queue_ep: ref ({},{},{}) not solid", ref_pos[0], ref_pos[1], ref_pos[2]));
         return false;
     }
     let dst = offset_by_face(ref_pos, face);
     if st.world.is_solid(dst[0], dst[1], dst[2]) || overlaps_bot_body(st, dst[0], dst[1], dst[2]) {
+        st.log_runtime("AUTOBUILD_SKIP", &format!("queue_ep: dst ({},{},{}) occupied or overlaps bot", dst[0], dst[1], dst[2]));
         return false;
     }
     let aim_x = ref_pos[0] as f64 + click_pos[0] as f64;
@@ -5514,6 +5663,10 @@ fn queue_place_block_easyplace(
     let aim_z = ref_pos[2] as f64 + click_pos[2] as f64;
     let reach = ((aim_x - st.pos_x).powi(2) + (aim_y - st.pos_y).powi(2) + (aim_z - st.pos_z).powi(2)).sqrt();
     if reach > max_reach {
+        st.log_runtime(
+            "AUTOBUILD_SKIP",
+            &format!("queue_ep: reach {:.2}m > max {:.2}m dst=({},{},{})", reach, max_reach, dst[0], dst[1], dst[2]),
+        );
         return false;
     }
     let norm_yaw = normalize_yaw(aim_yaw);
@@ -5616,39 +5769,99 @@ fn highest_solid_footprint(world: &WorldTracker, x: f64, y: f64, z: f64) -> Opti
     }
 }
 
-/// Find the best solid reference block + face to place against:
+/// Find a solid neighbor of `target` whose face pointing into `target` is FRONT-FACING (visible from eye),
+/// clear of obstructing walls (LOS), and strictly within `max_reach`!
+fn find_bridge_support_visible(
+    world: &WorldTracker,
+    target: [i32; 3],
+    eye_x: f64,
+    eye_y: f64,
+    eye_z: f64,
+    max_reach: f64,
+) -> Option<([i32; 3], u8)> {
+    const NEIGHBORS: [([i32; 3], u8, [f64; 3], [f64; 3]); 6] = [
+        ([0, -1, 0], 1, [0.5, 1.0, 0.5], [0.0, 1.0, 0.0]),  // floor below -> top face (+Y)
+        ([0, 0, -1], 3, [0.5, 0.5, 1.0], [0.0, 0.0, 1.0]),  // solid north -> south face (+Z)
+        ([0, 0, 1], 2, [0.5, 0.5, 0.0], [0.0, 0.0, -1.0]),  // solid south -> north face (-Z)
+        ([-1, 0, 0], 5, [1.0, 0.5, 0.5], [1.0, 0.0, 0.0]),  // solid west -> east face (+X)
+        ([1, 0, 0], 4, [0.0, 0.5, 0.5], [-1.0, 0.0, 0.0]),  // solid east -> west face (-X)
+        ([0, 1, 0], 0, [0.5, 0.0, 0.5], [0.0, -1.0, 0.0]),  // ceiling above -> bottom face (-Y)
+    ];
+    for &(off, face, cp, norm) in &NEIGHBORS {
+        let rx = target[0] + off[0];
+        let ry = target[1] + off[1];
+        let rz = target[2] + off[2];
+        if !world.is_solid(rx, ry, rz) {
+            continue;
+        }
+        let cx = rx as f64 + cp[0];
+        let cy = ry as f64 + cp[1];
+        let cz = rz as f64 + cp[2];
+        let vx = eye_x - cx;
+        let vy = eye_y - cy;
+        let vz = eye_z - cz;
+        let dist = (vx * vx + vy * vy + vz * vz).sqrt();
+        if dist > max_reach {
+            continue;
+        }
+        let dot = norm[0] * vx + norm[1] * vy + norm[2] * vz;
+        if dot < -0.02 {
+            continue;
+        }
+        // Check no solid block blocks LOS from eyes to face click point (pull slightly off face into target air)
+        let sx = cx + norm[0] * 0.06;
+        let sy = cy + norm[1] * 0.06;
+        let sz = cz + norm[2] * 0.06;
+        if !has_line_of_sight(world, eye_x, eye_y, eye_z, sx, sy, sz) {
+            continue;
+        }
+        return Some(([rx, ry, rz], face));
+    }
+    None
+}
+
+/// Find the best solid reference block + visible front face to place against within `max_reach`:
 /// 1) Exact crosshair raycast along (yaw, pitch) if destination does not overlap bot's own body.
-/// 2) Directly in front of the bot's head/facing direction along `yaw` (head level -> ground level -> bridge level).
+/// 2) Directly in front of the bot's facing direction along `yaw` (feet -> head -> bridge level)
+///    using ONLY visible, LOS-clear front faces (never back-faces rejected by Paper/GrimAC!).
 /// Returns `(ref_pos, face, is_fallback)`.
-fn find_place_target_in_front(st: &BotState) -> Option<([i32; 3], u8, bool)> {
-    if let Some(((bx, by, bz), face)) = raycast_solid_block(st, 4.45) {
+fn find_place_target_in_front(st: &BotState, max_reach: f64) -> Option<([i32; 3], u8, bool)> {
+    let eff_reach = max_reach.clamp(2.5, 4.5);
+    if let Some(((bx, by, bz), face)) = raycast_solid_block(st, eff_reach) {
         let dst = offset_by_face([bx, by, bz], face);
         if !st.world.is_solid(dst[0], dst[1], dst[2]) && !overlaps_bot_body(st, dst[0], dst[1], dst[2]) {
-            return Some(([bx, by, bz], face, false));
+            let cp = face_click_pos(face);
+            let d = ((bx as f64 + cp[0] as f64 - st.pos_x).powi(2)
+                + (by as f64 + cp[1] as f64 - st.pos_y).powi(2)
+                + (bz as f64 + cp[2] as f64 - st.pos_z).powi(2))
+            .sqrt();
+            if d <= eff_reach + 0.05 {
+                return Some(([bx, by, bz], face, false));
+            }
         }
     }
 
-    // Fallback when looking straight ahead at air: place directly in front of the bot's facing direction!
+    // Fallback when looking ahead at air or overlapping feet: place directly in front of the bot!
     let rad = (st.yaw as f64).to_radians();
     let fx = -rad.sin();
     let fz = rad.cos();
     let feet_y = (st.pos_y - 1.62 + 0.05).floor() as i32;
     let head_y = feet_y + 1;
 
-    for &dist in &[1.45f64, 2.15f64, 2.85f64] {
+    for &dist in &[1.35f64, 2.00f64, 2.65f64] {
+        if dist > eff_reach - 0.15 {
+            continue;
+        }
         let tx = (st.pos_x + fx * dist).floor() as i32;
         let tz = (st.pos_z + fz * dist).floor() as i32;
-        for &ty in &[head_y, feet_y, feet_y - 1] {
+        for &ty in &[feet_y, head_y, feet_y - 1] {
             if st.world.is_solid(tx, ty, tz) || overlaps_bot_body(st, tx, ty, tz) {
                 continue;
             }
-            if let Some((ref_pos, face)) = find_bridge_support(&st.world, [tx, ty, tz]) {
-                let d2 = (ref_pos[0] as f64 + 0.5 - st.pos_x).powi(2)
-                    + (ref_pos[1] as f64 + 0.5 - st.pos_y).powi(2)
-                    + (ref_pos[2] as f64 + 0.5 - st.pos_z).powi(2);
-                if d2 <= 4.45 * 4.45 {
-                    return Some((ref_pos, face, true));
-                }
+            if let Some((ref_pos, face)) =
+                find_bridge_support_visible(&st.world, [tx, ty, tz], st.pos_x, st.pos_y, st.pos_z, eff_reach)
+            {
+                return Some((ref_pos, face, true));
             }
         }
     }
@@ -6009,6 +6222,36 @@ mod anti_flag_tests {
         assert_eq!(find_item_for_block(&inv, "redstone_wire", true), Some(2));
         assert_eq!(find_item_for_block(&inv, "wall_torch", true), Some(14));
         assert_eq!(find_item_for_block(&inv, "wall_torch", false), None);
+    }
+
+    #[test]
+    fn manual_place_target_honors_reach_and_picks_visible_front_face() {
+        let cfg = BotConfig {
+            username: "PlaceTester".into(),
+            host: "127.0.0.1".into(),
+            port: 19132,
+            version: "1.26.60".into(),
+            offline: true,
+            proxy_id: None,
+        };
+        let mut st = BotState::new("tp1".into(), cfg, "Direct".into());
+        let stone = crate::world::palette::PALETTE.find_first_state("stone").unwrap_or(1);
+        for x in -3..=3 {
+            for z in -3..=3 {
+                st.world.set_block(x, 63, z, stone);
+            }
+        }
+        st.pos_x = 0.5;
+        st.pos_y = 65.62;
+        st.pos_z = 0.5;
+        st.yaw = 0.0; // facing +Z (south)
+        st.pitch = 0.0; // looking horizontally at air -> triggers front-of-bot fallback!
+
+        let (ref_pos, face, is_fb) = find_place_target_in_front(&st, 3.0).expect("must find floor target in front");
+        assert!(is_fb);
+        assert_eq!(face, 1, "must click visible top face (+Y) of floor in front");
+        assert_eq!(ref_pos[1], 63);
+        assert!(ref_pos[2] >= 1 && ref_pos[2] <= 2, "must be directly in front along +Z within 3.0m reach");
     }
 }
 

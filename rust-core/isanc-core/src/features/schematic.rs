@@ -391,7 +391,7 @@ impl SchematicEngine {
         }
     }
 
-    /// Core Auto-Builder + SeaTech EasyPlace V2 (Verified Mode) tick!
+    /// Core Auto-Builder + SeaTech AutoRotate (Verified Mode) tick!
     #[allow(clippy::too_many_arguments)]
     pub fn tick(
         &mut self,
@@ -401,6 +401,7 @@ impl SchematicEngine {
         bot_x: f64,
         bot_y: f64,
         bot_z: f64,
+        max_reach_override: f64,
         available_items: &HashSet<String>,
         team: Option<&TeamCoordinator>,
     ) -> AutoBuildAction {
@@ -532,7 +533,7 @@ impl SchematicEngine {
             let in_own_strip = (strip_id % self.team_total) == self.team_slot;
             let has_mat = is_wrong || has_item_for_block(available_items, &expected);
             let d2 = (wx as f64 + 0.5 - bot_x).powi(2)
-                + (wy as f64 + 0.5 - (bot_y - 1.0)).powi(2)
+                + (wy as f64 + 0.5 - bot_y).powi(2)
                 + (wz as f64 + 0.5 - bot_z).powi(2);
 
             candidates.push(Candidate {
@@ -616,12 +617,19 @@ impl SchematicEngine {
                 .then(a.dist_sq.partial_cmp(&b.dist_sq).unwrap_or(std::cmp::Ordering::Equal))
         });
 
-        let max_reach = (self.easyplace.max_reach as f64).clamp(2.5, 4.45);
-        let max_reach_sq = max_reach * max_reach;
+        // Honor BOTH per-bot EasyPlace max_reach AND Global Settings blockReach (prevents infinite reach mismatch deadlock!)
+        let max_reach = (self.easyplace.max_reach as f64)
+            .min(max_reach_override)
+            .clamp(2.5, 4.45);
+        // Coarse prefilter uses +0.95m padding because block center is ~0.5m farther than the clicked near face!
+        let coarse_reach_sq = (max_reach + 0.95) * (max_reach + 0.95);
 
-        // Pass A: Find a reachable candidate right now with valid verified placement (or wrong block to clear)
-        for cand in candidates.iter().filter(|c| c.has_material && c.dist_sq <= max_reach_sq) {
+        // Pass A: Find a reachable candidate right now with valid AutoRotate Verified placement (or wrong block to clear)
+        for cand in candidates.iter().filter(|c| c.has_material && c.dist_sq <= coarse_reach_sq) {
             if cand.is_wrong_block {
+                if cand.dist_sq > (max_reach + 0.5).powi(2) {
+                    continue;
+                }
                 if self.easyplace.team_mode {
                     if let Some(tc) = team {
                         if !tc.claim_block("autobuild", bot_id, (cand.world_pos[0], cand.world_pos[1], cand.world_pos[2]), 4000) {
@@ -669,17 +677,54 @@ impl SchematicEngine {
             }
         }
 
-        // Pass B: Nearest actionable block is out of reach (or bot stands on wrong side for AutoRotate facing!)
-        if let Some(best) = candidates.iter().find(|c| c.has_material) {
+        // Pass B: Nearest actionable block that ACTUALLY has a solid neighbor (or is wrong) — never stall on floating blocks!
+        for best in candidates.iter().filter(|c| c.has_material && (c.is_wrong_block || has_solid_neighbor(world, c.world_pos))) {
             let [tx, ty, tz] = best.world_pos;
             let blk = &self.blocks[best.block_idx];
-            let stand = find_stand_for_block(self, world, tx, ty, tz, blk, bot_x, bot_z, org.y);
+            let stand = find_stand_for_block(self, world, tx, ty, tz, blk, bot_x, bot_z, org.y, max_reach);
+            let h_dist = ((stand.0 - bot_x).powi(2) + (stand.2 - bot_z).powi(2)).sqrt();
+            let v_dist = ((stand.1 + 1.62) - bot_y).abs();
+            // If we are ALREADY standing at the best spot and Pass A couldn't place it, try lenient fallback once,
+            // otherwise temporarily skip this block so Auto-Builder never freezes forever on one tricky spot!
+            if h_dist < 0.85 && v_dist < 0.65 {
+                if !best.is_wrong_block && !overlaps_pos(bot_x, bot_y, bot_z, best.world_pos) {
+                    if let Some(solved) = solve_autorotate_verified_ex(self, world, best.world_pos, blk, bot_x, bot_y, bot_z, max_reach, false) {
+                        self.last_action_ms = now_ms;
+                        self.pending_verify = Some(PendingVerify {
+                            pos: best.world_pos,
+                            expected_name: normalize_block_id(&blk.name),
+                            queued_at_ms: now_ms,
+                            sent_at_ms: None,
+                        });
+                        self.status_text = format!(
+                            "AutoRotate [Fallback] {} @ ({},{},{})",
+                            blk.name, tx, ty, tz
+                        );
+                        return AutoBuildAction::PlaceVerified(solved);
+                    }
+                }
+                self.skipped_until.insert(best.world_pos, now_ms + 4500);
+                continue;
+            }
             self.last_action_ms = now_ms;
             self.status_text = format!(
                 "Moving to ({},{},{}) for '{}' [Y={}]",
                 tx, ty, tz, blk.name, ty
             );
             return AutoBuildAction::WalkTo(stand.0, stand.1, stand.2);
+        }
+
+        // Fallback if only floating/unsupported candidates remained
+        if let Some(best) = candidates.iter().find(|c| c.has_material) {
+            let [tx, ty, tz] = best.world_pos;
+            let blk = &self.blocks[best.block_idx];
+            let stand = find_stand_for_block(self, world, tx, ty, tz, blk, bot_x, bot_z, org.y, max_reach);
+            let h_dist = ((stand.0 - bot_x).powi(2) + (stand.2 - bot_z).powi(2)).sqrt();
+            if h_dist >= 0.85 {
+                self.last_action_ms = now_ms;
+                self.status_text = format!("Approaching ({},{},{}) for '{}'", tx, ty, tz, blk.name);
+                return AutoBuildAction::WalkTo(stand.0, stand.1, stand.2);
+            }
         }
 
         AutoBuildAction::Idle
@@ -749,11 +794,63 @@ fn face_normal(face: u8) -> [f64; 3] {
     }
 }
 
+fn has_solid_neighbor(world: &WorldTracker, pos: [i32; 3]) -> bool {
+    const OFFS: [[i32; 3]; 6] = [
+        [0, -1, 0],
+        [0, 1, 0],
+        [0, 0, 1],
+        [0, 0, -1],
+        [1, 0, 0],
+        [-1, 0, 0],
+    ];
+    OFFS.iter()
+        .any(|o| world.is_solid(pos[0] + o[0], pos[1] + o[1], pos[2] + o[2]))
+}
+
+/// Raymarch from bot eyes to clicked face point to confirm no intervening solid block occludes the click (anti-WallInteract!).
+fn has_clear_face_los(
+    world: &WorldTracker,
+    eye_x: f64,
+    eye_y: f64,
+    eye_z: f64,
+    cx: f64,
+    cy: f64,
+    cz: f64,
+    ref_pos: [i32; 3],
+    target_pos: [i32; 3],
+) -> bool {
+    let dx = cx - eye_x;
+    let dy = cy - eye_y;
+    let dz = cz - eye_z;
+    let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+    if dist < 0.2 {
+        return true;
+    }
+    let steps = ((dist / 0.14).ceil() as i32).clamp(2, 48);
+    for i in 1..steps {
+        let t = (i as f64) / (steps as f64);
+        // Stop just shy of the clicked face itself (avoid rounding into ref_pos interior)
+        if t > 0.96 {
+            break;
+        }
+        let px = (eye_x + dx * t).floor() as i32;
+        let py = (eye_y + dy * t).floor() as i32;
+        let pz = (eye_z + dz * t).floor() as i32;
+        if [px, py, pz] == ref_pos || [px, py, pz] == target_pos {
+            continue;
+        }
+        if world.is_solid(px, py, pz) {
+            return false;
+        }
+    }
+    true
+}
+
 /// SeaTech **AutoRotate (Verified)** `StateSolver` adapted for Minecraft Bedrock 1.26.60 + GeyserMC!
-/// - Rejects back-face / occluded clicks (Paper & GrimAC strictly check front-face visibility!)
+/// - Rejects back-face AND wall-occluded clicks (Paper & GrimAC strictly check front-face LOS!)
 /// - Verifies exact 3D reach to the actual `click_pos` (`<= max_reach - 0.12`)
-/// - Solves verified `(aim_yaw, aim_pitch)` via SeaTech orientation rules within legal forward hemisphere
-///   (if the bot is on the wrong side for a directional block, returns `None` so Auto-Builder walks to the right side!)
+/// - Enforces strict cardinal quadrant alignment (`<= 44°`, keeping 0.0° crosshair deviation onto `click_pos`!)
+///   so GrimAC raycast checks pass 100% cleanly!
 /// - Enables `need_sneak` (`shouldFakeSneak`) whenever clicking against interactive blocks.
 pub fn solve_autorotate_verified(
     engine: &SchematicEngine,
@@ -764,6 +861,21 @@ pub fn solve_autorotate_verified(
     bot_y: f64,
     bot_z: f64,
     max_reach: f64,
+) -> Option<SolvedPlacement> {
+    solve_autorotate_verified_ex(engine, world, target, blk, bot_x, bot_y, bot_z, max_reach, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn solve_autorotate_verified_ex(
+    engine: &SchematicEngine,
+    world: &WorldTracker,
+    target: [i32; 3],
+    blk: &SchematicBlock,
+    bot_x: f64,
+    bot_y: f64,
+    bot_z: f64,
+    max_reach: f64,
+    strict_quadrant: bool,
 ) -> Option<SolvedPlacement> {
     let [tx, ty, tz] = target;
     let name = normalize_block_id(&blk.name);
@@ -879,6 +991,8 @@ pub fn solve_autorotate_verified(
         let vz = bot_z - cz;
         // Positive dot product means eye is on the visible front side of the clicked face!
         let front_dot = n[0] * vx + n[1] * vy + n[2] * vz;
+        let los_clear = front_dot >= -0.02
+            && has_clear_face_los(world, bot_x, bot_y, bot_z, cx, cy, cz, rp, target);
         let pref_idx = preferred_faces.iter().position(|&f| f == face);
         if pref_idx.is_none() && engine.easyplace.block_wrong_facing && (want_top_half || !axis.is_empty() || name.contains("hopper")) {
             continue;
@@ -887,7 +1001,7 @@ pub fn solve_autorotate_verified(
             ref_pos: rp,
             face,
             click_pos: cp,
-            front_facing: front_dot >= -0.05,
+            front_facing: los_clear,
             pref_rank: pref_idx.unwrap_or(99),
             dist,
         });
@@ -896,7 +1010,7 @@ pub fn solve_autorotate_verified(
         return None;
     }
 
-    // Prefer: front-facing visible faces FIRST, then preferred orientation face, then closest!
+    // Prefer: LOS-clear front-facing faces FIRST, then preferred orientation face, then closest!
     cands.sort_by(|a, b| {
         b.front_facing
             .cmp(&a.front_facing)
@@ -904,9 +1018,9 @@ pub fn solve_autorotate_verified(
             .then(a.dist.partial_cmp(&b.dist).unwrap_or(std::cmp::Ordering::Equal))
     });
 
-    // Reject completely invisible back-faces unless no front-facing option exists (prevents Paper/GrimAC WallInteract rejections!)
+    // Reject completely invisible/wall-occluded faces (prevents Paper/GrimAC WallInteract rejections!)
     let best = cands.iter().find(|c| c.front_facing).or_else(|| cands.first())?;
-    if !best.front_facing && engine.easyplace.block_wrong_facing {
+    if !best.front_facing {
         return None;
     }
 
@@ -962,14 +1076,22 @@ pub fn solve_autorotate_verified(
             } else {
                 dir_to_yaw(opposite_dir(&facing))
             };
-            // SeaTech AutoRotate Verified: only rotate to `req_yaw` if within legal forward hemisphere of block!
-            // If standing on the opposite side (>110° off), return None so Auto-Builder walks to the right side first!
-            if engine.easyplace.block_wrong_facing && angle_diff_deg(req_yaw, look_yaw) > 110.0 {
-                return None;
+            let diff = angle_diff_deg(req_yaw, look_yaw);
+            if strict_quadrant && engine.easyplace.block_wrong_facing {
+                // GrimAC-clean strict quadrant: looking DIRECTLY at `click_pos` (`aim_yaw = look_yaw`)
+                // already falls inside the exact ±44° cardinal quadrant for `facing` (0° crosshair deviation!).
+                // If standing on another side (>44° off), return None so Auto-Builder walks to the proper side!
+                if diff > 44.0 {
+                    return None;
+                }
+                aim_yaw = look_yaw;
+            } else {
+                if engine.easyplace.block_wrong_facing && diff > 72.0 {
+                    return None;
+                }
+                let delta = ((look_yaw - req_yaw + 540.0).rem_euclid(360.0) - 180.0).clamp(-40.0, 40.0);
+                aim_yaw = ((req_yaw + delta + 180.0).rem_euclid(360.0)) - 180.0;
             }
-            // Pick closest angle inside the valid ±42° quadrant around `req_yaw` (minimizes head snap & passes GrimAC!)
-            let delta = ((look_yaw - req_yaw + 540.0).rem_euclid(360.0) - 180.0).clamp(-36.0, 36.0);
-            aim_yaw = ((req_yaw + delta + 180.0).rem_euclid(360.0)) - 180.0;
         }
     }
 
@@ -1047,7 +1169,8 @@ fn overlaps_pos(bot_x: f64, bot_y: f64, bot_z: f64, pos: [i32; 3]) -> bool {
 }
 
 /// Find the best walkable standing cell near `(tx, ty, tz)` that puts the bot on the CORRECT side
-/// for SeaTech AutoRotate (Verified) directional placement and within clean reach!
+/// for SeaTech AutoRotate (Verified) directional placement and strictly within `max_reach`!
+#[allow(clippy::too_many_arguments)]
 fn find_stand_for_block(
     engine: &SchematicEngine,
     world: &WorldTracker,
@@ -1058,10 +1181,12 @@ fn find_stand_for_block(
     bot_x: f64,
     bot_z: f64,
     floor_hint: i32,
+    max_reach: f64,
 ) -> (f64, f64, f64) {
-    let max_reach = (engine.easyplace.max_reach as f64).clamp(2.5, 4.35);
+    let eff_reach = max_reach.clamp(2.5, 4.45);
+    let max_r = (eff_reach.ceil() as i32).clamp(2, 4);
     let mut best: Option<((f64, f64, f64), f64)> = None;
-    for r in 1..=4i32 {
+    for r in 1..=max_r {
         for dz in -r..=r {
             for dx in -r..=r {
                 if dx.abs().max(dz.abs()) != r {
@@ -1083,10 +1208,24 @@ fn find_stand_for_block(
                         let cx = sx as f64 + 0.5;
                         let cy_eye = sy as f64 + 1.62;
                         let cz = sz as f64 + 0.5;
-                        let solvable = solve_autorotate_verified(engine, world, [tx, ty, tz], blk, cx, cy_eye, cz, max_reach).is_some();
+                        let strict_ok = solve_autorotate_verified_ex(engine, world, [tx, ty, tz], blk, cx, cy_eye, cz, eff_reach, true).is_some();
+                        let loose_ok = if strict_ok {
+                            true
+                        } else {
+                            solve_autorotate_verified_ex(engine, world, [tx, ty, tz], blk, cx, cy_eye, cz, eff_reach, false).is_some()
+                        };
                         let d_bot = ((cx - bot_x).powi(2) + (cz - bot_z).powi(2)).sqrt();
-                        // Strongly prioritize cells from which AutoRotate (Verified) immediately succeeds!
-                        let score = d_bot + if solvable { 0.0 } else { 50.0 } + (dy.abs() as f64) * 1.5;
+                        let d_blk = ((cx - (tx as f64 + 0.5)).powi(2) + (cz - (tz as f64 + 0.5)).powi(2)).sqrt();
+                        // Strongly prioritize strict 0°-deviation AutoRotate cells comfortably inside reach!
+                        let tier_pen = if strict_ok {
+                            0.0
+                        } else if loose_ok {
+                            20.0
+                        } else {
+                            80.0
+                        };
+                        let reach_pen = if d_blk > eff_reach - 0.35 { 8.0 } else { 0.0 };
+                        let score = tier_pen + reach_pen + d_bot + (dy.abs() as f64) * 1.5;
                         if best.map(|(_, bs)| score < bs).unwrap_or(true) {
                             best = Some(((cx, sy as f64, cz), score));
                         }
@@ -1095,7 +1234,8 @@ fn find_stand_for_block(
             }
         }
     }
-    best.map(|(p, _)| p).unwrap_or((tx as f64 + 2.5, (ty.max(floor_hint)) as f64, tz as f64 + 0.5))
+    let fb_off = (eff_reach * 0.55).clamp(1.2, 2.2);
+    best.map(|(p, _)| p).unwrap_or((tx as f64 + fb_off, (ty.max(floor_hint)) as f64, tz as f64 + 0.5))
 }
 
 pub fn normalize_block_id(raw: &str) -> String {
@@ -1544,5 +1684,80 @@ mod tests {
         assert_eq!(required_item_for_block("redstone_wire"), "redstone");
         assert_eq!(required_item_for_block("unpowered_repeater"), "repeater");
         assert_eq!(required_item_for_block("wall_torch"), "torch");
+    }
+
+    #[test]
+    fn autobuilder_honors_3m_block_reach_and_walks_closer_instead_of_deadlocking() {
+        let mut world = WorldTracker::new();
+        let stone = PALETTE.find_first_state("stone").unwrap_or(1);
+        // Flat floor from x=0..=6, z=-2..=2 at y=63
+        for x in 0..=6 {
+            for z in -2..=2 {
+                world.set_block(x, 63, z, stone);
+            }
+        }
+        let mut eng = SchematicEngine::new();
+        eng.blocks = vec![SchematicBlock {
+            x: 0,
+            y: 0,
+            z: 0,
+            name: "cobblestone".into(),
+            props: HashMap::new(),
+        }];
+        eng.size = (1, 1, 1);
+        eng.origin = Some(SchematicOrigin { x: 4, y: 64, z: 0 });
+        eng.state = "building".into();
+        let mut avail = HashSet::new();
+        avail.insert("cobblestone".into());
+
+        // Bot stands at x=0.5 (distance to (4.5,64,0.5) is ~4.3m) while Global Settings blockReach = 3.0!
+        // MUST emit WalkTo closer instead of emitting PlaceVerified that bot.rs would reject (>3.0m)!
+        let act = eng.tick(1000, "bot1", &world, 0.5, 65.62, 0.5, 3.0, &avail, None);
+        match act {
+            AutoBuildAction::WalkTo(wx, wy, wz) => {
+                let d_blk = ((wx - 4.5).powi(2) + (wz - 0.5).powi(2)).sqrt();
+                assert!(d_blk <= 2.6, "expected stand strictly inside 3.0m reach, got {:.2}m", d_blk);
+                assert!((wy - 64.0).abs() < 0.01);
+            }
+            other => panic!("expected WalkTo closer when reach=3.0m, got {:?}", other),
+        }
+
+        // Once bot walks to (2.5, 65.62, 0.5) (distance ~2.2m <= 3.0m), PlaceVerified succeeds cleanly!
+        let act2 = eng.tick(2000, "bot1", &world, 2.5, 65.62, 0.5, 3.0, &avail, None);
+        assert!(matches!(act2, AutoBuildAction::PlaceVerified(_)), "expected PlaceVerified at 2.2m, got {:?}", act2);
+    }
+
+    #[test]
+    fn autorotate_verified_rejects_wall_occluded_and_off_quadrant_crosshair() {
+        let mut world = WorldTracker::new();
+        let stone = PALETTE.find_first_state("stone").unwrap_or(1);
+        world.set_block(0, 63, 0, stone);
+        // Wall between bot at (0.5, 65.62, 2.5) and target (0, 64, 0)
+        world.set_block(0, 64, 1, stone);
+        world.set_block(0, 65, 1, stone);
+        let eng = SchematicEngine::new();
+        let cob = SchematicBlock { x: 0, y: 0, z: 0, name: "cobblestone".into(), props: HashMap::new() };
+        // Clicking (0,63,0) top or (0,64,1) north face from behind solid wall (0,64..65,1) must be rejected!
+        assert!(
+            solve_autorotate_verified(&eng, &world, [0, 64, 0], &cob, 0.5, 65.62, 2.5, 4.35).is_none(),
+            "occluded click through wall must be rejected"
+        );
+
+        // Directional stairs facing east (req_yaw = -90): standing SOUTH (look_yaw = 180, 90° off!) MUST return None
+        // under strict AutoRotate so crosshair never deviates from clicked face!
+        let mut world2 = WorldTracker::new();
+        world2.set_block(0, 63, 0, stone);
+        let mut props_st = HashMap::new();
+        props_st.insert("facing".into(), "east".into());
+        props_st.insert("half".into(), "bottom".into());
+        let st = SchematicBlock { x: 0, y: 0, z: 0, name: "oak_stairs".into(), props: props_st };
+        assert!(
+            solve_autorotate_verified(&eng, &world2, [0, 64, 0], &st, 0.5, 65.62, 2.0, 4.35).is_none(),
+            "90-deg off-quadrant must return None so bot walks to West side"
+        );
+        // Standing WEST (-1.5, 65.62, 0.5): looking directly at (0.5, 64.0, 0.5) has look_yaw = -90° (0° deviation!)
+        let solved = solve_autorotate_verified(&eng, &world2, [0, 64, 0], &st, -1.5, 65.62, 0.5, 4.35)
+            .expect("west side solves with 0 deg crosshair deviation");
+        assert!((solved.aim_yaw - (-90.0)).abs() < 1.0);
     }
 }
