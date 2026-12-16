@@ -1,0 +1,47 @@
+{
+    "globals": {},
+    "policy_map": {
+        "guard_func_pol": {
+            "enable-antihook": false,
+            "enable-fco": false,
+            "enable-adb": false,
+            "enable-strcry": false,
+            "enable-splitobf": true,
+            "split_num": 2,
+            "enable-bcfobf": true,
+            "bcf_prob": 60,
+            "bcf_loop": 1,
+            "bcf_cond_compl": 3,
+            "bcf_onlyjunkasm": false,
+            "bcf_junkasm": false,
+            "bcf_createfunc": false,
+            "enable-cffobf": true,
+            "enable-subobf": true,
+            "sub_loop": 1,
+            "sub_prob": 60,
+            "enable-constenc": true,
+            "constenc_subxor": true,
+            "constenc_subxor_prob": 40,
+            "constenc_togv": false,
+            "constenc_times": 1,
+            "enable-indibran": false,
+            "enable-funcwra": false,
+            "enable-dump": false
+        },
+        "guard_mod_pol": {
+            "enable-acdobf": false,
+            "enable-dump": false
+        }
+    },
+    "policies": [
+        {
+            "module": "/.*isanc_guard\\.cpp",
+            "policy": "guard_mod_pol"
+        },
+        {
+            "module": "/.*isanc_guard\\.cpp",
+            "func": ".*isanc_guard.*",
+            "policy": "guard_func_pol"
+        }
+    ]
+}

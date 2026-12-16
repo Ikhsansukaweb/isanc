@@ -1,0 +1,26 @@
+{
+    "globals": {},
+    "policy_map": {
+        "guard_func_pol": {
+            "enable-bcf": true,
+            "enable-fla": true,
+            "enable-sub": true,
+            "enable-mba": true
+        },
+        "guard_mod_pol": {
+            "enable-idc": false,
+            "enable-gle": false
+        }
+    },
+    "policies": [
+        {
+            "module": "/.*isanc_guard\\.cpp",
+            "policy": "guard_mod_pol"
+        },
+        {
+            "module": "/.*isanc_guard\\.cpp",
+            "func": ".*isanc_guard.*",
+            "policy": "guard_func_pol"
+        }
+    ]
+}

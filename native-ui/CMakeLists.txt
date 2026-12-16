@@ -6,48 +6,58 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 option(ISANC_HARDEN "Enable standard release hardening (LTO, strip, visibility=hidden, prefix-map)" ON)
 option(ISANC_OLLVM "Enable selective OLLVM/Hikari Clang passes (-fla -sub -bcf) on isanc_guard only" OFF)
-set(ISANC_OLLVM_PLUGIN "" CACHE FILEPATH "Optional Clang -fpass-plugin path (Pluto/OLLVM) applied selectively to isanc_guard")
+set(ISANC_OLLVM_PLUGIN "" CACHE FILEPATH "Optional Clang -fpass-plugin path (Pluto/Hikari) applied selectively to isanc_guard")
+set(ISANC_PREBUILT_GUARD_LIB "" CACHE FILEPATH "Optional pre-obfuscated libisanc_guard.a built with Hikari/Pluto LLVM-18 pass plugin")
 
 set(ISANC_CORE_LIB "" CACHE FILEPATH "Path to Rust static library libisanc_core.a")
 set(ISANC_CORE_INCLUDE "${CMAKE_CURRENT_SOURCE_DIR}/../rust-core/isanc-core/include")
 
 # === Layer 1 + Layer 3: Dedicated Selective Hardened Guard Static Library ===
-# OLLVM/Hikari/Pluto passes are isolated to this target so ImGui/OpenGL/SDL2 stay fast & compact.
-add_library(isanc_guard STATIC
-    src/isanc_guard.cpp
-)
-target_include_directories(isanc_guard PUBLIC src)
-target_compile_options(isanc_guard PRIVATE
-    -O3
-    -Wall
-    -Wextra
-    -Wno-unused-parameter
-)
-if(WIN32)
-    target_compile_definitions(isanc_guard PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
-endif()
-if(ISANC_HARDEN)
-    target_compile_options(isanc_guard PRIVATE
-        -fvisibility=hidden
-        -fno-rtti
-        -fdata-sections
-        -ffunction-sections
-        -ffile-prefix-map=${CMAKE_CURRENT_SOURCE_DIR}/..=/isanc
-        -ffile-prefix-map=/home/ikhsan=/u
+# Hikari/Pluto LLVM IR passes (split/bcf/fla/sub/mba/constenc) are isolated to this target
+# so ImGui/OpenGL/SDL2 stay fast & compact.
+if(ISANC_PREBUILT_GUARD_LIB AND EXISTS "${ISANC_PREBUILT_GUARD_LIB}")
+    add_library(isanc_guard STATIC IMPORTED)
+    set_target_properties(isanc_guard PROPERTIES
+        IMPORTED_LOCATION "${ISANC_PREBUILT_GUARD_LIB}"
+        INTERFACE_INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/src"
     )
-    if(NOT WIN32 AND NOT ISANC_OLLVM AND NOT ISANC_OLLVM_PLUGIN)
-        target_compile_options(isanc_guard PRIVATE -flto)
+else()
+    add_library(isanc_guard STATIC
+        src/isanc_guard.cpp
+    )
+    target_include_directories(isanc_guard PUBLIC src)
+    target_compile_options(isanc_guard PRIVATE
+        -O3
+        -Wall
+        -Wextra
+        -Wno-unused-parameter
+    )
+    if(WIN32)
+        target_compile_definitions(isanc_guard PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     endif()
-endif()
-if(ISANC_OLLVM_PLUGIN AND EXISTS "${ISANC_OLLVM_PLUGIN}")
-    target_compile_options(isanc_guard PRIVATE "-fpass-plugin=${ISANC_OLLVM_PLUGIN}")
-endif()
-if(ISANC_OLLVM)
-    target_compile_options(isanc_guard PRIVATE
-        -mllvm -fla
-        -mllvm -sub
-        -mllvm -bcf
-    )
+    if(ISANC_HARDEN)
+        target_compile_options(isanc_guard PRIVATE
+            -fvisibility=hidden
+            -fno-rtti
+            -fdata-sections
+            -ffunction-sections
+            -ffile-prefix-map=${CMAKE_CURRENT_SOURCE_DIR}/..=/isanc
+            -ffile-prefix-map=/home/ikhsan=/u
+        )
+        if(NOT WIN32 AND NOT ISANC_OLLVM AND NOT ISANC_OLLVM_PLUGIN)
+            target_compile_options(isanc_guard PRIVATE -flto)
+        endif()
+    endif()
+    if(ISANC_OLLVM_PLUGIN AND EXISTS "${ISANC_OLLVM_PLUGIN}")
+        target_compile_options(isanc_guard PRIVATE "-fpass-plugin=${ISANC_OLLVM_PLUGIN}")
+    endif()
+    if(ISANC_OLLVM)
+        target_compile_options(isanc_guard PRIVATE
+            -mllvm -fla
+            -mllvm -sub
+            -mllvm -bcf
+        )
+    endif()
 endif()
 
 set(IMGUI_SOURCES

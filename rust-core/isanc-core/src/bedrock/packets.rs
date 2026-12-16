@@ -21,6 +21,7 @@ pub mod id {
     pub const MOVE_PLAYER: u32 = 19;
     pub const UPDATE_BLOCK: u32 = 21;
     pub const LEVEL_EVENT: u32 = 25;
+    pub const MOB_EFFECT: u32 = 28;
     pub const UPDATE_ATTRIBUTES: u32 = 29;
     pub const INVENTORY_TRANSACTION: u32 = 30;
     pub const MOB_EQUIPMENT: u32 = 31;
@@ -212,19 +213,38 @@ pub fn encode_player_auth_input(
     item_stack_req_body: Option<&[u8]>,
     block_actions: &[(i32, [i32; 3], i32)],
 ) -> Vec<u8> {
+    // Sanitize rotation & movement vectors strictly so InvalidRotation / BadPackets / SimultaneousInput never fire
+    let pitch = if pitch.is_finite() { pitch.clamp(-89.9, 89.9) } else { 0.0 };
+    let yaw = if yaw.is_finite() {
+        ((yaw + 180.0).rem_euclid(360.0)) - 180.0
+    } else {
+        0.0
+    };
+    let mut mv = [
+        if move_vec[0].is_finite() { move_vec[0].clamp(-1.0, 1.0) } else { 0.0 },
+        if move_vec[1].is_finite() { move_vec[1].clamp(-1.0, 1.0) } else { 0.0 },
+    ];
+    let mv_len = (mv[0] * mv[0] + mv[1] * mv[1]).sqrt();
+    if mv_len > 1.0 {
+        mv[0] /= mv_len;
+        mv[1] /= mv_len;
+    }
+    let start_sneak = start_sneaking && !stop_sneaking;
+    let stop_sneak = stop_sneaking && !start_sneaking;
+
     let mut w = Writer::with_capacity(256);
     w.write_f32_le(pitch);
     w.write_f32_le(yaw);
     w.write_vec3f(position);
-    w.write_vec2f(move_vec);
+    w.write_vec2f(mv);
     w.write_f32_le(yaw); // head_yaw
 
     // input_data bitset encoded as zigzag32 array in 1.26.60 (protocol.json InputData)
     let mut flags: Vec<i32> = Vec::new();
-    if move_vec[1] > 0.1 { flags.push(10); } // up
-    if move_vec[1] < -0.1 { flags.push(11); } // down
-    if move_vec[0] > 0.1 { flags.push(12); } // left (Bedrock move_vector.x > 0 is left)
-    if move_vec[0] < -0.1 { flags.push(13); } // right (Bedrock move_vector.x < 0 is right)
+    if mv[1] > 0.1 { flags.push(10); } // up
+    else if mv[1] < -0.1 { flags.push(11); } // down
+    if mv[0] > 0.1 { flags.push(12); } // left (Bedrock move_vector.x > 0 is left)
+    else if mv[0] < -0.1 { flags.push(13); } // right (Bedrock move_vector.x < 0 is right)
     if jumping {
         flags.push(6);  // jumping
         flags.push(31); // start_jumping
@@ -236,11 +256,11 @@ pub fn encode_player_auth_input(
         flags.push(9);  // sneak_down
         flags.push(64); // sneak_current_raw
     }
-    if start_sneaking {
+    if start_sneak {
         flags.push(27); // start_sneaking (rising edge only!)
         flags.push(63); // sneak_pressed_raw
     }
-    if stop_sneaking {
+    if stop_sneak {
         flags.push(28); // stop_sneaking (falling edge — required so server exits crouch!)
         flags.push(62); // sneak_released_raw
     }
@@ -286,12 +306,12 @@ pub fn encode_player_auth_input(
     }
     w.write_bool(false); // vehicle_rotation = None
     w.write_bool(false); // predicted_vehicle = None
-    w.write_vec2f(move_vec); // analogue_move_vector
+    w.write_vec2f(mv); // analogue_move_vector
     let yaw_rad = yaw.to_radians();
     let pitch_rad = pitch.to_radians();
     let cp = pitch_rad.cos();
     w.write_vec3f([-yaw_rad.sin() * cp, -pitch_rad.sin(), yaw_rad.cos() * cp]); // camera_orientation
-    w.write_vec2f(move_vec); // raw_move_vector
+    w.write_vec2f(mv); // raw_move_vector
     wrap_packet(id::PLAYER_AUTH_INPUT, w.as_slice())
 }
 
@@ -972,6 +992,32 @@ pub fn decode_correct_player_move_prediction(body: &[u8]) -> Result<DecodedCorre
         delta,
         on_ground,
         tick,
+    })
+}
+
+#[derive(Debug, Clone)]
+pub struct DecodedMobEffect {
+    pub runtime_entity_id: u64,
+    pub event_id: u8, // 1=add, 2=modify, 3=remove
+    pub effect_id: i32,
+    pub amplifier: i32,
+    pub duration_ticks: i32,
+}
+
+pub fn decode_mob_effect(body: &[u8]) -> Result<DecodedMobEffect> {
+    let mut r = Reader::new(body);
+    let runtime_entity_id = r.read_var_u64()?;
+    let event_id = r.read_u8()?;
+    let effect_id = r.read_zigzag32()?;
+    let amplifier = r.read_zigzag32()?;
+    let _particles = r.read_bool()?;
+    let duration_ticks = r.read_zigzag32()?;
+    Ok(DecodedMobEffect {
+        runtime_entity_id,
+        event_id,
+        effect_id,
+        amplifier,
+        duration_ticks,
     })
 }
 

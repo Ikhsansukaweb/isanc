@@ -358,21 +358,105 @@ impl DataStore {
         }
     }
 
+    fn write_json_atomic(path: &Path, content: &str) {
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let tmp = path.with_extension("json.tmp");
+        if fs::write(&tmp, content).is_ok() {
+            if fs::rename(&tmp, path).is_ok() {
+                return;
+            }
+            // Windows fs::rename fails when destination exists; fallback cleanly
+            let _ = fs::remove_file(&tmp);
+        }
+        let _ = fs::write(path, content);
+    }
+
     pub fn save_app_config(&self) {
         if let Ok(s) = serde_json::to_string_pretty(&self.app_config) {
-            let _ = fs::write(self.data_dir.join("app_config.json"), s);
+            Self::write_json_atomic(&self.data_dir.join("app_config.json"), &s);
         }
     }
 
     pub fn save_profiles(&self) {
         if let Ok(s) = serde_json::to_string_pretty(&self.profiles) {
-            let _ = fs::write(self.data_dir.join("profiles.json"), s);
+            Self::write_json_atomic(&self.data_dir.join("profiles.json"), &s);
         }
+    }
+
+    /// Find an existing saved profile by ID or case-insensitive (username, host, port).
+    pub fn find_profile(&self, id: Option<&str>, username: &str, host: &str, port: u16) -> Option<BotProfile> {
+        if let Some(pid) = id.filter(|s| !s.trim().is_empty()) {
+            if let Some(p) = self.profiles.iter().find(|x| x.id == pid) {
+                return Some(p.clone());
+            }
+        }
+        let u_low = username.trim().to_ascii_lowercase();
+        let h_low = host.trim().to_ascii_lowercase();
+        self.profiles
+            .iter()
+            .find(|x| {
+                x.username.trim().to_ascii_lowercase() == u_low
+                    && x.host.trim().to_ascii_lowercase() == h_low
+                    && x.port == port
+            })
+            .cloned()
+    }
+
+    /// Insert or update a saved profile atomically, deduplicating by ID or (username, host, port)
+    /// while preserving existing pacing/safety/automation settings when updating.
+    pub fn upsert_profile(&mut self, mut prof: BotProfile) -> String {
+        prof.username = prof.username.trim().to_string();
+        prof.host = prof.host.trim().to_string();
+        if prof.name.trim().is_empty() {
+            prof.name = format!("{}@{}", prof.username, prof.host);
+        }
+        if prof.port == 0 {
+            prof.port = 19132;
+        }
+        if prof.version.trim().is_empty() {
+            prof.version = "1.26.60".into();
+        }
+        let u_low = prof.username.to_ascii_lowercase();
+        let h_low = prof.host.to_ascii_lowercase();
+
+        let existing_idx = if !prof.id.trim().is_empty() {
+            self.profiles.iter().position(|p| p.id == prof.id)
+        } else {
+            None
+        }
+        .or_else(|| {
+            self.profiles.iter().position(|p| {
+                p.username.trim().to_ascii_lowercase() == u_low
+                    && p.host.trim().to_ascii_lowercase() == h_low
+                    && p.port == prof.port
+            })
+        });
+
+        let final_id = if let Some(idx) = existing_idx {
+            let prev = self.profiles[idx].clone();
+            prof.id = prev.id.clone();
+            prof.pacing = prev.pacing;
+            prof.safety = prev.safety;
+            prof.automation = prev.automation;
+            self.profiles[idx] = prof;
+            prev.id
+        } else {
+            if prof.id.trim().is_empty() {
+                prof.id = format!("prof_{}", &uuid::Uuid::new_v4().to_string()[..8]);
+            }
+            let id = prof.id.clone();
+            self.profiles.push(prof);
+            id
+        };
+        self.save_profiles();
+        final_id
     }
 
     pub fn save_proxies(&self) {
         if let Ok(s) = serde_json::to_string_pretty(&self.proxies) {
-            let _ = fs::write(self.data_dir.join("proxies.json"), s);
+            Self::write_json_atomic(&self.data_dir.join("proxies.json"), &s);
         }
     }
 
@@ -383,7 +467,7 @@ impl DataStore {
             &self.economy
         };
         if let Ok(s) = serde_json::to_string_pretty(slice) {
-            let _ = fs::write(self.data_dir.join("economy.json"), s);
+            Self::write_json_atomic(&self.data_dir.join("economy.json"), &s);
         }
     }
 
@@ -522,5 +606,73 @@ impl DataStore {
         }
         out.sort();
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn profile_upsert_dedupes_preserves_settings_and_persists_atomically() {
+        let dir = std::env::temp_dir().join(format!("isanc_prof_test_{}", uuid::Uuid::new_v4()));
+        let mut store = DataStore::load(&dir);
+        let id1 = store.upsert_profile(BotProfile {
+            id: String::new(),
+            name: "Main".into(),
+            host: "Donutsmp.net".into(),
+            port: 19132,
+            version: "1.26.60".into(),
+            username: "Isan5".into(),
+            offline: false,
+            proxy_id: None,
+            auto_start: true,
+            auto_reconnect: true,
+            auto_eat: true,
+            afk: false,
+            auto_sell: true,
+            auto_pay: true,
+            auto_pay_target: "Sannbets".into(),
+            pacing: BotPacing { reconnect_delay_ms: 15000, ..Default::default() },
+            safety: BotSafety::default(),
+            automation: BotAutomation::default(),
+        });
+        assert_eq!(store.profiles.len(), 1);
+        assert_eq!(store.profiles[0].pacing.reconnect_delay_ms, 15000);
+
+        // Upserting same (username, host, port) with different casing & empty ID must UPDATE, not duplicate,
+        // and preserve pacing/safety/automation!
+        let id2 = store.upsert_profile(BotProfile {
+            id: String::new(),
+            name: "Main Updated".into(),
+            host: "donutsmp.net".into(),
+            port: 19132,
+            version: "1.26.60".into(),
+            username: "isan5".into(),
+            offline: false,
+            proxy_id: None,
+            auto_start: true,
+            auto_reconnect: true,
+            auto_eat: true,
+            afk: false,
+            auto_sell: false,
+            auto_pay: true,
+            auto_pay_target: "Isan1".into(),
+            pacing: BotPacing::default(),
+            safety: BotSafety::default(),
+            automation: BotAutomation::default(),
+        });
+        assert_eq!(id1, id2);
+        assert_eq!(store.profiles.len(), 1);
+        assert_eq!(store.profiles[0].pacing.reconnect_delay_ms, 15000);
+        assert_eq!(store.profiles[0].auto_pay_target, "Isan1");
+
+        // Reload from disk to prove atomic save_profiles() succeeded
+        let reloaded = DataStore::load(&dir);
+        assert_eq!(reloaded.profiles.len(), 1);
+        assert_eq!(reloaded.profiles[0].id, id1);
+        assert_eq!(reloaded.profiles[0].auto_pay_target, "Isan1");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

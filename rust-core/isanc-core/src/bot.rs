@@ -280,8 +280,20 @@ pub struct BotState {
     pub eat_finish_at_ms: i64,
     pub eat_slot: u8,
     pub last_auto_eat_ms: i64,
+    pub pending_eat_start_ms: i64,
     pub item_names: HashMap<i32, String>,
     pub next_stack_req_id: i32,
+    // Anti-flag Bedrock 1.26.60 + GeyserMC fidelity state
+    pub status_effects: HashMap<i32, (i32, i64)>, // effect_id -> (amplifier, expires_at_ms)
+    pub teleport_grace_ticks: u8,
+    pub kb_grace_ticks: u8,
+    pub desired_yaw: Option<f32>,
+    pub desired_pitch: Option<f32>,
+    pub last_attack_ms: i64,
+    pub next_attack_delay_ms: i64,
+    pub last_inv_tx_ms: i64,
+    pub pending_scoop: Option<([i32; 3], i64)>,
+    pub fall_distance: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -405,9 +417,67 @@ impl BotState {
             eat_finish_at_ms: 0,
             eat_slot: 0,
             last_auto_eat_ms: 0,
+            pending_eat_start_ms: 0,
             item_names: HashMap::new(),
             next_stack_req_id: 1,
+            status_effects: HashMap::new(),
+            teleport_grace_ticks: 0,
+            kb_grace_ticks: 0,
+            desired_yaw: None,
+            desired_pitch: None,
+            last_attack_ms: 0,
+            next_attack_delay_ms: 580,
+            last_inv_tx_ms: 0,
+            pending_scoop: None,
+            fall_distance: 0.0,
         }
+    }
+
+    /// Clear transient session state whenever a server connection drops or resets.
+    pub fn reset_transient_session(&mut self) {
+        self.connected_at_ms = 0;
+        self.ping_ms = -1;
+        self.container_open = false;
+        self.container_slots.clear();
+        self.sign_editor.open = false;
+        self.modal_form.open = false;
+        self.break_task = None;
+        self.pending_abort_break = None;
+        self.pending_place = None;
+        self.pending_scoop = None;
+        self.pending_stack_req = None;
+        self.pending_transaction = None;
+        self.goto_target = None;
+        self.goto_goal = None;
+        self.path.clear();
+        self.manual_move = None;
+        self.hold_forward = false;
+        self.hold_back = false;
+        self.hold_left = false;
+        self.hold_right = false;
+        self.hold_sneak = false;
+        self.prev_sneaking = false;
+        self.want_jump = false;
+        self.vel_x = 0.0;
+        self.vel_y = 0.0;
+        self.vel_z = 0.0;
+        self.eat_finish_at_ms = 0;
+        self.pending_eat_start_ms = 0;
+        self.status_effects.clear();
+        self.teleport_grace_ticks = 0;
+        self.kb_grace_ticks = 0;
+        self.desired_yaw = None;
+        self.desired_pitch = None;
+        self.fall_distance = 0.0;
+        self.sell_phase = 0;
+        self.sell_session_open = false;
+        self.pay_phase = 0;
+    }
+
+    pub fn active_effect_amp(&self, effect_id: i32, now_ms: i64) -> Option<i32> {
+        self.status_effects
+            .get(&effect_id)
+            .and_then(|&(amp, exp)| if exp == 0 || now_ms < exp { Some(amp) } else { None })
     }
 
     pub fn push_chat(&mut self, system: bool, source: &str, message: &str, segments: Vec<ChatSegment>) {
@@ -862,6 +932,7 @@ async fn bot_actor_loop(
 
         let (want_reconnect, stay_offline, delay_ms) = {
             let mut st = state.lock().unwrap();
+            st.reset_transient_session();
             match run_res {
                 Ok(2) => {
                     // Explicit Remove -> exit actor loop completely
@@ -871,7 +942,6 @@ async fn bot_actor_loop(
                 Ok(1) => {
                     // Explicit user Disconnect -> stay in bot list as "offline" until Reconnect!
                     st.status = "offline".into();
-                    st.ping_ms = -1;
                     st.error.clear();
                     st.kick_reason.clear();
                     st.msa_code = None;
@@ -880,14 +950,15 @@ async fn bot_actor_loop(
                 }
                 Ok(_) => {
                     st.status = "offline".into();
-                    st.ping_ms = -1;
+                    if st.kick_reason.is_empty() {
+                        st.push_chat(true, "System", "Disconnected from server.", vec![]);
+                    }
                     (st.auto_reconnect, !st.auto_reconnect, st.pacing.reconnect_delay_ms.max(2000) as u64)
                 }
                 Err(e) => {
                     let msg = e.to_string();
                     st.error = msg.clone();
                     st.status = "error".into();
-                    st.ping_ms = -1;
                     st.push_chat(true, "Error", &format!("Connection error: {}", msg), vec![]);
                     (st.auto_reconnect, !st.auto_reconnect, st.pacing.reconnect_delay_ms.max(3000) as u64)
                 }
@@ -972,81 +1043,95 @@ async fn run_single_session(
     auth_cache_dir: &PathBuf,
     own_bots_fn: &Arc<dyn Fn() -> Vec<String> + Send + Sync>,
 ) -> Result<u8> {
-    // 1. Resolve host
-    let addr: SocketAddr = lookup_host((cfg.host.as_str(), cfg.port))
-        .await?
-        .next()
-        .ok_or_else(|| anyhow::anyhow!("DNS lookup gagal untuk {}:{}", cfg.host, cfg.port))?;
-    let ip: IpAddr = addr.ip();
-
-    // 2. Authenticate FIRST (Offline or Microsoft Xbox Live MSA + PlayFab + MC Services Multiplayer Token)
-    // Required BEFORE NetherNet HTTP POST /v1/join/{networkId} because SDP `a=identity:` uses multiplayer_token + kp!
+    // 1-3. Run DNS -> Auth -> Probe -> Transport connect while still listening for Disconnect/Remove!
     let kp = ClientKeypair::generate();
-    let identity = if cfg.offline {
-        build_offline_auth(&cfg.username, &kp)?
-    } else {
-        let st_cb = Arc::clone(state);
-        authenticate_xbox_live(&cfg.username, auth_cache_dir, &kp, move |dc| {
-            let mut st = st_cb.lock().unwrap();
-            st.status = "awaiting_auth".into();
-            st.msa_code = Some(dc.clone());
-            st.push_chat(
-                true,
-                "Xbox Auth",
-                &format!("Open {} and enter code: {}", dc.verification_uri, dc.user_code),
-                vec![],
-            );
-        })
-        .await?
-    };
+    let connect_fut = async {
+        let addr: SocketAddr = lookup_host((cfg.host.as_str(), cfg.port))
+            .await?
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("DNS lookup gagal untuk {}:{}", cfg.host, cfg.port))?;
+        let ip: IpAddr = addr.ip();
 
-    {
-        let mut st = state.lock().unwrap();
-        st.status = "connecting".into();
-        st.msa_code = None;
-        st.uuid = identity.uuid.clone();
-        st.xuid = identity.xuid.clone();
-        st.skins
-            .ensure_bot_default(&identity.display_name, Some(&identity.uuid));
-    }
-
-    // 3. Auto-detect NetherNet HTTP WebRTC vs RakNet UDP
-    // Always negotiate PROTOCOL_1_26_60 (2225) to match our exact embedded 1.26.60 block palette & wire codec!
-    let nn_probe = probe_nethernet_http(&cfg.host, Some(ip), cfg.port, 3000).await;
-    let proto_ver = PROTOCOL_1_26_60;
-    let (transport, is_nethernet): (Arc<dyn BedrockTransport>, bool) =
-        if nn_probe.supported {
-            let info = nn_probe.info.as_ref().unwrap();
-            let base_url = nn_probe.base_url.as_str();
-            {
-                let mut st = state.lock().unwrap();
-                st.transport_label = "NetherNet WebRTC".into();
+        let identity = if cfg.offline {
+            build_offline_auth(&cfg.username, &kp)?
+        } else {
+            let st_cb = Arc::clone(state);
+            authenticate_xbox_live(&cfg.username, auth_cache_dir, &kp, move |dc| {
+                let mut st = st_cb.lock().unwrap();
+                st.status = "awaiting_auth".into();
+                st.msa_code = Some(dc.clone());
                 st.push_chat(
                     true,
-                    "System",
-                    &format!("NetherNet server detected ({}) — opening WebRTC session...", base_url),
+                    "Xbox Auth",
+                    &format!("Open {} and enter code: {}", dc.verification_uri, dc.user_code),
                     vec![],
                 );
-            }
-            let nn_id = NetherNetIdentity {
-                keypair: &kp,
-                multiplayer_token: &identity.multiplayer_token,
-                domain: "",
-            };
-            let t = NetherNetTransport::connect(base_url, info, Some(&nn_id)).await?;
-            (Arc::new(t), true)
-        } else {
-            {
-                let mut st = state.lock().unwrap();
-                st.transport_label = if proxy_cfg.is_some() {
-                    "RakNet UDP (SOCKS5)".into()
-                } else {
-                    "RakNet UDP".into()
-                };
-            }
-            let t = RakNetTransport::connect(addr, proxy_cfg).await?;
-            (Arc::new(t), false)
+            })
+            .await?
         };
+
+        {
+            let mut st = state.lock().unwrap();
+            st.status = "connecting".into();
+            st.msa_code = None;
+            st.uuid = identity.uuid.clone();
+            st.xuid = identity.xuid.clone();
+            st.skins
+                .ensure_bot_default(&identity.display_name, Some(&identity.uuid));
+        }
+
+        let nn_probe = probe_nethernet_http(&cfg.host, Some(ip), cfg.port, 3000).await;
+        let (transport, is_nethernet): (Arc<dyn BedrockTransport>, bool) =
+            if nn_probe.supported {
+                let info = nn_probe.info.as_ref().unwrap();
+                let base_url = nn_probe.base_url.as_str();
+                {
+                    let mut st = state.lock().unwrap();
+                    st.transport_label = "NetherNet WebRTC".into();
+                    st.push_chat(
+                        true,
+                        "System",
+                        &format!("NetherNet server detected ({}) — opening WebRTC session...", base_url),
+                        vec![],
+                    );
+                }
+                let nn_id = NetherNetIdentity {
+                    keypair: &kp,
+                    multiplayer_token: &identity.multiplayer_token,
+                    domain: "",
+                };
+                let t = NetherNetTransport::connect(base_url, info, Some(&nn_id)).await?;
+                (Arc::new(t), true)
+            } else {
+                {
+                    let mut st = state.lock().unwrap();
+                    st.transport_label = if proxy_cfg.is_some() {
+                        "RakNet UDP (SOCKS5)".into()
+                    } else {
+                        "RakNet UDP".into()
+                    };
+                }
+                let t = RakNetTransport::connect(addr, proxy_cfg).await?;
+                (Arc::new(t), false)
+            };
+
+        Ok::<_, anyhow::Error>((identity, transport, is_nethernet))
+    };
+
+    tokio::pin!(connect_fut);
+    let (identity, transport, is_nethernet) = loop {
+        tokio::select! {
+            res = &mut connect_fut => break res?,
+            cmd = cmd_rx.recv() => {
+                match cmd {
+                    None | Some(BotCmd::Remove) => return Ok(2),
+                    Some(BotCmd::Disconnect) => return Ok(1),
+                    _ => {}
+                }
+            }
+        }
+    };
+    let proto_ver = PROTOCOL_1_26_60;
 
     let client_jwt = build_client_data_jwt(
         &kp,
@@ -1092,6 +1177,10 @@ async fn run_single_session(
 
     let mut tick_counter: u64 = 0;
     let mut phys_interval = tokio::time::interval(std::time::Duration::from_millis(50)); // 20Hz
+    // CRITICAL anti-flag fix: Delay missed ticks instead of bursting PlayerAuthInput packets (avoids Timer/BedrockTimer flags!)
+    phys_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let session_start_ms = Utc::now().timestamp_millis();
+    let mut last_server_rx_ms = session_start_ms;
     let mut last_ping_sent_ms: i64 = 0;
     let mut last_auto_tick_ms: i64 = 0;
     let mut login_sent = false;
@@ -1099,13 +1188,20 @@ async fn run_single_session(
     loop {
         tokio::select! {
             recv = transport.recv_game_packet() => {
-                let frame = match recv? {
-                    Some(f) => f,
-                    None => {
+                let frame = match recv {
+                    Ok(Some(f)) => f,
+                    Ok(None) => {
+                        state.lock().unwrap().push_chat(true, "Disconnect", "Connection closed by server.", vec![]);
+                        transport.close().await;
+                        return Ok(0);
+                    }
+                    Err(e) => {
+                        state.lock().unwrap().push_chat(true, "Disconnect", &format!("Transport receive error: {}", e), vec![]);
                         transport.close().await;
                         return Ok(0);
                     }
                 };
+                last_server_rx_ms = Utc::now().timestamp_millis();
                 let pkts = match codec.decode_frame(&frame) {
                     Ok(v) => v,
                     Err(e) => {
@@ -1177,6 +1273,15 @@ async fn run_single_session(
                                     );
                                     st.status = "spawned".into();
                                     st.connected_at_ms = Utc::now().timestamp_millis();
+                                    st.teleport_grace_ticks = 10;
+                                    st.kb_grace_ticks = 0;
+                                    st.status_effects.clear();
+                                    st.fall_distance = 0.0;
+                                    st.vel_x = 0.0;
+                                    st.vel_y = 0.0;
+                                    st.vel_z = 0.0;
+                                    st.desired_yaw = None;
+                                    st.desired_pitch = None;
                                     st.sell_phase = 0;
                                     st.sell_session_open = false;
                                     st.sell_placed_count = 0;
@@ -1274,26 +1379,65 @@ async fn run_single_session(
                                 }
                             }
                         }
+                        id::TRANSFER => {
+                            let mut br = Reader::new(body);
+                            let dst_host = br.read_string().unwrap_or_default();
+                            let dst_port = br.read_u16_le().unwrap_or(19132);
+                            {
+                                let mut st = state.lock().unwrap();
+                                let reason = format!("Server transfer to {}:{}", dst_host, dst_port);
+                                st.kick_reason = reason.clone();
+                                st.push_chat(true, "Transfer", &reason, vec![]);
+                            }
+                            transport.close().await;
+                            return Ok(0);
+                        }
+                        id::MOB_EFFECT => {
+                            if let Ok(ef) = packets::decode_mob_effect(body) {
+                                let mut st = state.lock().unwrap();
+                                if ef.runtime_entity_id == st.runtime_entity_id {
+                                    let now_ef = Utc::now().timestamp_millis();
+                                    match ef.event_id {
+                                        1 | 2 => {
+                                            let exp = if ef.duration_ticks > 0 {
+                                                now_ef + (ef.duration_ticks as i64) * 50
+                                            } else {
+                                                0
+                                            };
+                                            st.status_effects.insert(ef.effect_id, (ef.amplifier.max(0), exp));
+                                        }
+                                        3 => {
+                                            st.status_effects.remove(&ef.effect_id);
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
                         id::MOVE_PLAYER => {
                             if let Ok(mp) = packets::decode_move_player(body) {
                                 let mut st = state.lock().unwrap();
                                 if mp.runtime_id == st.runtime_entity_id {
                                     if mp.mode == 3 {
                                         // rotation-only update
-                                        st.pitch = mp.pitch;
-                                        st.yaw = mp.yaw;
+                                        st.pitch = mp.pitch.clamp(-89.9, 89.9);
+                                        st.yaw = normalize_yaw(mp.yaw);
                                     } else {
                                         st.pos_x = mp.position[0] as f64;
                                         st.pos_y = mp.position[1] as f64;
                                         st.pos_z = mp.position[2] as f64;
-                                        st.pitch = mp.pitch;
-                                        st.yaw = mp.yaw;
+                                        st.pitch = mp.pitch.clamp(-89.9, 89.9);
+                                        st.yaw = normalize_yaw(mp.yaw);
                                         st.on_ground = mp.on_ground;
                                         if mp.mode == 1 || mp.mode == 2 {
                                             st.vel_x = 0.0;
                                             st.vel_y = 0.0;
                                             st.vel_z = 0.0;
+                                            st.fall_distance = 0.0;
+                                            st.teleport_grace_ticks = 6;
                                             st.pending_handled_teleport = true;
+                                            st.desired_yaw = None;
+                                            st.desired_pitch = None;
                                         }
                                     }
                                 } else if let Some(pl) = st.players.get_mut(&mp.runtime_id) {
@@ -1315,6 +1459,10 @@ async fn run_single_session(
                                     st.vel_y = cp.delta[1] as f64;
                                     st.vel_z = cp.delta[2] as f64;
                                     st.on_ground = cp.on_ground;
+                                    st.teleport_grace_ticks = 3;
+                                    if cp.on_ground {
+                                        st.fall_distance = 0.0;
+                                    }
                                 }
                             }
                         }
@@ -1325,6 +1473,8 @@ async fn run_single_session(
                                     st.vel_x = vel[0] as f64;
                                     st.vel_y = vel[1] as f64;
                                     st.vel_z = vel[2] as f64;
+                                    // Preserve knockback velocity for 12 ticks (prevents AntiKB / VelocityReduction flags!)
+                                    st.kb_grace_ticks = 12;
                                     if vel[1] > 0.05 {
                                         st.on_ground = false;
                                     }
@@ -1616,6 +1766,12 @@ async fn run_single_session(
                                 let mut st = state.lock().unwrap();
                                 st.world.dimension = dim;
                                 st.world.clear();
+                                st.vel_x = 0.0;
+                                st.vel_y = 0.0;
+                                st.vel_z = 0.0;
+                                st.fall_distance = 0.0;
+                                st.teleport_grace_ticks = 12;
+                                st.pending_handled_teleport = true;
                             }
                         }
                         id::CONTAINER_OPEN => {
@@ -1770,7 +1926,11 @@ async fn run_single_session(
                         // otherwise batch replies per incoming frame to avoid packet floods!
                         if matches!(pid, id::NETWORK_SETTINGS | id::SERVER_TO_CLIENT_HANDSHAKE) {
                             if let Ok(out) = codec.encode_packets(&replies) {
-                                let _ = transport.send_game_packet(out).await;
+                                if let Err(e) = transport.send_game_packet(out).await {
+                                    state.lock().unwrap().push_chat(true, "Disconnect", &format!("Handshake send lost: {}", e), vec![]);
+                                    transport.close().await;
+                                    return Ok(0);
+                                }
                             }
                         } else {
                             batch_replies.extend(replies);
@@ -1779,7 +1939,11 @@ async fn run_single_session(
                 }
                 if !batch_replies.is_empty() {
                     if let Ok(out) = codec.encode_packets(&batch_replies) {
-                        let _ = transport.send_game_packet(out).await;
+                        if let Err(e) = transport.send_game_packet(out).await {
+                            state.lock().unwrap().push_chat(true, "Disconnect", &format!("Connection lost (reply send): {}", e), vec![]);
+                            transport.close().await;
+                            return Ok(0);
+                        }
                     }
                 }
             }
@@ -1851,8 +2015,18 @@ async fn run_single_session(
                     }
                     BotCmd::Look { yaw, pitch, dyaw, dpitch } => {
                         let mut st = state.lock().unwrap();
-                        if let Some(y) = yaw { st.yaw = y; } else { st.yaw = (st.yaw + dyaw) % 360.0; }
-                        if let Some(p) = pitch { st.pitch = p.clamp(-89.0, 89.0); } else { st.pitch = (st.pitch + dpitch).clamp(-89.0, 89.0); }
+                        st.desired_yaw = None;
+                        st.desired_pitch = None;
+                        if let Some(y) = yaw {
+                            st.yaw = quantize_gcd_rot(normalize_yaw(y));
+                        } else {
+                            st.yaw = quantize_gcd_rot(normalize_yaw(st.yaw + dyaw));
+                        }
+                        if let Some(p) = pitch {
+                            st.pitch = quantize_gcd_rot(p.clamp(-89.5, 89.5));
+                        } else {
+                            st.pitch = quantize_gcd_rot((st.pitch + dpitch).clamp(-89.5, 89.5));
+                        }
                     }
                     BotCmd::Goto { x, y, z } => {
                         let mut st = state.lock().unwrap();
@@ -1899,8 +2073,17 @@ async fn run_single_session(
                     }
                     BotCmd::SwapSlots { src_zone, src_slot, dst_zone, dst_slot } => {
                         let mut st = state.lock().unwrap();
+                        // Strict slot-index bounds check (avoids InvalidSlot / SlotSpoof flags!)
+                        if !valid_zone_slot(&st, &src_zone, src_slot) || !valid_zone_slot(&st, &dst_zone, dst_slot) {
+                            continue;
+                        }
                         let (src_cid, src_sid, src_cnt) = resolve_zone(&st, &src_zone, src_slot);
                         let (dst_cid, dst_sid, dst_empty) = resolve_zone_dst(&st, &dst_zone, dst_slot);
+                        if src_sid == 0 && src_zone != "container" && is_zone_slot_empty(&st, &src_zone, src_slot) {
+                            continue;
+                        }
+                        let now_sw = Utc::now().timestamp_millis();
+                        st.last_inv_tx_ms = now_sw;
                         let req_id = st.next_stack_req_id;
                         st.next_stack_req_id += 2;
                         if st.container_open {
@@ -1959,8 +2142,12 @@ async fn run_single_session(
                     }
                     BotCmd::ContainerClick(slot) => {
                         let mut st = state.lock().unwrap();
+                        if !st.container_open || (slot as usize) >= st.container_slots.len().max(54) {
+                            continue;
+                        }
                         let req_id = st.next_stack_req_id;
                         st.next_stack_req_id += 2;
+                        st.last_inv_tx_ms = Utc::now().timestamp_millis();
                         let (sid, cnt) = st
                             .container_slots
                             .get(slot as usize)
@@ -2028,7 +2215,7 @@ async fn run_single_session(
                     }
                     BotCmd::BreakCrosshair => {
                         let mut st = state.lock().unwrap();
-                        if let Some(((bx, by, bz), face)) = raycast_solid_block(&st, 4.8) {
+                        if let Some(((bx, by, bz), face)) = raycast_solid_block(&st, 4.45) {
                             let now_ms = Utc::now().timestamp_millis();
                             start_break_task(&mut st, [bx, by, bz], Some(face), now_ms, &mut outgoing);
                         }
@@ -2055,24 +2242,42 @@ async fn run_single_session(
                     }
                     BotCmd::Attack => {
                         let mut st = state.lock().unwrap();
+                        let now_atk = Utc::now().timestamp_millis();
                         // Single click = 1 clean hit/swing (never auto-starts a multi-second break spam loop).
-                        // If a break task is currently running, cancel it cleanly first.
                         if let Some(bt) = st.break_task.take() {
                             if bt.phase >= 1 {
                                 st.pending_abort_break = Some((bt.pos, bt.face));
                             }
                         }
+                        // Humanized 1.9+/Geyser attack cooldown (avoids AttackRate / AttackCooldown / AutoClicker flags!)
+                        if now_atk - st.last_attack_ms < st.next_attack_delay_ms {
+                            continue;
+                        }
+                        st.last_attack_ms = now_atk;
+                        st.next_attack_delay_ms = rand::thread_rng().gen_range(540..=640);
+
                         let rid = st.runtime_entity_id;
                         let ppos = [st.pos_x as f32, st.pos_y as f32, st.pos_z as f32];
+                        // Strict Java/Geyser survival combat reach <= 3.0m + clear line-of-sight (avoids Reach / HitThroughWall / InvalidAttack!)
                         let nearest_ent = st
                             .players
                             .values()
                             .filter_map(|p| {
-                                let d = ((p.x - st.pos_x).powi(2) + (p.y - st.pos_y).powi(2) + (p.z - st.pos_z).powi(2)).sqrt();
-                                if d <= 4.5 { Some((d, p.runtime_id, [p.x as f32, p.y as f32, p.z as f32])) } else { None }
+                                // Closest point on target 0.6x1.8 hitbox from bot eye
+                                let cx = st.pos_x.clamp(p.x - 0.3, p.x + 0.3);
+                                let cy = st.pos_y.clamp(p.y - 1.62, p.y + 0.18);
+                                let cz = st.pos_z.clamp(p.z - 0.3, p.z + 0.3);
+                                let d = ((cx - st.pos_x).powi(2) + (cy - st.pos_y).powi(2) + (cz - st.pos_z).powi(2)).sqrt();
+                                if d <= 3.0 && has_line_of_sight(&st.world, st.pos_x, st.pos_y, st.pos_z, p.x, p.y - 0.45, p.z) {
+                                    Some((d, p.runtime_id, [p.x as f32, (p.y - 0.45) as f32, p.z as f32]))
+                                } else {
+                                    None
+                                }
                             })
                             .min_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
                         if let Some((_, target_rid, tpos)) = nearest_ent {
+                            // Aim toward target chest smoothly (GCD quantized)
+                            aim_smooth_or_step(&mut st, tpos[0] as f64, tpos[1] as f64, tpos[2] as f64, true);
                             let (sl, item) = held_item_v4(&st);
                             if rid != 0 {
                                 outgoing.push(packets::encode_animate_swing(rid));
@@ -2143,7 +2348,11 @@ async fn run_single_session(
                 }
                 if !outgoing.is_empty() {
                     if let Ok(out) = codec.encode_packets(&outgoing) {
-                        let _ = transport.send_game_packet(out).await;
+                        if let Err(e) = transport.send_game_packet(out).await {
+                            state.lock().unwrap().push_chat(true, "Disconnect", &format!("Connection lost (command send): {}", e), vec![]);
+                            transport.close().await;
+                            return Ok(0);
+                        }
                     }
                 }
             }
@@ -2151,6 +2360,38 @@ async fn run_single_session(
             _ = phys_interval.tick() => {
                 tick_counter += 1;
                 let now_ms = Utc::now().timestamp_millis();
+
+                // Real-time disconnect & dead-link watchdog (fixes bots stuck "online" when server drops!)
+                if transport.is_closed() {
+                    state.lock().unwrap().push_chat(true, "Disconnect", "Connection closed by remote server.", vec![]);
+                    transport.close().await;
+                    return Ok(0);
+                }
+                {
+                    let st_status = state.lock().unwrap().status.clone();
+                    let latest_rx = last_server_rx_ms.max(transport.last_rx_ms());
+                    if st_status == "spawned" && now_ms - latest_rx > 22_000 {
+                        state.lock().unwrap().push_chat(
+                            true,
+                            "Disconnect",
+                            "Disconnected: server timed out (no packets received for 22s).",
+                            vec![],
+                        );
+                        transport.close().await;
+                        return Ok(0);
+                    }
+                    if st_status != "spawned" && now_ms - session_start_ms > 25_000 {
+                        state.lock().unwrap().push_chat(
+                            true,
+                            "Disconnect",
+                            "Disconnected: server login handshake timed out (25s).",
+                            vec![],
+                        );
+                        transport.close().await;
+                        return Ok(0);
+                    }
+                }
+
                 let mut outgoing: Vec<Vec<u8>> = Vec::new();
                 let mut alert_msg: Option<(String, String, String)> = None;
                 let mut record_pay_econ: Option<(String, i64)> = None;
@@ -2174,64 +2415,146 @@ async fn run_single_session(
                         let mut mv_z = 0.0f32;
                         let mut used_goto = false;
 
-                        // Hold buttons from UI (W/A/S/D) — Bedrock move_vector.x: +1=Left, -1=Right
-                        if st.hold_forward { mv_z += 1.0; }
-                        if st.hold_back { mv_z -= 1.0; }
-                        if st.hold_left { mv_x += 1.0; }
-                        if st.hold_right { mv_x -= 1.0; }
+                        // Smooth GCD-quantized rotation stepping (avoids RotationPattern / KillAura / InvalidRotation)
+                        step_smooth_rotation(&mut st);
 
-                        // Timed manual move or A* Walk-To (supports 1-block jumps & multi-waypoint path!)
-                        if mv_x.abs() < 0.01 && mv_z.abs() < 0.01 {
-                            if let Some((mx, mz, until)) = st.manual_move {
-                                if now_ms < until {
-                                    mv_x = (-mx) as f32;
-                                    mv_z = mz as f32;
-                                } else {
-                                    st.manual_move = None;
-                                }
-                            } else if let Some((gx, gy, gz)) = st.goto_target {
-                                let dx = gx - st.pos_x;
-                                let dz = gz - st.pos_z;
-                                let dy = gy - st.pos_y;
-                                let dist = (dx * dx + dz * dz).sqrt();
-                                if dist < 0.36 && dy.abs() < 0.85 {
-                                    // Reached current waypoint -> advance to next A* waypoint!
-                                    if !st.path.is_empty() {
-                                        st.path.remove(0);
+                        // Expire finished status effects
+                        st.status_effects.retain(|_, &mut (_, exp)| exp == 0 || now_ms < exp);
+
+                        // Check chunk sync & teleport grace (avoids ChunkLoading / TeleportGrace / Fly / Void fall)
+                        let chunk_ready = st.world.has_chunk_at(st.pos_x, st.pos_z);
+                        let in_tp_grace = st.teleport_grace_ticks > 0;
+                        if st.teleport_grace_ticks > 0 {
+                            st.teleport_grace_ticks -= 1;
+                        }
+                        let in_kb_grace = st.kb_grace_ticks > 0;
+                        if st.kb_grace_ticks > 0 {
+                            st.kb_grace_ticks -= 1;
+                        }
+
+                        // InventoryMove guard: zero movement inputs whenever any UI container/sign/form is open!
+                        let ui_blocking_move = st.container_open || st.sign_editor.open || st.modal_form.open;
+                        let is_eating = st.eat_finish_at_ms > 0 && now_ms < st.eat_finish_at_ms;
+
+                        if !ui_blocking_move && chunk_ready && !in_tp_grace {
+                            // Hold buttons from UI (W/A/S/D) — Bedrock move_vector.x: +1=Left, -1=Right
+                            if st.hold_forward { mv_z += 1.0; }
+                            if st.hold_back { mv_z -= 1.0; }
+                            if st.hold_left { mv_x += 1.0; }
+                            if st.hold_right { mv_x -= 1.0; }
+
+                            // Timed manual move or A* Walk-To (supports 1-block jumps & multi-waypoint path!)
+                            if mv_x.abs() < 0.01 && mv_z.abs() < 0.01 {
+                                if let Some((mx, mz, until)) = st.manual_move {
+                                    if now_ms < until {
+                                        mv_x = (-mx) as f32;
+                                        mv_z = mz as f32;
+                                    } else {
+                                        st.manual_move = None;
                                     }
-                                    if let Some(&next_wp) = st.path.first() {
-                                        st.goto_target = Some(next_wp);
-                                        let ndx = next_wp.0 - st.pos_x;
-                                        let ndz = next_wp.2 - st.pos_z;
-                                        if ndx * ndx + ndz * ndz > 1e-4 {
-                                            st.yaw = (-ndx).atan2(ndz).to_degrees() as f32;
-                                            mv_z = 1.0;
-                                            used_goto = true;
+                                } else if let Some((gx, gy, gz)) = st.goto_target {
+                                    let dx = gx - st.pos_x;
+                                    let dz = gz - st.pos_z;
+                                    let dy = gy - st.pos_y;
+                                    let dist = (dx * dx + dz * dz).sqrt();
+                                    if dist < 0.36 && dy.abs() < 0.85 {
+                                        // Reached current waypoint -> advance to next A* waypoint!
+                                        if !st.path.is_empty() {
+                                            st.path.remove(0);
                                         }
-                                        if st.on_ground && (next_wp.1 - st.pos_y) > 0.35 {
-                                            st.want_jump = true;
+                                        if let Some(&next_wp) = st.path.first() {
+                                            st.goto_target = Some(next_wp);
+                                            let ndx = next_wp.0 - st.pos_x;
+                                            let ndz = next_wp.2 - st.pos_z;
+                                            if ndx * ndx + ndz * ndz > 1e-4 {
+                                                let tgt_yaw = normalize_yaw((-ndx).atan2(ndz).to_degrees() as f32);
+                                                st.desired_yaw = Some(tgt_yaw);
+                                                step_smooth_rotation(&mut st);
+                                                mv_z = 1.0;
+                                                used_goto = true;
+                                            }
+                                            if st.on_ground && (next_wp.1 - st.pos_y) > 0.35 {
+                                                st.want_jump = true;
+                                            }
+                                        } else {
+                                            st.goto_target = None;
+                                            st.goto_goal = None;
+                                            st.vel_x *= 0.546;
+                                            st.vel_z *= 0.546;
                                         }
                                     } else {
-                                        st.goto_target = None;
-                                        st.goto_goal = None;
-                                        st.vel_x *= 0.546;
-                                        st.vel_z *= 0.546;
-                                    }
-                                } else {
-                                    st.yaw = (-dx).atan2(dz).to_degrees() as f32;
-                                    mv_z = 1.0;
-                                    used_goto = true;
-                                    // Automatically jump when climbing a 1-block step up!
-                                    if st.on_ground && dy > 0.35 && dist < 1.45 {
-                                        st.want_jump = true;
+                                        let tgt_yaw = normalize_yaw((-dx).atan2(dz).to_degrees() as f32);
+                                        st.desired_yaw = Some(tgt_yaw);
+                                        step_smooth_rotation(&mut st);
+                                        mv_z = 1.0;
+                                        used_goto = true;
+                                        // Automatically jump when climbing a 1-block step up!
+                                        if st.on_ground && dy > 0.35 && dist < 1.45 {
+                                            st.want_jump = true;
+                                        }
                                     }
                                 }
                             }
+                        } else {
+                            st.want_jump = false;
                         }
 
-                        // Realistic Minecraft Bedrock horizontal velocity + AABB wall collision
+                        // === Full Bedrock 1.26.60 + GeyserMC Physics Simulation ===
+                        // Covers: Speed, AirStrafe, NoSlow, SneakSpeed, EdgeMovement, IceSpeed, SoulSand,
+                        // HoneySpeed, SlimePhysics, Cobweb, LiquidSpeed/WaterWalk/Jesus, FastLadder/Climb,
+                        // AntiKB/VelocityGrace, Status Effects (Speed/Slowness/JumpBoost/Levitation/SlowFalling/DolphinsGrace)
                         let mut horiz_coll = false;
-                        {
+                        let mut jumping = false;
+                        if chunk_ready && !in_tp_grace {
+                            let body_height = if st.hold_sneak { 1.50 } else { 1.80 };
+                            let feet_y = st.pos_y - 1.62;
+                            let bx_i = st.pos_x.floor() as i32;
+                            let by_feet = (feet_y + 0.05).floor() as i32;
+                            let by_under = (feet_y - 0.20).floor() as i32;
+                            let bz_i = st.pos_z.floor() as i32;
+
+                            let in_water = st.world.is_water(bx_i, by_feet, bz_i)
+                                || st.world.is_water(bx_i, by_feet + 1, bz_i);
+                            let in_lava = st.world.is_lava_any(bx_i, by_feet, bz_i)
+                                || st.world.is_lava_any(bx_i, by_feet + 1, bz_i);
+                            let feet_blk = st.world.get_block_name(bx_i, by_feet, bz_i).to_ascii_lowercase();
+                            let under_blk = st.world.get_block_name(bx_i, by_under, bz_i).to_ascii_lowercase();
+
+                            let in_web = feet_blk.contains("web");
+                            let on_climbable = feet_blk.contains("ladder")
+                                || feet_blk.contains("vine")
+                                || feet_blk.contains("scaffolding");
+                            let on_soul_sand = under_blk.contains("soul_sand");
+                            let on_honey = under_blk.contains("honey_block");
+                            let on_slime = under_blk.contains("slime");
+                            let slipperiness: f64 = if !st.on_ground {
+                                1.0
+                            } else if under_blk.contains("blue_ice") {
+                                0.989
+                            } else if under_blk.contains("ice") {
+                                0.98
+                            } else if on_slime {
+                                0.80
+                            } else {
+                                0.60
+                            };
+
+                            // Active potion/status effect multipliers (decoded from MOB_EFFECT packet 28)
+                            let mut effect_spd = 1.0f64;
+                            if let Some(amp) = st.active_effect_amp(1, now_ms) {
+                                // Speed
+                                effect_spd *= 1.0 + 0.20 * (amp + 1) as f64;
+                            }
+                            if let Some(amp) = st.active_effect_amp(2, now_ms) {
+                                // Slowness
+                                effect_spd *= (1.0 - 0.15 * (amp + 1) as f64).max(0.10);
+                            }
+                            let jump_boost_amp = st.active_effect_amp(8, now_ms);
+                            let levitation_amp = st.active_effect_amp(24, now_ms);
+                            let has_slow_falling = st.active_effect_amp(27, now_ms).is_some();
+                            let has_dolphins_grace = st.active_effect_amp(29, now_ms).is_some();
+
+                            // Horizontal velocity & drag
                             let rad = (st.yaw as f64).to_radians();
                             // yaw=0 faces +Z (South); Left is +X (cos, sin), Forward is (-sin, cos)
                             let fx = -rad.sin();
@@ -2239,34 +2562,82 @@ async fn run_single_session(
                             let lx = rad.cos();
                             let lz = rad.sin();
                             let has_input = mv_x.abs() > 0.01 || mv_z.abs() > 0.01;
-                            let drag = if st.on_ground { 0.546f64 } else { 0.91f64 };
-                            let accel = if st.on_ground {
-                                if st.hold_sneak { 0.030f64 } else { 0.098f64 }
+
+                            let slow_mult = if is_eating {
+                                0.35 // NoSlow compliance while eating/using item
+                            } else if st.hold_sneak {
+                                0.30 // Bedrock SneakSpeed compliance
                             } else {
-                                0.038f64
+                                1.0
                             };
+                            let terrain_mult = if in_web {
+                                0.25
+                            } else if on_soul_sand || on_honey {
+                                0.40
+                            } else {
+                                1.0
+                            };
+
+                            let drag = if in_water {
+                                if has_dolphins_grace { 0.96 } else { 0.80 }
+                            } else if in_lava {
+                                0.50
+                            } else if st.on_ground {
+                                slipperiness * 0.91
+                            } else {
+                                0.91
+                            };
+
+                            let base_accel = if in_water || in_lava {
+                                0.02 * effect_spd * slow_mult
+                            } else if st.on_ground {
+                                let slip_ratio = 0.60 / slipperiness;
+                                0.10 * (slip_ratio * slip_ratio * slip_ratio) * effect_spd * slow_mult * terrain_mult
+                            } else {
+                                // Exact vanilla AirStrafe acceleration (0.020 walk, reduced while sneaking/eating)
+                                0.020 * slow_mult
+                            };
+
                             if has_input {
                                 let len = ((mv_x * mv_x + mv_z * mv_z) as f64).sqrt().max(1.0);
                                 let wish_x = (fx * mv_z as f64 + lx * mv_x as f64) / len;
                                 let wish_z = (fz * mv_z as f64 + lz * mv_x as f64) / len;
-                                st.vel_x = st.vel_x * drag + wish_x * accel;
-                                st.vel_z = st.vel_z * drag + wish_z * accel;
+                                st.vel_x = st.vel_x * drag + wish_x * base_accel;
+                                st.vel_z = st.vel_z * drag + wish_z * base_accel;
                             } else {
                                 st.vel_x *= drag;
                                 st.vel_z *= drag;
                                 if st.vel_x.abs() < 0.003 { st.vel_x = 0.0; }
                                 if st.vel_z.abs() < 0.003 { st.vel_z = 0.0; }
                             }
-                            let max_spd = if st.hold_sneak { 0.065f64 } else { 0.215f64 };
-                            let spd = (st.vel_x * st.vel_x + st.vel_z * st.vel_z).sqrt();
-                            if spd > max_spd {
-                                st.vel_x = (st.vel_x / spd) * max_spd;
-                                st.vel_z = (st.vel_z / spd) * max_spd;
+
+                            if in_web {
+                                st.vel_x *= 0.25;
+                                st.vel_z *= 0.25;
                             }
+
+                            // Never clamp away server knockback velocity during kb_grace_ticks (prevents AntiKB flags!)
+                            if !in_kb_grace {
+                                let max_spd = if in_lava {
+                                    0.065 * effect_spd
+                                } else if in_water {
+                                    (if has_dolphins_grace { 0.185 } else { 0.115 }) * effect_spd * slow_mult
+                                } else if on_climbable {
+                                    0.15 * slow_mult
+                                } else {
+                                    0.215 * effect_spd * slow_mult * terrain_mult
+                                };
+                                let spd = (st.vel_x * st.vel_x + st.vel_z * st.vel_z).sqrt();
+                                if spd > max_spd {
+                                    st.vel_x = (st.vel_x / spd) * max_spd;
+                                    st.vel_z = (st.vel_z / spd) * max_spd;
+                                }
+                            }
+
                             if used_goto {
                                 if let Some((gx, gy, gz)) = st.goto_target {
                                     // Don't brake horizontally while jumping onto a higher step
-                                    if (gy - st.pos_y) <= 0.35 && st.path.len() <= 1 {
+                                    if (gy - st.pos_y) <= 0.35 && st.path.len() <= 1 && !in_kb_grace {
                                         let rem = ((gx - st.pos_x).powi(2) + (gz - st.pos_z).powi(2)).sqrt();
                                         let cur_s = (st.vel_x * st.vel_x + st.vel_z * st.vel_z).sqrt();
                                         if cur_s > rem && cur_s > 1e-4 {
@@ -2277,23 +2648,27 @@ async fn run_single_session(
                                 }
                             }
 
-                            let feet_y = st.pos_y - 1.62;
                             if st.vel_x.abs() > 1e-5 {
                                 let nx = st.pos_x + st.vel_x;
-                                if !collides_horizontal(&st.world, nx, feet_y, st.pos_z) {
+                                // EdgeMovement guard: prevent walking off ledges while sneaking on ground
+                                let edge_block = st.hold_sneak && st.on_ground && !in_kb_grace
+                                    && !has_solid_footprint(&st.world, nx, feet_y - 0.08, st.pos_z);
+                                if !edge_block && !collides_horizontal_h(&st.world, nx, feet_y, st.pos_z, body_height) {
                                     st.pos_x = nx;
                                 } else {
                                     st.vel_x = 0.0;
-                                    horiz_coll = true;
+                                    if !edge_block { horiz_coll = true; }
                                 }
                             }
                             if st.vel_z.abs() > 1e-5 {
                                 let nz = st.pos_z + st.vel_z;
-                                if !collides_horizontal(&st.world, st.pos_x, feet_y, nz) {
+                                let edge_block = st.hold_sneak && st.on_ground && !in_kb_grace
+                                    && !has_solid_footprint(&st.world, st.pos_x, feet_y - 0.08, nz);
+                                if !edge_block && !collides_horizontal_h(&st.world, st.pos_x, feet_y, nz, body_height) {
                                     st.pos_z = nz;
                                 } else {
                                     st.vel_z = 0.0;
-                                    horiz_coll = true;
+                                    if !edge_block { horiz_coll = true; }
                                 }
                             }
 
@@ -2301,14 +2676,12 @@ async fn run_single_session(
                             if used_goto && horiz_coll && st.on_ground && st.quarry.state != "running" {
                                 let step_x = st.pos_x + fx * 0.65;
                                 let step_z = st.pos_z + fz * 0.65;
-                                if !collides_horizontal(&st.world, step_x, feet_y + 1.02, step_z) {
+                                if !collides_horizontal_h(&st.world, step_x, feet_y + 1.02, step_z, body_height) {
                                     st.want_jump = true;
                                 }
                             }
 
                             // Stuck recovery:
-                            // - Quarry running: clear goto_target after 4 stuck ticks so Quarry breaks the wall immediately.
-                            // - Manual Walk-To: ignore while mid-jump; if stuck on ground 16 ticks, A* repath once, else stop cleanly.
                             if used_goto && st.on_ground {
                                 let moved_xz = ((st.pos_x - prev_x).powi(2) + (st.pos_z - prev_z).powi(2)).sqrt();
                                 if (horiz_coll || moved_xz < 0.015) && !st.want_jump {
@@ -2350,42 +2723,128 @@ async fn run_single_session(
                             } else if !used_goto {
                                 st.goto_stuck_ticks = 0;
                             }
-                        }
 
-                        // Check ground support every tick across 0.6x0.6 footprint (so bot falls off ledges instead of flying!)
-                        let feet_now = st.pos_y - 1.62;
-                        if st.on_ground && !has_solid_footprint(&st.world, st.pos_x, feet_now - 0.08, st.pos_z) {
-                            st.on_ground = false;
-                        }
+                            // Vertical physics: check ground support across 0.6x0.6 footprint
+                            let feet_now = st.pos_y - 1.62;
+                            if st.on_ground && !has_solid_footprint(&st.world, st.pos_x, feet_now - 0.08, st.pos_z) {
+                                st.on_ground = false;
+                            }
 
-                        let jumping = st.want_jump && st.on_ground;
-                        st.want_jump = false;
-                        if jumping {
-                            st.vel_y = 0.42;
-                            st.on_ground = false;
-                        }
-                        if !st.on_ground || st.vel_y.abs() > 1e-4 {
-                            let next_y = st.pos_y + st.vel_y;
-                            let next_feet = next_y - 1.62;
-                            if st.vel_y > 0.0 {
-                                // Ceiling check
-                                if has_solid_footprint(&st.world, st.pos_x, next_feet + 1.80, st.pos_z) {
+                            if in_water || in_lava {
+                                st.fall_distance = 0.0;
+                                st.on_ground = false;
+                                if st.want_jump {
+                                    st.vel_y = (st.vel_y + 0.04).min(0.18);
+                                    jumping = true;
+                                }
+                                st.want_jump = false;
+                                let next_y = st.pos_y + st.vel_y;
+                                let next_feet = next_y - 1.62;
+                                if st.vel_y > 0.0 && has_solid_footprint(&st.world, st.pos_x, next_feet + body_height, st.pos_z) {
                                     st.vel_y = 0.0;
+                                } else if st.vel_y <= 0.0 {
+                                    if let Some(top_y) = highest_solid_footprint(&st.world, st.pos_x, next_feet - 0.02, st.pos_z) {
+                                        st.pos_y = (top_y + 1) as f64 + 1.62;
+                                        st.vel_y = 0.0;
+                                        st.on_ground = true;
+                                    } else {
+                                        st.pos_y = next_y;
+                                    }
                                 } else {
                                     st.pos_y = next_y;
                                 }
-                                st.vel_y = (st.vel_y - 0.08) * 0.98;
-                            } else {
-                                // Falling / landing check
-                                if let Some(top_y) = highest_solid_footprint(&st.world, st.pos_x, next_feet - 0.02, st.pos_z) {
-                                    st.pos_y = (top_y + 1) as f64 + 1.62;
+                                let liq_drag = if in_water { 0.80 } else { 0.50 };
+                                st.vel_y = (st.vel_y * liq_drag - 0.02).max(-0.5);
+                            } else if on_climbable {
+                                st.fall_distance = 0.0;
+                                if st.want_jump || (has_input && horiz_coll) {
+                                    st.vel_y = 0.18; // Bedrock ladder/vine climb cap (avoids FastLadder/FastClimb!)
+                                } else if st.hold_sneak {
                                     st.vel_y = 0.0;
-                                    st.on_ground = true;
+                                } else {
+                                    st.vel_y = st.vel_y.clamp(-0.15, 0.18);
+                                }
+                                st.want_jump = false;
+                                let next_y = st.pos_y + st.vel_y;
+                                let next_feet = next_y - 1.62;
+                                if st.vel_y > 0.0 && has_solid_footprint(&st.world, st.pos_x, next_feet + body_height, st.pos_z) {
+                                    st.vel_y = 0.0;
+                                } else if st.vel_y < 0.0 {
+                                    if let Some(top_y) = highest_solid_footprint(&st.world, st.pos_x, next_feet - 0.02, st.pos_z) {
+                                        st.pos_y = (top_y + 1) as f64 + 1.62;
+                                        st.vel_y = 0.0;
+                                        st.on_ground = true;
+                                    } else {
+                                        st.pos_y = next_y;
+                                        st.on_ground = false;
+                                    }
                                 } else {
                                     st.pos_y = next_y;
-                                    st.vel_y = ((st.vel_y - 0.08) * 0.98).max(-3.92);
+                                }
+                            } else {
+                                jumping = st.want_jump && st.on_ground && levitation_amp.is_none();
+                                st.want_jump = false;
+                                if jumping {
+                                    let base_jump = if on_honey { 0.20 } else { 0.42 };
+                                    let jb = jump_boost_amp.map(|a| 0.10 * (a + 1) as f64).unwrap_or(0.0);
+                                    st.vel_y = if in_web { 0.05 } else { base_jump + jb };
+                                    st.on_ground = false;
+                                }
+                                if let Some(lev) = levitation_amp {
+                                    st.vel_y += (0.05 * (lev + 1) as f64 - st.vel_y) * 0.20;
+                                    st.on_ground = false;
+                                    st.fall_distance = 0.0;
+                                }
+                                if !st.on_ground || st.vel_y.abs() > 1e-4 {
+                                    let next_y = st.pos_y + st.vel_y;
+                                    let next_feet = next_y - 1.62;
+                                    if st.vel_y > 0.0 {
+                                        if has_solid_footprint(&st.world, st.pos_x, next_feet + body_height, st.pos_z) {
+                                            st.vel_y = 0.0;
+                                        } else {
+                                            st.pos_y = next_y;
+                                        }
+                                        if levitation_amp.is_none() {
+                                            let grav = if has_slow_falling { 0.01 } else { 0.08 };
+                                            st.vel_y = (st.vel_y - grav) * 0.98;
+                                        }
+                                    } else {
+                                        // Falling / landing check
+                                        if let Some(top_y) = highest_solid_footprint(&st.world, st.pos_x, next_feet - 0.02, st.pos_z) {
+                                            let impact_vy = st.vel_y;
+                                            st.pos_y = (top_y + 1) as f64 + 1.62;
+                                            let landed_blk = st.world.get_block_name(bx_i, top_y, bz_i).to_ascii_lowercase();
+                                            if landed_blk.contains("slime") && !st.hold_sneak && impact_vy < -0.20 {
+                                                // SlimePhysics bounce
+                                                st.vel_y = (-impact_vy * 0.80).clamp(0.15, 1.20);
+                                                st.on_ground = false;
+                                            } else {
+                                                st.vel_y = 0.0;
+                                                st.on_ground = true;
+                                            }
+                                            st.fall_distance = 0.0;
+                                        } else {
+                                            let drop_dy = (st.pos_y - next_y).max(0.0);
+                                            st.pos_y = next_y;
+                                            st.fall_distance += drop_dy;
+                                            if levitation_amp.is_none() {
+                                                let grav = if has_slow_falling { 0.01 } else { 0.08 };
+                                                let max_fall = if has_slow_falling { -0.125 } else { -3.92 };
+                                                st.vel_y = ((st.vel_y - grav) * 0.98).max(max_fall);
+                                            }
+                                        }
+                                    }
+                                    if in_web {
+                                        st.vel_y *= 0.05;
+                                        st.fall_distance = 0.0;
+                                    }
                                 }
                             }
+                        } else {
+                            // Frozen during chunk load / teleport grace
+                            st.vel_x = 0.0;
+                            st.vel_y = 0.0;
+                            st.vel_z = 0.0;
                         }
 
                         let mut delta = [
@@ -2495,7 +2954,48 @@ async fn run_single_session(
                             }
                         }
 
-                        // Eat completion (item_release consume) after 1.85s hold
+                        // Execute delayed AutoLava scoop after smooth rotation reaches target (avoids GhostHand/WallInteract/NoSwing!)
+                        if let Some((spos, ready_at)) = st.pending_scoop.take() {
+                            if now_ms < ready_at || st.desired_yaw.is_some() {
+                                st.pending_scoop = Some((spos, ready_at));
+                            } else {
+                                let (sl, item) = held_item_v4(&st);
+                                let ppos = [st.pos_x as f32, st.pos_y as f32, st.pos_z as f32];
+                                let block_rid = st.world.get_runtime_id(spos[0], spos[1], spos[2]).unwrap_or(0);
+                                post_pai_packets.push(packets::encode_inventory_transaction_use_item(
+                                    0, spos, 1, sl as i32, item, ppos, [0.5, 0.5, 0.5], block_rid,
+                                ));
+                                if st.runtime_entity_id != 0 {
+                                    post_pai_packets.push(packets::encode_animate_swing(st.runtime_entity_id));
+                                }
+                                let air_rid = st.world.air_runtime_id();
+                                st.world.set_block(spos[0], spos[1], spos[2], air_rid);
+                            }
+                        }
+
+                        // Execute delayed Auto-Eat start (gives server 150ms to commit hotbar swap before use_item -> avoids SlotSpoof!)
+                        if st.pending_eat_start_ms > 0 && now_ms >= st.pending_eat_start_ms {
+                            st.pending_eat_start_ms = 0;
+                            let sl = st.eat_slot.min(8);
+                            st.selected_hotbar_slot = sl;
+                            let rid = st.runtime_entity_id;
+                            let ppos = [st.pos_x as f32, st.pos_y as f32, st.pos_z as f32];
+                            let (hsl, item) = held_item_v4(&st);
+                            if item.network_id != 0 {
+                                post_pai_packets.push(packets::encode_player_hotbar(hsl as u32));
+                                if rid != 0 {
+                                    post_pai_packets.push(packets::encode_mob_equipment(rid, hsl, item));
+                                }
+                                post_pai_packets.push(packets::encode_inventory_transaction_use_item(
+                                    1, [0, 0, 0], 255, hsl as i32, item, ppos, [0.0, 0.0, 0.0], 0,
+                                ));
+                                // Authentic Bedrock food consume duration (~1.80-1.95s -> avoids FastEat!)
+                                let eat_ms = rand::thread_rng().gen_range(1800..=1950);
+                                st.eat_finish_at_ms = now_ms + eat_ms;
+                            }
+                        }
+
+                        // Eat completion (item_release consume) after full vanilla hold
                         if st.eat_finish_at_ms > 0 && now_ms >= st.eat_finish_at_ms {
                             let esl = st.eat_slot.min(8);
                             st.eat_finish_at_ms = 0;
@@ -2935,15 +3435,15 @@ async fn run_single_session(
                                         st.goto_target = Some((tx, ty, tz));
                                     }
                                     AutoLavaStep::ScoopSource(x, y, z) => {
-                                        aim_at(&mut st, x as f64 + 0.5, y as f64 + 0.85, z as f64 + 0.5);
-                                        let (sl, item) = held_item_v4(&st);
-                                        let ppos = [st.pos_x as f32, st.pos_y as f32, st.pos_z as f32];
-                                        let block_rid = st.world.get_runtime_id(x, y, z).unwrap_or(0);
-                                        outgoing.push(packets::encode_inventory_transaction_use_item(
-                                            0, [x, y, z], 1, sl as i32, item, ppos, [0.5, 0.5, 0.5], block_rid,
-                                        ));
-                                        let air_rid = st.world.air_runtime_id();
-                                        st.world.set_block(x, y, z, air_rid);
+                                        let (dyaw, dpitch) = aim_smooth_or_step(
+                                            &mut st,
+                                            x as f64 + 0.5,
+                                            y as f64 + 0.85,
+                                            z as f64 + 0.5,
+                                            false,
+                                        );
+                                        let wait_ms = if dyaw > 5.0 || dpitch > 5.0 { 160 } else { 60 };
+                                        st.pending_scoop = Some(([x, y, z], now_ms + wait_ms));
                                     }
                                     AutoLavaStep::BridgeAt(x, y, z) => {
                                         let blk_sl = find_building_block_in_hotbar(&st.inventory)
@@ -2971,12 +3471,14 @@ async fn run_single_session(
                             if st.auto_eat
                                 && !st.container_open
                                 && st.eat_finish_at_ms == 0
+                                && st.pending_eat_start_ms == 0
                                 && now_ms - st.last_auto_eat_ms >= 3000
                                 && (st.food < 16.0 || (st.health < 16.0 && st.food < 20.0))
                             {
                                 if let Some(fidx) = find_best_food_slot(&st.inventory) {
                                     st.last_auto_eat_ms = now_ms;
                                     let mut hb = fidx;
+                                    let mut swapped = false;
                                     if fidx >= 9 {
                                         // Move food into an empty hotbar slot (or slot 8)
                                         let target_hb = (0..9).find(|&i| st.inventory[i].empty).unwrap_or(8);
@@ -2990,20 +3492,11 @@ async fn run_single_session(
                                         ));
                                         swap_local_slots(&mut st, "hotbar_and_inventory", fidx as u8, "hotbar_and_inventory", target_hb as u8);
                                         hb = target_hb;
+                                        swapped = true;
                                     }
-                                    st.selected_hotbar_slot = hb as u8;
-                                    let rid = st.runtime_entity_id;
-                                    let ppos = [st.pos_x as f32, st.pos_y as f32, st.pos_z as f32];
-                                    let (sl, item) = held_item_v4(&st);
-                                    outgoing.push(packets::encode_player_hotbar(sl as u32));
-                                    if rid != 0 {
-                                        outgoing.push(packets::encode_mob_equipment(rid, sl, item));
-                                    }
-                                    outgoing.push(packets::encode_inventory_transaction_use_item(
-                                        1, [0, 0, 0], 255, sl as i32, item, ppos, [0.0, 0.0, 0.0], 0,
-                                    ));
-                                    st.eat_slot = sl;
-                                    st.eat_finish_at_ms = now_ms + 1850;
+                                    st.eat_slot = hb as u8;
+                                    // Delay use_item by 160ms if we just swapped from bag -> prevents SlotSpoof/ItemDesync!
+                                    st.pending_eat_start_ms = now_ms + if swapped { 160 } else { 50 };
                                 }
                             }
 
@@ -3034,7 +3527,11 @@ async fn run_single_session(
 
                 if !outgoing.is_empty() {
                     if let Ok(out) = codec.encode_packets(&outgoing) {
-                        let _ = transport.send_game_packet(out).await;
+                        if let Err(e) = transport.send_game_packet(out).await {
+                            state.lock().unwrap().push_chat(true, "Disconnect", &format!("Connection lost (command send): {}", e), vec![]);
+                            transport.close().await;
+                            return Ok(0);
+                        }
                     }
                 }
             }
@@ -3223,29 +3720,117 @@ fn held_item_v4(st: &BotState) -> (u8, packets::ItemV4Ref<'_>) {
 }
 
 fn face_click_pos(face: u8) -> [f32; 3] {
+    let mut rng = rand::thread_rng();
+    let j1: f32 = rng.gen_range(0.43..=0.57);
+    let j2: f32 = rng.gen_range(0.43..=0.57);
     match face {
-        0 => [0.5, 0.0, 0.5], // -Y bottom
-        1 => [0.5, 1.0, 0.5], // +Y top
-        2 => [0.5, 0.5, 0.0], // -Z north
-        3 => [0.5, 0.5, 1.0], // +Z south
-        4 => [0.0, 0.5, 0.5], // -X west
-        5 => [1.0, 0.5, 0.5], // +X east
+        0 => [j1, 0.0, j2], // -Y bottom
+        1 => [j1, 1.0, j2], // +Y top
+        2 => [j1, j2, 0.0], // -Z north
+        3 => [j1, j2, 1.0], // +Z south
+        4 => [0.0, j1, j2], // -X west
+        5 => [1.0, j1, j2], // +X east
         _ => [0.5, 0.5, 0.5],
     }
 }
 
-fn aim_at(st: &mut BotState, tx: f64, ty: f64, tz: f64) -> (f32, f32) {
+/// Normalize yaw strictly into [-180.0, 180.0] (avoids InvalidRotation flags).
+fn normalize_yaw(yaw: f32) -> f32 {
+    if !yaw.is_finite() {
+        return 0.0;
+    }
+    ((yaw + 180.0).rem_euclid(360.0)) - 180.0
+}
+
+/// Quantize rotation delta to realistic Minecraft mouse sensitivity GCD step (~0.15°).
+fn quantize_gcd_rot(deg: f32) -> f32 {
+    const GCD_STEP: f32 = 0.15;
+    (deg / GCD_STEP).round() * GCD_STEP
+}
+
+/// Smoothly step bot yaw/pitch toward `desired_yaw`/`desired_pitch` at max ~36°/tick with GCD alignment.
+fn step_smooth_rotation(st: &mut BotState) {
+    let max_step = 36.0f32;
+    if let Some(ty) = st.desired_yaw {
+        let diff = normalize_yaw(ty - st.yaw);
+        if diff.abs() <= max_step {
+            st.yaw = quantize_gcd_rot(normalize_yaw(ty));
+            st.desired_yaw = None;
+        } else {
+            let step = diff.signum() * max_step;
+            st.yaw = quantize_gcd_rot(normalize_yaw(st.yaw + step));
+        }
+    } else {
+        st.yaw = normalize_yaw(st.yaw);
+    }
+
+    if let Some(tp) = st.desired_pitch {
+        let clamped = tp.clamp(-89.5, 89.5);
+        let diff = clamped - st.pitch;
+        if diff.abs() <= max_step {
+            st.pitch = quantize_gcd_rot(clamped).clamp(-89.5, 89.5);
+            st.desired_pitch = None;
+        } else {
+            let step = diff.signum() * max_step;
+            st.pitch = quantize_gcd_rot((st.pitch + step).clamp(-89.5, 89.5));
+        }
+    } else {
+        st.pitch = st.pitch.clamp(-89.5, 89.5);
+    }
+}
+
+/// Aim smoothly (or step immediately if `immediate_step`) toward `(tx, ty, tz)`.
+/// Returns `(delta_yaw_deg, delta_pitch_deg)` remaining from previous orientation.
+fn aim_smooth_or_step(st: &mut BotState, tx: f64, ty: f64, tz: f64, immediate_step: bool) -> (f32, f32) {
     let prev_yaw = st.yaw;
     let prev_pitch = st.pitch;
     let dx = tx - st.pos_x;
     let dy = ty - st.pos_y;
     let dz = tz - st.pos_z;
     let horiz = (dx * dx + dz * dz).sqrt().max(1e-4);
-    st.yaw = (-dx).atan2(dz).to_degrees() as f32;
-    st.pitch = (-dy).atan2(horiz).to_degrees().clamp(-89.0, 89.0) as f32;
-    let dyaw = (((st.yaw - prev_yaw) + 540.0).rem_euclid(360.0) - 180.0).abs();
-    let dpitch = (st.pitch - prev_pitch).abs();
+    let tyaw = normalize_yaw((-dx).atan2(dz).to_degrees() as f32);
+    let tpitch = (-dy).atan2(horiz).to_degrees().clamp(-89.5, 89.5) as f32;
+    let dyaw = normalize_yaw(tyaw - prev_yaw).abs();
+    let dpitch = (tpitch - prev_pitch).abs();
+
+    st.desired_yaw = Some(tyaw);
+    st.desired_pitch = Some(tpitch);
+    if immediate_step {
+        step_smooth_rotation(st);
+    }
     (dyaw, dpitch)
+}
+
+fn aim_at(st: &mut BotState, tx: f64, ty: f64, tz: f64) -> (f32, f32) {
+    aim_smooth_or_step(st, tx, ty, tz, true)
+}
+
+/// Raycast line-of-sight between two world points (returns false if blocked by an intervening solid block).
+fn has_line_of_sight(world: &WorldTracker, x0: f64, y0: f64, z0: f64, x1: f64, y1: f64, z1: f64) -> bool {
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let dz = z1 - z0;
+    let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+    if dist < 0.25 {
+        return true;
+    }
+    let steps = (dist / 0.15).ceil() as i32;
+    let end_bx = x1.floor() as i32;
+    let end_by = y1.floor() as i32;
+    let end_bz = z1.floor() as i32;
+    for s in 1..steps {
+        let t = (s as f64) / (steps as f64);
+        let px = (x0 + dx * t).floor() as i32;
+        let py = (y0 + dy * t).floor() as i32;
+        let pz = (z0 + dz * t).floor() as i32;
+        if px == end_bx && py == end_by && pz == end_bz {
+            continue;
+        }
+        if world.is_solid(px, py, pz) {
+            return false;
+        }
+    }
+    true
 }
 
 fn pick_open_face(world: &WorldTracker, pos: [i32; 3], eye_x: f64, eye_y: f64, eye_z: f64) -> u8 {
@@ -3373,31 +3958,61 @@ fn start_break_task(
     now_ms: i64,
     outgoing: &mut Vec<Vec<u8>>,
 ) {
+    // Strict survival BlockReach <= 4.5m (GeyserMC / Java compatible)
     let reach = ((pos[0] as f64 + 0.5 - st.pos_x).powi(2)
         + (pos[1] as f64 + 0.5 - st.pos_y).powi(2)
         + (pos[2] as f64 + 0.5 - st.pos_z).powi(2))
     .sqrt();
-    if reach > 5.2 {
-        st.push_chat(true, "Break", &format!("Target ({},{},{}) is out of reach ({:.1}m).", pos[0], pos[1], pos[2], reach), vec![]);
+    if reach > 4.5 {
+        st.push_chat(true, "Break", &format!("Target ({},{},{}) is out of reach ({:.1}m > 4.5m).", pos[0], pos[1], pos[2], reach), vec![]);
         return;
     }
     if !st.world.is_solid(pos[0], pos[1], pos[2]) {
         return;
     }
-    let face = face_opt.unwrap_or_else(|| pick_open_face(&st.world, pos, st.pos_x, st.pos_y, st.pos_z));
+    let face = face_opt.filter(|&f| f <= 5).unwrap_or_else(|| pick_open_face(&st.world, pos, st.pos_x, st.pos_y, st.pos_z));
     let cpos = face_click_pos(face);
-    let (dyaw, dpitch) = aim_at(
-        st,
-        pos[0] as f64 + cpos[0] as f64,
-        pos[1] as f64 + cpos[1] as f64,
-        pos[2] as f64 + cpos[2] as f64,
-    );
+    let aim_x = pos[0] as f64 + cpos[0] as f64;
+    let aim_y = pos[1] as f64 + cpos[1] as f64;
+    let aim_z = pos[2] as f64 + cpos[2] as f64;
+
+    // GhostHand / WallInteract check: verify clear line-of-sight to the targeted face
+    if !has_line_of_sight(&st.world, st.pos_x, st.pos_y, st.pos_z, aim_x, aim_y, aim_z) {
+        return;
+    }
+
+    let (dyaw, dpitch) = aim_smooth_or_step(st, aim_x, aim_y, aim_z, true);
     let bname = st.world.get_block_name(pos[0], pos[1], pos[2]);
     let sl = st.selected_hotbar_slot.min(8);
     let hname = st.inventory.get(sl as usize).map(|s| s.name.clone()).unwrap_or_default();
-    let est_ms = estimate_break_duration_ms(&bname, &hname);
-    let aim_wait = if dyaw > 3.0 || dpitch > 3.0 { 120 } else { 0 };
-    let start_at = now_ms + aim_wait;
+    let mut est_ms = estimate_break_duration_ms(&bname, &hname) as f64;
+
+    // Account for Haste (3), Mining Fatigue (4), airborne (5x), and head underwater (5x) to avoid FastBreak/SpeedMine flags!
+    if let Some(haste) = st.active_effect_amp(3, now_ms) {
+        est_ms /= 1.0 + 0.20 * (haste + 1) as f64;
+    }
+    if let Some(fat) = st.active_effect_amp(4, now_ms) {
+        let slow_f = match fat {
+            0 => 0.30,
+            1 => 0.09,
+            2 => 0.0027,
+            _ => 0.00081,
+        };
+        est_ms /= slow_f;
+    }
+    if !st.on_ground {
+        est_ms *= 5.0;
+    }
+    if st.world.is_water(st.pos_x.floor() as i32, st.pos_y.floor() as i32, st.pos_z.floor() as i32) {
+        est_ms *= 5.0;
+    }
+    let est_ms = (est_ms.ceil() as i64).clamp(150, 35_000);
+
+    // Wait for smooth rotation alignment + minimum 160ms inter-block break cooldown (avoids Nuker/FastBreak!)
+    let turn_ticks = ((dyaw.max(dpitch) / 36.0).ceil() as i64).max(1);
+    let aim_wait = if dyaw > 4.0 || dpitch > 4.0 { (turn_ticks * 55).clamp(110, 360) } else { 50 };
+    let cd_wait = (st.last_block_action_ms + 160 - now_ms).max(0);
+    let start_at = now_ms + aim_wait.max(cd_wait);
     if st.runtime_entity_id != 0 {
         let (_, item) = held_item_v4(st);
         outgoing.push(packets::encode_mob_equipment(st.runtime_entity_id, sl, item));
@@ -3425,14 +4040,29 @@ fn queue_place_block_ext(
     now_ms: i64,
     restore_rot: Option<(f32, f32)>,
 ) {
+    // Strict InvalidFace / AirPlace / BlockReach / BlockClip validation
+    if face > 5 || !st.world.is_solid(ref_pos[0], ref_pos[1], ref_pos[2]) {
+        return;
+    }
+    let dst = offset_by_face(ref_pos, face);
+    if st.world.is_solid(dst[0], dst[1], dst[2]) || overlaps_bot_body(st, dst[0], dst[1], dst[2]) {
+        return;
+    }
     let cpos = face_click_pos(face);
-    let (dyaw, dpitch) = aim_at(
-        st,
-        ref_pos[0] as f64 + cpos[0] as f64,
-        ref_pos[1] as f64 + cpos[1] as f64,
-        ref_pos[2] as f64 + cpos[2] as f64,
-    );
-    let wait_ms = if dyaw > 3.0 || dpitch > 3.0 { 110 } else { 0 };
+    let aim_x = ref_pos[0] as f64 + cpos[0] as f64;
+    let aim_y = ref_pos[1] as f64 + cpos[1] as f64;
+    let aim_z = ref_pos[2] as f64 + cpos[2] as f64;
+    let reach = ((aim_x - st.pos_x).powi(2) + (aim_y - st.pos_y).powi(2) + (aim_z - st.pos_z).powi(2)).sqrt();
+    if reach > 4.5 {
+        return;
+    }
+
+    let (dyaw, dpitch) = aim_smooth_or_step(st, aim_x, aim_y, aim_z, true);
+    let turn_ticks = ((dyaw.max(dpitch) / 36.0).ceil() as i64).max(1);
+    let rot_wait = if dyaw > 4.0 || dpitch > 4.0 { (turn_ticks * 55).clamp(110, 360) } else { 50 };
+    // Enforce >= 180ms inter-place cooldown (avoids FastPlace / Scaffold / Tower flags!)
+    let cd_wait = (st.last_block_action_ms + 180 - now_ms).max(0);
+    let wait_ms = rot_wait.max(cd_wait);
     st.pending_place = Some(PendingPlace {
         ref_pos,
         face,
@@ -3471,9 +4101,9 @@ fn overlaps_bot_body(st: &BotState, bx: i32, by: i32, bz: i32) -> bool {
         && (by as f64 + 1.0) > min_y
 }
 
-fn collides_horizontal(world: &WorldTracker, x: f64, feet_y: f64, z: f64) -> bool {
-    let r = 0.28;
-    let y_samples = [feet_y + 0.10, feet_y + 0.90, feet_y + 1.68];
+fn collides_horizontal_h(world: &WorldTracker, x: f64, feet_y: f64, z: f64, body_height: f64) -> bool {
+    let r = 0.299;
+    let y_samples = [feet_y + 0.08, feet_y + body_height * 0.5, feet_y + body_height - 0.06];
     let corners = [(x - r, z - r), (x + r, z - r), (x - r, z + r), (x + r, z + r)];
     for &ys in &y_samples {
         let by = ys.floor() as i32;
@@ -3487,7 +4117,7 @@ fn collides_horizontal(world: &WorldTracker, x: f64, feet_y: f64, z: f64) -> boo
 }
 
 fn has_solid_footprint(world: &WorldTracker, x: f64, y: f64, z: f64) -> bool {
-    let r = 0.28;
+    let r = 0.299;
     let by = y.floor() as i32;
     let corners = [(x - r, z - r), (x + r, z - r), (x - r, z + r), (x + r, z + r), (x, z)];
     corners.iter().any(|&(cx, cz)| world.is_solid(cx.floor() as i32, by, cz.floor() as i32))
@@ -3507,7 +4137,7 @@ fn highest_solid_footprint(world: &WorldTracker, x: f64, y: f64, z: f64) -> Opti
 /// 2) Directly in front of the bot's head/facing direction along `yaw` (head level -> ground level -> bridge level).
 /// Returns `(ref_pos, face, is_fallback)`.
 fn find_place_target_in_front(st: &BotState) -> Option<([i32; 3], u8, bool)> {
-    if let Some(((bx, by, bz), face)) = raycast_solid_block(st, 4.8) {
+    if let Some(((bx, by, bz), face)) = raycast_solid_block(st, 4.45) {
         let dst = offset_by_face([bx, by, bz], face);
         if !st.world.is_solid(dst[0], dst[1], dst[2]) && !overlaps_bot_body(st, dst[0], dst[1], dst[2]) {
             return Some(([bx, by, bz], face, false));
@@ -3524,8 +4154,6 @@ fn find_place_target_in_front(st: &BotState) -> Option<([i32; 3], u8, bool)> {
     for &dist in &[1.45f64, 2.15f64, 2.85f64] {
         let tx = (st.pos_x + fx * dist).floor() as i32;
         let tz = (st.pos_z + fz * dist).floor() as i32;
-        // Prefer head-level right in front of the bot's head if supported (e.g. stacking on a block in front or against a wall),
-        // else feet/ground level directly in front of the bot, else floor/bridge level ahead.
         for &ty in &[head_y, feet_y, feet_y - 1] {
             if st.world.is_solid(tx, ty, tz) || overlaps_bot_body(st, tx, ty, tz) {
                 continue;
@@ -3534,7 +4162,7 @@ fn find_place_target_in_front(st: &BotState) -> Option<([i32; 3], u8, bool)> {
                 let d2 = (ref_pos[0] as f64 + 0.5 - st.pos_x).powi(2)
                     + (ref_pos[1] as f64 + 0.5 - st.pos_y).powi(2)
                     + (ref_pos[2] as f64 + 0.5 - st.pos_z).powi(2);
-                if d2 <= 4.8 * 4.8 {
+                if d2 <= 4.45 * 4.45 {
                     return Some((ref_pos, face, true));
                 }
             }
@@ -3585,6 +4213,24 @@ fn raycast_solid_block(st: &BotState, max_dist: f64) -> Option<((i32, i32, i32),
         t += step;
     }
     None
+}
+
+fn valid_zone_slot(st: &BotState, zone: &str, slot: u8) -> bool {
+    match zone {
+        "armor" => slot < 4,
+        "offhand" => slot == 0 || slot == 1,
+        "container" => st.container_open && (slot as usize) < st.container_slots.len().max(54),
+        _ => slot < 36,
+    }
+}
+
+fn is_zone_slot_empty(st: &BotState, zone: &str, slot: u8) -> bool {
+    match zone {
+        "armor" => st.armor.get(slot as usize).map(|s| s.empty).unwrap_or(true),
+        "offhand" => st.offhand.empty,
+        "container" => st.container_slots.get(slot as usize).map(|s| s.empty).unwrap_or(true),
+        _ => st.inventory.get(slot as usize).map(|s| s.empty).unwrap_or(true),
+    }
 }
 
 fn zone_to_container_id(zone: &str) -> u8 {
@@ -3657,6 +4303,71 @@ fn swap_local_slots(st: &mut BotState, z1: &str, s1: u8, z2: &str, s2: u8) {
     let b = take_slot(st, z2, s2);
     set_slot(st, z1, s1, b);
     set_slot(st, z2, s2, a);
+}
+
+#[cfg(test)]
+mod anti_flag_tests {
+    use super::*;
+
+    #[test]
+    fn rotation_normalization_gcd_and_smooth_stepping() {
+        assert!((normalize_yaw(270.0) - (-90.0)).abs() < 1e-4);
+        assert!((normalize_yaw(-270.0) - 90.0).abs() < 1e-4);
+        assert_eq!(normalize_yaw(f32::NAN), 0.0);
+
+        let q = quantize_gcd_rot(12.37);
+        assert!(((q / 0.15).round() * 0.15 - q).abs() < 1e-4);
+
+        let cfg = BotConfig {
+            username: "Tester".into(),
+            host: "127.0.0.1".into(),
+            port: 19132,
+            version: "1.26.60".into(),
+            offline: true,
+            proxy_id: None,
+        };
+        let mut st = BotState::new("t1".into(), cfg, "Direct".into());
+        st.yaw = 0.0;
+        st.pitch = 0.0;
+        st.desired_yaw = Some(150.0);
+        st.desired_pitch = Some(60.0);
+        step_smooth_rotation(&mut st);
+        // Must step smoothly <= 36 deg/tick (never 150 deg instant snap!)
+        assert!(st.yaw > 0.0 && st.yaw <= 36.15);
+        assert!(st.pitch > 0.0 && st.pitch <= 36.15);
+        assert!(st.desired_yaw.is_some());
+        for _ in 0..5 {
+            step_smooth_rotation(&mut st);
+        }
+        assert!(st.desired_yaw.is_none());
+        assert!((st.yaw - 150.0).abs() < 0.2);
+    }
+
+    #[test]
+    fn line_of_sight_and_slot_validation_enforce_anti_flag_rules() {
+        let mut world = WorldTracker::new();
+        let stone_rid = crate::world::palette::PALETTE.find_first_state("stone").unwrap_or(1);
+        world.set_block(2, 65, 0, stone_rid);
+        // Wall at x=2 blocks LOS from (0.5, 65.5, 0.5) to (4.5, 65.5, 0.5)
+        assert!(!has_line_of_sight(&world, 0.5, 65.5, 0.5, 4.5, 65.5, 0.5));
+        // Clear line at y=67 passes
+        assert!(has_line_of_sight(&world, 0.5, 67.5, 0.5, 4.5, 67.5, 0.5));
+
+        let cfg = BotConfig {
+            username: "Tester".into(),
+            host: "127.0.0.1".into(),
+            port: 19132,
+            version: "1.26.60".into(),
+            offline: true,
+            proxy_id: None,
+        };
+        let st = BotState::new("t2".into(), cfg, "Direct".into());
+        assert!(valid_zone_slot(&st, "inventory", 35));
+        assert!(!valid_zone_slot(&st, "inventory", 36));
+        assert!(valid_zone_slot(&st, "armor", 3));
+        assert!(!valid_zone_slot(&st, "armor", 4));
+        assert!(!valid_zone_slot(&st, "container", 0)); // container is closed!
+    }
 }
 
 #[cfg(test)]

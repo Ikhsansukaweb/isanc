@@ -9,21 +9,31 @@ use obfstr::obfstr;
 use rand::Rng;
 use serde::Deserialize;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
-use tokio::sync::{mpsc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::{mpsc, Mutex, Notify};
 use tokio::time::timeout;
 use webrtc::api::setting_engine::SettingEngine;
 use webrtc::api::APIBuilder;
 use webrtc::dtls::extension::extension_use_srtp::SrtpProtectionProfile;
 use webrtc::data_channel::data_channel_init::RTCDataChannelInit;
 use webrtc::data_channel::data_channel_message::DataChannelMessage;
+use webrtc::data_channel::data_channel_state::RTCDataChannelState;
 use webrtc::data_channel::RTCDataChannel;
+use webrtc::ice_transport::ice_connection_state::RTCIceConnectionState;
 use webrtc::ice_transport::ice_server::RTCIceServer;
 use webrtc::peer_connection::configuration::RTCConfiguration;
+use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
 use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
 use webrtc::peer_connection::RTCPeerConnection;
+
+fn now_utc_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -255,6 +265,8 @@ pub struct NetherNetTransport {
     reliable_dc: Arc<RTCDataChannel>,
     rx_in: Mutex<mpsc::Receiver<Vec<u8>>>,
     closed: Arc<AtomicBool>,
+    close_notify: Arc<Notify>,
+    last_rx_ms: Arc<AtomicI64>,
     label_str: String,
 }
 
@@ -338,9 +350,13 @@ impl NetherNetTransport {
         let (tx_in, rx_in) = mpsc::channel::<Vec<u8>>(512);
         let (tx_open, mut rx_open) = mpsc::channel::<()>(2);
         let closed = Arc::new(AtomicBool::new(false));
+        let close_notify = Arc::new(Notify::new());
+        let last_rx_ms = Arc::new(AtomicI64::new(now_utc_ms()));
 
         let tx_open_c = tx_open.clone();
+        let last_rx_open = last_rx_ms.clone();
         reliable_dc.on_open(Box::new(move || {
+            last_rx_open.store(now_utc_ms(), Ordering::Relaxed);
             let tx = tx_open_c.clone();
             Box::pin(async move {
                 let _ = tx.send(()).await;
@@ -351,7 +367,9 @@ impl NetherNetTransport {
         // Byte 0 = remaining segments (0 = final/complete segment), followed by segment bytes.
         let seg_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
         let tx_in_c = tx_in.clone();
+        let last_rx_msg = last_rx_ms.clone();
         reliable_dc.on_message(Box::new(move |msg: DataChannelMessage| {
+            last_rx_msg.store(now_utc_ms(), Ordering::Relaxed);
             let tx = tx_in_c.clone();
             let sb = seg_buf.clone();
             Box::pin(async move {
@@ -377,9 +395,50 @@ impl NetherNetTransport {
             })
         }));
 
-        let closed_c = closed.clone();
+        // Wake up recv_game_packet IMMEDIATELY when WebRTC DataChannel, PeerConnection, or ICE drops!
+        let closed_dc = closed.clone();
+        let notify_dc = close_notify.clone();
         reliable_dc.on_close(Box::new(move || {
-            closed_c.store(true, Ordering::Relaxed);
+            closed_dc.store(true, Ordering::Release);
+            notify_dc.notify_waiters();
+            Box::pin(async {})
+        }));
+
+        let closed_err = closed.clone();
+        let notify_err = close_notify.clone();
+        reliable_dc.on_error(Box::new(move |_err| {
+            closed_err.store(true, Ordering::Release);
+            notify_err.notify_waiters();
+            Box::pin(async {})
+        }));
+
+        let closed_pc = closed.clone();
+        let notify_pc = close_notify.clone();
+        pc.on_peer_connection_state_change(Box::new(move |st: RTCPeerConnectionState| {
+            if matches!(
+                st,
+                RTCPeerConnectionState::Disconnected
+                    | RTCPeerConnectionState::Failed
+                    | RTCPeerConnectionState::Closed
+            ) {
+                closed_pc.store(true, Ordering::Release);
+                notify_pc.notify_waiters();
+            }
+            Box::pin(async {})
+        }));
+
+        let closed_ice = closed.clone();
+        let notify_ice = close_notify.clone();
+        pc.on_ice_connection_state_change(Box::new(move |st: RTCIceConnectionState| {
+            if matches!(
+                st,
+                RTCIceConnectionState::Disconnected
+                    | RTCIceConnectionState::Failed
+                    | RTCIceConnectionState::Closed
+            ) {
+                closed_ice.store(true, Ordering::Release);
+                notify_ice.notify_waiters();
+            }
             Box::pin(async {})
         }));
 
@@ -467,6 +526,8 @@ impl NetherNetTransport {
             reliable_dc,
             rx_in: Mutex::new(rx_in),
             closed,
+            close_notify,
+            last_rx_ms,
             label_str: format!("NetherNet HTTP ({motd})"),
         })
     }
@@ -475,7 +536,7 @@ impl NetherNetTransport {
 #[async_trait]
 impl BedrockTransport for NetherNetTransport {
     async fn send_game_packet(&self, payload: Vec<u8>) -> Result<()> {
-        if self.closed.load(Ordering::Relaxed) {
+        if self.is_closed() {
             bail!("NetherNet transport tertutup");
         }
         // Strip leading 0xFE if present (NetherNet wraps batch directly in DataChannel segments)
@@ -496,24 +557,66 @@ impl BedrockTransport for NetherNetTransport {
             let mut seg = Vec::with_capacity(1 + ch.len());
             seg.push(rem);
             seg.extend_from_slice(ch);
-            self.reliable_dc.send(&Bytes::from(seg)).await?;
+            if let Err(e) = self.reliable_dc.send(&Bytes::from(seg)).await {
+                self.closed.store(true, Ordering::Release);
+                self.close_notify.notify_waiters();
+                return Err(e.into());
+            }
         }
         Ok(())
     }
 
     async fn recv_game_packet(&self) -> Result<Option<Vec<u8>>> {
+        if self.is_closed() {
+            return Ok(None);
+        }
         let mut rx = self.rx_in.lock().await;
-        Ok(rx.recv().await)
+        if let Ok(pkt) = rx.try_recv() {
+            return Ok(Some(pkt));
+        }
+        if self.is_closed() {
+            return Ok(None);
+        }
+        tokio::select! {
+            biased;
+            _ = self.close_notify.notified() => Ok(None),
+            res = rx.recv() => Ok(res),
+        }
     }
 
     async fn close(&self) {
-        self.closed.store(true, Ordering::Relaxed);
+        self.closed.store(true, Ordering::Release);
+        self.close_notify.notify_waiters();
         let _ = self.reliable_dc.close().await;
         let _ = self.pc.close().await;
     }
 
     fn label(&self) -> String {
         self.label_str.clone()
+    }
+
+    fn is_closed(&self) -> bool {
+        if self.closed.load(Ordering::Acquire) {
+            return true;
+        }
+        if matches!(
+            self.reliable_dc.ready_state(),
+            RTCDataChannelState::Closing | RTCDataChannelState::Closed
+        ) || matches!(
+            self.pc.connection_state(),
+            RTCPeerConnectionState::Disconnected
+                | RTCPeerConnectionState::Failed
+                | RTCPeerConnectionState::Closed
+        ) {
+            self.closed.store(true, Ordering::Release);
+            self.close_notify.notify_waiters();
+            return true;
+        }
+        false
+    }
+
+    fn last_rx_ms(&self) -> i64 {
+        self.last_rx_ms.load(Ordering::Relaxed)
     }
 }
 

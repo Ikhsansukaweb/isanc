@@ -190,6 +190,13 @@ impl WorldTracker {
         self.chunks.len()
     }
 
+    #[inline]
+    pub fn has_chunk_at(&self, x: f64, z: f64) -> bool {
+        let cx = (x.floor() as i32).div_euclid(16);
+        let cz = (z.floor() as i32).div_euclid(16);
+        self.chunks.contains_key(&(cx, cz))
+    }
+
     pub fn set_block(&mut self, x: i32, y: i32, z: i32, runtime_id: u32) {
         self.overrides.insert((x, y, z), runtime_id);
         let cx = x.div_euclid(16);

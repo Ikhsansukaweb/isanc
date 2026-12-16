@@ -1,15 +1,15 @@
 use crate::transport::socks5_udp::{Socks5Config, Socks5UdpSocket};
 use crate::transport::BedrockTransport;
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 use async_trait::async_trait;
 use rand::Rng;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::UdpSocket;
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, Mutex, Notify};
 use tokio::time::timeout;
 
 pub const RAKNET_MAGIC: [u8; 16] = [
@@ -134,6 +134,8 @@ pub struct RakNetTransport {
     tx_out: mpsc::Sender<Vec<u8>>,
     rx_in: Mutex<mpsc::Receiver<Vec<u8>>>,
     closed: Arc<AtomicBool>,
+    close_notify: Arc<Notify>,
+    last_rx_ms: Arc<AtomicI64>,
     rtt_ms_atomic: Arc<AtomicI32>,
     label_str: String,
 }
@@ -295,9 +297,13 @@ impl RakNetTransport {
         }
 
         // Spawn background RX/TX/keepalive/resend loop
+        let close_notify = Arc::new(Notify::new());
+        let last_rx_ms = Arc::new(AtomicI64::new(now_ms_i64()));
         let b_rx = backend.clone();
         let ss_rx = send_state.clone();
         let closed_rx = closed.clone();
+        let notify_rx = close_notify.clone();
+        let last_rx_bg = last_rx_ms.clone();
         let rtt_rx = rtt_ms_atomic.clone();
         let tx_in_bg = tx_in.clone();
         tokio::spawn(async move {
@@ -305,114 +311,131 @@ impl RakNetTransport {
             let mut split_map: HashMap<u16, SplitEntry> = HashMap::new();
             let mut last_ping = Instant::now();
             let mut last_resend = Instant::now();
+            let mut last_rx = Instant::now();
             let mut ack_batch: Vec<u32> = Vec::new();
             let mut expected_in_seq: Option<u32> = None;
             let mut missing_in_seqs: BTreeSet<u32> = BTreeSet::new();
 
             loop {
-                if closed_rx.load(Ordering::Relaxed) {
+                if closed_rx.load(Ordering::Acquire) {
                     break;
                 }
                 tokio::select! {
                     recv_res = timeout(Duration::from_millis(50), b_rx.recv(&mut rx_buf)) => {
-                        if let Ok(Ok(n)) = recv_res {
-                            if n == 0 { continue; }
-                            let pid = rx_buf[0];
-                            if (0x80..=0x8f).contains(&pid) && n >= 4 {
-                                let seq = get_u24_le(&rx_buf[1..4]);
-                                ack_batch.push(seq);
-                                if ack_batch.len() >= 8 {
-                                    let _ = Self::send_ack_list(&b_rx, &ack_batch).await;
-                                    ack_batch.clear();
-                                }
-                                // Track missing incoming datagram sequences and NACK gaps promptly
-                                match expected_in_seq {
-                                    None => {
-                                        expected_in_seq = Some(seq.wrapping_add(1) & 0x00ff_ffff);
+                        match recv_res {
+                            Ok(Ok(n)) => {
+                                if n == 0 { continue; }
+                                last_rx = Instant::now();
+                                last_rx_bg.store(now_ms_i64(), Ordering::Relaxed);
+                                let pid = rx_buf[0];
+                                if (0x80..=0x8f).contains(&pid) && n >= 4 {
+                                    let seq = get_u24_le(&rx_buf[1..4]);
+                                    ack_batch.push(seq);
+                                    if ack_batch.len() >= 8 {
+                                        let _ = Self::send_ack_list(&b_rx, &ack_batch).await;
+                                        ack_batch.clear();
                                     }
-                                    Some(exp) => {
-                                        missing_in_seqs.remove(&seq);
-                                        let diff = seq.wrapping_sub(exp) & 0x00ff_ffff;
-                                        if diff == 0 {
+                                    // Track missing incoming datagram sequences and NACK gaps promptly
+                                    match expected_in_seq {
+                                        None => {
                                             expected_in_seq = Some(seq.wrapping_add(1) & 0x00ff_ffff);
-                                        } else if diff < 128 {
-                                            let mut newly_missing = Vec::new();
-                                            for step in 0..diff.min(64) {
-                                                let m = exp.wrapping_add(step) & 0x00ff_ffff;
-                                                missing_in_seqs.insert(m);
-                                                newly_missing.push(m);
-                                            }
-                                            if !newly_missing.is_empty() {
-                                                let _ = Self::send_nack_list(&b_rx, &newly_missing).await;
-                                            }
-                                            expected_in_seq = Some(seq.wrapping_add(1) & 0x00ff_ffff);
-                                            while missing_in_seqs.len() > 128 {
-                                                if let Some(&first) = missing_in_seqs.iter().next() {
-                                                    missing_in_seqs.remove(&first);
+                                        }
+                                        Some(exp) => {
+                                            missing_in_seqs.remove(&seq);
+                                            let diff = seq.wrapping_sub(exp) & 0x00ff_ffff;
+                                            if diff == 0 {
+                                                expected_in_seq = Some(seq.wrapping_add(1) & 0x00ff_ffff);
+                                            } else if diff < 128 {
+                                                let mut newly_missing = Vec::new();
+                                                for step in 0..diff.min(64) {
+                                                    let m = exp.wrapping_add(step) & 0x00ff_ffff;
+                                                    missing_in_seqs.insert(m);
+                                                    newly_missing.push(m);
+                                                }
+                                                if !newly_missing.is_empty() {
+                                                    let _ = Self::send_nack_list(&b_rx, &newly_missing).await;
+                                                }
+                                                expected_in_seq = Some(seq.wrapping_add(1) & 0x00ff_ffff);
+                                                while missing_in_seqs.len() > 128 {
+                                                    if let Some(&first) = missing_in_seqs.iter().next() {
+                                                        missing_in_seqs.remove(&first);
+                                                    }
                                                 }
                                             }
                                         }
                                     }
-                                }
-                                let frames = Self::parse_frameset(&rx_buf[4..n], &mut split_map);
-                                for f in frames {
-                                    if f.is_empty() { continue; }
-                                    match f[0] {
-                                        0x00 if f.len() >= 9 => {
-                                            // ConnectedPing -> ConnectedPong (0x03)
-                                            let mut pong = Vec::with_capacity(17);
-                                            pong.push(0x03);
-                                            pong.extend_from_slice(&f[1..9]);
-                                            pong.extend_from_slice(&now_ms_i64().to_be_bytes());
-                                            let _ = Self::send_reliable_frame(&b_rx, &ss_rx, &pong).await;
-                                        }
-                                        0x03 if f.len() >= 9 => {
-                                            // ConnectedPong -> compute clean RakNet RTT without fake Bedrock latency packets
-                                            let ping_ts = i64::from_be_bytes(f[1..9].try_into().unwrap_or([0; 8]));
-                                            let rtt = (now_ms_i64() - ping_ts).clamp(1, 9999) as i32;
-                                            rtt_rx.store(rtt, Ordering::Relaxed);
-                                        }
-                                        0x03 => {}
-                                        0x15 => {
-                                            // DisconnectNotification
-                                            closed_rx.store(true, Ordering::Relaxed);
-                                            break;
-                                        }
-                                        0xfe => {
-                                            if tx_in_bg.send(f).await.is_err() {
-                                                closed_rx.store(true, Ordering::Relaxed);
+                                    let frames = Self::parse_frameset(&rx_buf[4..n], &mut split_map);
+                                    for f in frames {
+                                        if f.is_empty() { continue; }
+                                        match f[0] {
+                                            0x00 if f.len() >= 9 => {
+                                                // ConnectedPing -> ConnectedPong (0x03)
+                                                let mut pong = Vec::with_capacity(17);
+                                                pong.push(0x03);
+                                                pong.extend_from_slice(&f[1..9]);
+                                                pong.extend_from_slice(&now_ms_i64().to_be_bytes());
+                                                let _ = Self::send_reliable_frame(&b_rx, &ss_rx, &pong).await;
+                                            }
+                                            0x03 if f.len() >= 9 => {
+                                                // ConnectedPong -> compute clean RakNet RTT without fake Bedrock latency packets
+                                                let ping_ts = i64::from_be_bytes(f[1..9].try_into().unwrap_or([0; 8]));
+                                                let rtt = (now_ms_i64() - ping_ts).clamp(1, 9999) as i32;
+                                                rtt_rx.store(rtt, Ordering::Relaxed);
+                                            }
+                                            0x03 => {}
+                                            0x15 => {
+                                                // DisconnectNotification
+                                                closed_rx.store(true, Ordering::Release);
                                                 break;
                                             }
+                                            0xfe => {
+                                                if tx_in_bg.send(f).await.is_err() {
+                                                    closed_rx.store(true, Ordering::Release);
+                                                    break;
+                                                }
+                                            }
+                                            _ => {}
                                         }
-                                        _ => {}
+                                    }
+                                } else if pid == 0xc0 && n >= 3 {
+                                    // ACK: remove acknowledged seqs from resend cache
+                                    let acks = Self::parse_ack_nack(&rx_buf[1..n]);
+                                    let mut st = ss_rx.lock().await;
+                                    for seq in acks {
+                                        st.sent_cache.remove(&seq);
+                                    }
+                                } else if pid == 0xa0 && n >= 3 {
+                                    // NACK: retransmit requested seqs immediately
+                                    let nacks = Self::parse_ack_nack(&rx_buf[1..n]);
+                                    let to_resend: Vec<Vec<u8>> = {
+                                        let st = ss_rx.lock().await;
+                                        nacks.into_iter().filter_map(|s| st.sent_cache.get(&s).map(|v| v.1.clone())).collect()
+                                    };
+                                    for pkt in to_resend {
+                                        let _ = b_rx.send(&pkt).await;
                                     }
                                 }
-                            } else if pid == 0xc0 && n >= 3 {
-                                // ACK: remove acknowledged seqs from resend cache
-                                let acks = Self::parse_ack_nack(&rx_buf[1..n]);
-                                let mut st = ss_rx.lock().await;
-                                for seq in acks {
-                                    st.sent_cache.remove(&seq);
-                                }
-                            } else if pid == 0xa0 && n >= 3 {
-                                // NACK: retransmit requested seqs immediately
-                                let nacks = Self::parse_ack_nack(&rx_buf[1..n]);
-                                let to_resend: Vec<Vec<u8>> = {
-                                    let st = ss_rx.lock().await;
-                                    nacks.into_iter().filter_map(|s| st.sent_cache.get(&s).map(|v| v.1.clone())).collect()
-                                };
-                                for pkt in to_resend {
-                                    let _ = b_rx.send(&pkt).await;
-                                }
                             }
+                            Ok(Err(_)) => {
+                                // Fatal UDP socket error -> server/network link dropped
+                                closed_rx.store(true, Ordering::Release);
+                                break;
+                            }
+                            Err(_) => {}
                         }
                     }
                     Some(out_pkt) = rx_out.recv() => {
                         if let Err(_) = Self::send_reliable_frame(&b_rx, &ss_rx, &out_pkt).await {
-                            closed_rx.store(true, Ordering::Relaxed);
+                            closed_rx.store(true, Ordering::Release);
                             break;
                         }
                     }
+                }
+
+                // Dead-link watchdog: if server sends zero datagrams/pongs for 18s -> disconnect!
+                if last_rx.elapsed() >= Duration::from_secs(18) {
+                    closed_rx.store(true, Ordering::Release);
+                    break;
                 }
 
                 if !ack_batch.is_empty() {
@@ -426,7 +449,10 @@ impl RakNetTransport {
                     let mut cp = Vec::with_capacity(9);
                     cp.push(0x00);
                     cp.extend_from_slice(&now_ms_i64().to_be_bytes());
-                    let _ = Self::send_reliable_frame(&b_rx, &ss_rx, &cp).await;
+                    if Self::send_reliable_frame(&b_rx, &ss_rx, &cp).await.is_err() {
+                        closed_rx.store(true, Ordering::Release);
+                        break;
+                    }
                 }
 
                 // Periodic resend of unacked frames > 350ms + prune stale splits
@@ -454,6 +480,8 @@ impl RakNetTransport {
                     }
                 }
             }
+            closed_rx.store(true, Ordering::Release);
+            notify_rx.notify_waiters();
         });
 
         let label_str = if socks5.is_some() {
@@ -465,6 +493,8 @@ impl RakNetTransport {
             tx_out,
             rx_in: Mutex::new(rx_in),
             closed,
+            close_notify,
+            last_rx_ms,
             rtt_ms_atomic,
             label_str,
         })
@@ -680,19 +710,38 @@ impl RakNetTransport {
 #[async_trait]
 impl BedrockTransport for RakNetTransport {
     async fn send_game_packet(&self, payload: Vec<u8>) -> Result<()> {
-        if self.closed.load(Ordering::Relaxed) {
+        if self.closed.load(Ordering::Acquire) {
             bail!("RakNet transport tertutup");
         }
-        self.tx_out.send(payload).await.context("RakNet send channel closed")
+        if let Err(e) = self.tx_out.send(payload).await {
+            self.closed.store(true, Ordering::Release);
+            self.close_notify.notify_waiters();
+            return Err(anyhow::anyhow!("RakNet send channel closed: {}", e));
+        }
+        Ok(())
     }
 
     async fn recv_game_packet(&self) -> Result<Option<Vec<u8>>> {
+        if self.closed.load(Ordering::Acquire) {
+            return Ok(None);
+        }
         let mut rx = self.rx_in.lock().await;
-        Ok(rx.recv().await)
+        if let Ok(pkt) = rx.try_recv() {
+            return Ok(Some(pkt));
+        }
+        if self.closed.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        tokio::select! {
+            biased;
+            _ = self.close_notify.notified() => Ok(None),
+            res = rx.recv() => Ok(res),
+        }
     }
 
     async fn close(&self) {
-        self.closed.store(true, Ordering::Relaxed);
+        self.closed.store(true, Ordering::Release);
+        self.close_notify.notify_waiters();
         let _ = self.tx_out.try_send(vec![0x15]);
     }
 
@@ -703,6 +752,14 @@ impl BedrockTransport for RakNetTransport {
     fn rtt_ms(&self) -> Option<i32> {
         let v = self.rtt_ms_atomic.load(Ordering::Relaxed);
         if v > 0 { Some(v) } else { None }
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    fn last_rx_ms(&self) -> i64 {
+        self.last_rx_ms.load(Ordering::Relaxed)
     }
 }
 

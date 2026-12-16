@@ -2697,13 +2697,39 @@ static void render_subtab_profile(UiState& ui, const BotSnapshot& b, const Backe
             ImGui::TableNextRow();
             ImGui::TableNextColumn();
             if (AccentButton("Save Profile", ImVec2(-1, 30))) {
-                g_backend.post_async("/api/profiles", build_profile_payload());
-                ui.show_toast("Profile saved");
+                auto payload = build_profile_payload();
+                for (const auto& pr : snap.profiles) {
+                    if (to_lower(pr.username) == to_lower(b.username) &&
+                        to_lower(pr.host) == to_lower(ui.prof_host) &&
+                        pr.port == ui.prof_port) {
+                        payload.obj["id"] = mini_json::Value::make_str(pr.id);
+                        break;
+                    }
+                }
+                g_backend.post_async("/api/profiles", payload, [&ui](const HttpResponse& r) {
+                    if (r.ok) {
+                        ui.show_toast("Profile saved");
+                    } else {
+                        ui.show_toast(r.error.empty() ? "Failed to save profile" : r.error.c_str());
+                    }
+                });
             }
             ImGui::TableNextColumn();
             if (SubtleButton("Save & Reconnect", ImVec2(-1, 30))) {
                 auto payload = build_profile_payload();
-                g_backend.post_async("/api/profiles", payload);
+                for (const auto& pr : snap.profiles) {
+                    if (to_lower(pr.username) == to_lower(b.username) &&
+                        to_lower(pr.host) == to_lower(ui.prof_host) &&
+                        pr.port == ui.prof_port) {
+                        payload.obj["id"] = mini_json::Value::make_str(pr.id);
+                        break;
+                    }
+                }
+                g_backend.post_async("/api/profiles", payload, [&ui](const HttpResponse& r) {
+                    if (!r.ok) {
+                        ui.show_toast(r.error.empty() ? "Failed to save profile" : r.error.c_str());
+                    }
+                });
                 post_bot(b.id, "/reconnect", payload);
                 ui.show_toast("Saving & reconnecting...");
             }

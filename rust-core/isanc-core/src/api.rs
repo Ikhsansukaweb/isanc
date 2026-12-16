@@ -210,17 +210,124 @@ pub fn dispatch(core: &IsancCore, method: &str, raw_path: &str, body_str: &str) 
                 return err_json(400, format!("Token akun tidak valid: {}", e));
             }
         }
+        let port = body.get("port").and_then(|v| v.as_u64()).unwrap_or(19132) as u16;
+        let version = body
+            .get("version")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("1.26.60")
+            .to_string();
+        let offline = body.get("offline").and_then(|v| v.as_bool()).unwrap_or(false);
+        let proxy_id = body
+            .get("proxyId")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let req_id = body.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(String::from);
+
+        // Merge with existing saved profile (if any) & auto-save profile unless saveProfile==false
+        let existing_prof = core
+            .store
+            .read()
+            .unwrap()
+            .find_profile(req_id.as_deref(), &username, &host, port);
+        let auto_sell = body
+            .get("autoSell")
+            .and_then(|v| v.as_bool())
+            .unwrap_or_else(|| existing_prof.as_ref().map(|p| p.auto_sell).unwrap_or(false));
+        let auto_pay = body
+            .get("autoPay")
+            .and_then(|v| v.as_bool())
+            .unwrap_or_else(|| existing_prof.as_ref().map(|p| p.auto_pay).unwrap_or(false));
+        let auto_pay_target = body
+            .get("autoPayTarget")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| existing_prof.as_ref().map(|p| p.auto_pay_target.clone()).unwrap_or_default());
+        let auto_eat = body
+            .get("autoEat")
+            .and_then(|v| v.as_bool())
+            .unwrap_or_else(|| existing_prof.as_ref().map(|p| p.auto_eat).unwrap_or(true));
+        let auto_reconnect = body
+            .get("autoReconnect")
+            .and_then(|v| v.as_bool())
+            .unwrap_or_else(|| existing_prof.as_ref().map(|p| p.auto_reconnect).unwrap_or(true));
+        let auto_start = body
+            .get("autoStart")
+            .and_then(|v| v.as_bool())
+            .unwrap_or_else(|| existing_prof.as_ref().map(|p| p.auto_start).unwrap_or(false));
+        let prof_name = body
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| existing_prof.as_ref().map(|p| p.name.clone()).filter(|s| !s.is_empty()))
+            .unwrap_or_else(|| format!("{}@{}", username, host));
+
+        let save_profile = body.get("saveProfile").and_then(|v| v.as_bool()).unwrap_or(true);
+        let saved_prof_id = if save_profile {
+            let prof = BotProfile {
+                id: existing_prof
+                    .as_ref()
+                    .map(|p| p.id.clone())
+                    .or_else(|| req_id.clone())
+                    .unwrap_or_default(),
+                name: prof_name,
+                host: host.clone(),
+                port,
+                version: version.clone(),
+                username: username.clone(),
+                offline,
+                proxy_id: proxy_id.clone(),
+                auto_start,
+                auto_reconnect,
+                auto_eat,
+                afk: existing_prof.as_ref().map(|p| p.afk).unwrap_or(false),
+                auto_sell,
+                auto_pay,
+                auto_pay_target: auto_pay_target.clone(),
+                pacing: existing_prof.as_ref().map(|p| p.pacing.clone()).unwrap_or_default(),
+                safety: existing_prof.as_ref().map(|p| p.safety.clone()).unwrap_or_default(),
+                automation: existing_prof.as_ref().map(|p| p.automation.clone()).unwrap_or_default(),
+            };
+            Some(core.store.write().unwrap().upsert_profile(prof))
+        } else {
+            existing_prof.as_ref().map(|p| p.id.clone())
+        };
+
         let cfg = BotConfig {
             username,
             host,
-            port: body.get("port").and_then(|v| v.as_u64()).unwrap_or(19132) as u16,
-            version: body.get("version").and_then(|v| v.as_str()).unwrap_or("1.26.60").to_string(),
-            offline: body.get("offline").and_then(|v| v.as_bool()).unwrap_or(false),
-            proxy_id: body.get("proxyId").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(String::from),
+            port,
+            version,
+            offline,
+            proxy_id,
         };
-        let req_id = body.get("id").and_then(|v| v.as_str()).map(String::from);
-        return match core.connect_bot(req_id, cfg) {
-            Ok(id) => ok_json(json!({ "ok": true, "id": id })),
+        let use_bot_id = req_id.or_else(|| saved_prof_id.clone());
+        return match core.connect_bot(use_bot_id, cfg) {
+            Ok(id) => {
+                // Apply profile flags (autoSell, autoPay, autoEat, autoReconnect, pacing, safety, automation) to live bot!
+                if let Some(bot) = core.bots.read().unwrap().get(&id).cloned() {
+                    let mut bs = bot.state.lock().unwrap();
+                    bs.auto_sell = auto_sell;
+                    bs.auto_pay = auto_pay;
+                    bs.auto_pay_target = auto_pay_target;
+                    bs.auto_eat = auto_eat;
+                    bs.auto_reconnect = auto_reconnect;
+                    if let Some(ref ep) = existing_prof {
+                        bs.afk = ep.afk;
+                        bs.pacing = ep.pacing.clone();
+                        bs.safety = ep.safety.clone();
+                        bs.automation = ep.automation.clone();
+                    }
+                    let global_friends = core.store.read().unwrap().app_config.friends.clone();
+                    if bs.safety.whitelist.is_empty() {
+                        bs.safety.whitelist = global_friends;
+                    }
+                }
+                ok_json(json!({ "ok": true, "id": id, "profileId": saved_prof_id }))
+            }
             Err(e) => err_json(403, e),
         };
     }
@@ -259,20 +366,24 @@ pub fn dispatch(core: &IsancCore, method: &str, raw_path: &str, body_str: &str) 
             return ok_json(json!({ "ok": true, "profiles": profiles }));
         }
         if method == "POST" {
-            let mut st = core.store.write().unwrap();
-            let id = body
+            let host = body.get("host").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+            let username = body.get("username").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+            if host.is_empty() || username.is_empty() {
+                return err_json(400, "Host and username are required to save a profile");
+            }
+            let req_id = body
                 .get("id")
                 .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
+                .filter(|s| !s.trim().is_empty())
                 .map(String::from)
-                .unwrap_or_else(|| format!("prof_{}", &uuid::Uuid::new_v4().to_string()[..8]));
+                .unwrap_or_default();
             let prof = BotProfile {
-                id: id.clone(),
-                name: body.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                host: body.get("host").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                id: req_id,
+                name: body.get("name").and_then(|v| v.as_str()).unwrap_or("").trim().to_string(),
+                host: host.clone(),
                 port: body.get("port").and_then(|v| v.as_u64()).unwrap_or(19132) as u16,
-                version: body.get("version").and_then(|v| v.as_str()).unwrap_or("1.26.60").to_string(),
-                username: body.get("username").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                version: body.get("version").and_then(|v| v.as_str()).unwrap_or("1.26.60").trim().to_string(),
+                username: username.clone(),
                 offline: body.get("offline").and_then(|v| v.as_bool()).unwrap_or(false),
                 proxy_id: body.get("proxyId").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(String::from),
                 auto_start: body.get("autoStart").and_then(|v| v.as_bool()).unwrap_or(false),
@@ -281,17 +392,30 @@ pub fn dispatch(core: &IsancCore, method: &str, raw_path: &str, body_str: &str) 
                 afk: body.get("afk").and_then(|v| v.as_bool()).unwrap_or(false),
                 auto_sell: body.get("autoSell").and_then(|v| v.as_bool()).unwrap_or(false),
                 auto_pay: body.get("autoPay").and_then(|v| v.as_bool()).unwrap_or(false),
-                auto_pay_target: body.get("autoPayTarget").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                auto_pay_target: body.get("autoPayTarget").and_then(|v| v.as_str()).unwrap_or("").trim().to_string(),
                 pacing: BotPacing::default(),
                 safety: BotSafety::default(),
                 automation: BotAutomation::default(),
             };
-            if let Some(ex) = st.profiles.iter_mut().find(|p| p.id == id) {
-                *ex = prof;
-            } else {
-                st.profiles.push(prof);
+            let auto_sell = prof.auto_sell;
+            let auto_pay = prof.auto_pay;
+            let auto_pay_target = prof.auto_pay_target.clone();
+            let auto_eat = prof.auto_eat;
+            let auto_reconnect = prof.auto_reconnect;
+            let id = core.store.write().unwrap().upsert_profile(prof);
+
+            // Sync updated profile settings onto any matching live bot
+            let u_low = username.to_ascii_lowercase();
+            for b in core.bots.read().unwrap().values() {
+                let mut bs = b.state.lock().unwrap();
+                if bs.id == id || bs.config.username.to_ascii_lowercase() == u_low {
+                    bs.auto_sell = auto_sell;
+                    bs.auto_pay = auto_pay;
+                    bs.auto_pay_target = auto_pay_target.clone();
+                    bs.auto_eat = auto_eat;
+                    bs.auto_reconnect = auto_reconnect;
+                }
             }
-            st.save_profiles();
             return ok_json(json!({ "ok": true, "id": id }));
         }
     }
@@ -844,4 +968,59 @@ pub fn dispatch(core: &IsancCore, method: &str, raw_path: &str, body_str: &str) 
     }
 
     err_json(404, format!("Route tidak ditemukan: {} {}", method, path))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn api_profile_auto_save_and_dedupe_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("isanc_api_prof_{}", uuid::Uuid::new_v4()));
+        let core = IsancCore::new(dir.clone()).expect("core init");
+
+        // 1) POST /api/profiles saves a new profile and writes profiles.json
+        let p1 = json!({
+            "name": "Donut Main",
+            "host": "Donutsmp.net",
+            "port": 19132,
+            "username": "Isan5",
+            "version": "1.26.60",
+            "autoSell": true,
+            "autoPay": true,
+            "autoPayTarget": "Sannbets"
+        })
+        .to_string();
+        let (st1, r1) = dispatch(&core, "POST", "/api/profiles", &p1);
+        assert_eq!(st1, 200);
+        let id1 = serde_json::from_str::<Value>(&r1).unwrap()["id"].as_str().unwrap().to_string();
+
+        // 2) Calling /api/bot/connect with same (username, host, port) updates profile without duplicating
+        let c1 = json!({
+            "host": "donutsmp.net",
+            "port": 19132,
+            "username": "isan5",
+            "autoSell": false
+        })
+        .to_string();
+        // Note: connect may return 403 if temp dir has no license.dat, yet profile auto-save still runs cleanly!
+        let _ = dispatch(&core, "POST", "/api/bot/connect", &c1);
+
+        let (st_get, r_get) = dispatch(&core, "GET", "/api/profiles", "");
+        assert_eq!(st_get, 200);
+        let v_get: Value = serde_json::from_str(&r_get).unwrap();
+        let arr = v_get["profiles"].as_array().unwrap();
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0]["id"].as_str().unwrap(), id1);
+        assert_eq!(arr[0]["autoSell"].as_bool().unwrap(), false);
+        assert_eq!(arr[0]["autoPayTarget"].as_str().unwrap(), "Sannbets");
+
+        // 3) Delete cleans up cleanly
+        let (st_del, _) = dispatch(&core, "DELETE", &format!("/api/profiles/{}", id1), "");
+        assert_eq!(st_del, 200);
+        assert!(core.store.read().unwrap().profiles.is_empty());
+
+        core.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

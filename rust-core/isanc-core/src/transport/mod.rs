@@ -19,4 +19,12 @@ pub trait BedrockTransport: Send + Sync {
     fn rtt_ms(&self) -> Option<i32> {
         None
     }
+    /// Whether the underlying transport link (WebRTC DataChannel/PC or RakNet UDP) is closed/dead.
+    fn is_closed(&self) -> bool {
+        false
+    }
+    /// Timestamp (UTC ms) of the most recent frame/keepalive received from the remote peer.
+    fn last_rx_ms(&self) -> i64 {
+        0
+    }
 }
