@@ -1560,6 +1560,9 @@ fn find_existing_order_slot(slots: &[GuiSlotView], target_item: &str) -> Option<
 }
 
 fn find_new_order_item_btn(slots: &[GuiSlotView]) -> Option<usize> {
+    if slots.len() > 27 {
+        return None;
+    }
     slots
         .iter()
         .find(|s| !s.empty && strip_mc_colors(&s.display_name).trim().eq_ignore_ascii_case("item"))
@@ -1588,6 +1591,9 @@ fn find_search_result_slot(slots: &[GuiSlotView], target_item: &str) -> Option<u
 }
 
 fn find_amount_button(slots: &[GuiSlotView]) -> Option<usize> {
+    if slots.len() > 27 {
+        return None;
+    }
     slots
         .iter()
         .find(|s| !s.empty && strip_mc_colors(&s.display_name).to_ascii_lowercase().contains("amount"))
@@ -1596,6 +1602,9 @@ fn find_amount_button(slots: &[GuiSlotView]) -> Option<usize> {
 }
 
 fn find_price_button(slots: &[GuiSlotView]) -> Option<usize> {
+    if slots.len() > 27 {
+        return None;
+    }
     slots
         .iter()
         .find(|s| !s.empty && strip_mc_colors(&s.display_name).to_ascii_lowercase().contains("price"))
@@ -1604,6 +1613,9 @@ fn find_price_button(slots: &[GuiSlotView]) -> Option<usize> {
 }
 
 fn find_order_confirm_button(slots: &[GuiSlotView]) -> Option<usize> {
+    if slots.len() > 27 {
+        return None;
+    }
     slots
         .iter()
         .find(|s| !s.empty && strip_mc_colors(&s.display_name).to_ascii_lowercase().contains("confirm"))

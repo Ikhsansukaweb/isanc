@@ -1008,6 +1008,9 @@ pub fn dispatch(core: &IsancCore, method: &str, raw_path: &str, body_str: &str) 
                         "stop" => {
                             core.team.leave("quarry", bot_id);
                             st.quarry.stop();
+                            st.goto_target = None;
+                            st.goto_goal = None;
+                            st.path.clear();
                         }
                         _ => {
                             let cfg = serde_json::from_value::<QuarryConfig>(body.clone()).unwrap_or_default();
@@ -1018,6 +1021,9 @@ pub fn dispatch(core: &IsancCore, method: &str, raw_path: &str, body_str: &str) 
                                 core.team.leave("quarry", bot_id);
                                 (0, 1)
                             };
+                            st.goto_target = None;
+                            st.goto_goal = None;
+                            st.path.clear();
                             st.quarry.start_team(cfg, bx, by, bz, yaw, slot, total);
                         }
                     }

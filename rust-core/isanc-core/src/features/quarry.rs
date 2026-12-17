@@ -473,9 +473,15 @@ impl QuarryEngine {
             ));
         }
 
-        // If bot is above target layer Y, dig straight down to drop cleanly onto layer Y
+        // If bot is above target layer Y, dig straight down under the bot's ACTUAL feet column to drop cleanly onto layer Y
         if bot_feet_y > stand_y as f64 + 0.65 {
+            let cur_bx = bot_x.floor() as i32;
+            let cur_bz = bot_z.floor() as i32;
             let under_y = (bot_feet_y - 0.1).floor() as i32;
+            if world.is_solid(cur_bx, under_y, cur_bz) {
+                self.broken_count += 1;
+                return Ok(QuarryAction::BreakBlock(cur_bx, under_y, cur_bz));
+            }
             if world.is_solid(stand_x, under_y, stand_z) {
                 self.broken_count += 1;
                 return Ok(QuarryAction::BreakBlock(stand_x, under_y, stand_z));

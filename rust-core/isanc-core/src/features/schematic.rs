@@ -643,13 +643,42 @@ impl SchematicEngine {
         // Pass A: Find a reachable candidate right now with valid AutoRotate Verified placement (or wrong block to clear)
         for cand in candidates.iter().filter(|c| c.has_material && c.dist_sq <= coarse_reach_sq) {
             if cand.is_wrong_block {
-                // Measure distance to the nearest point on the block AABB (matches start_break_task_ext face reach!)
-                // and require strictly <= max_reach - 0.12 so BreakWrong NEVER spams "out of reach" when blockReach=3.0!
-                let nx = bot_x.clamp(cand.world_pos[0] as f64, cand.world_pos[0] as f64 + 1.0);
-                let ny = bot_y.clamp(cand.world_pos[1] as f64, cand.world_pos[1] as f64 + 1.0);
-                let nz = bot_z.clamp(cand.world_pos[2] as f64, cand.world_pos[2] as f64 + 1.0);
-                let face_d = ((nx - bot_x).powi(2) + (ny - bot_y).powi(2) + (nz - bot_z).powi(2)).sqrt();
-                if face_d > (max_reach - 0.12).max(2.1) {
+                // Require AT LEAST ONE open visible face with clear LOS strictly inside max_reach!
+                // Prevents trying to mine buried blocks behind walls (no_los spam) or beyond blockReach=3.0!
+                const FACES: [(u8, [i32; 3], [f64; 3]); 6] = [
+                    (1, [0, 1, 0], [0.5, 1.0, 0.5]),
+                    (2, [0, 0, -1], [0.5, 0.5, 0.0]),
+                    (3, [0, 0, 1], [0.5, 0.5, 1.0]),
+                    (4, [-1, 0, 0], [0.0, 0.5, 0.5]),
+                    (5, [1, 0, 0], [1.0, 0.5, 0.5]),
+                    (0, [0, -1, 0], [0.5, 0.0, 0.5]),
+                ];
+                let break_reach = (max_reach - 0.12).max(2.1);
+                let mut can_break_now = false;
+                for &(face, off, cpos) in &FACES {
+                    let nx = cand.world_pos[0] + off[0];
+                    let ny = cand.world_pos[1] + off[1];
+                    let nz = cand.world_pos[2] + off[2];
+                    if world.is_solid(nx, ny, nz) {
+                        continue;
+                    }
+                    let cx = cand.world_pos[0] as f64 + cpos[0];
+                    let cy = cand.world_pos[1] as f64 + cpos[1];
+                    let cz = cand.world_pos[2] as f64 + cpos[2];
+                    let d = ((cx - bot_x).powi(2) + (cy - bot_y).powi(2) + (cz - bot_z).powi(2)).sqrt();
+                    if d > break_reach {
+                        continue;
+                    }
+                    let n = face_normal(face);
+                    let dot = n[0] * (bot_x - cx) + n[1] * (bot_y - cy) + n[2] * (bot_z - cz);
+                    if dot > 0.01
+                        && has_clear_face_los(world, bot_x, bot_y, bot_z, cx, cy, cz, cand.world_pos, [nx, ny, nz])
+                    {
+                        can_break_now = true;
+                        break;
+                    }
+                }
+                if !can_break_now {
                     continue;
                 }
                 if self.easyplace.team_mode {

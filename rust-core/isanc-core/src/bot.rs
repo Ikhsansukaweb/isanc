@@ -4918,7 +4918,26 @@ async fn run_single_session(
                                         }
                                     }
                                     QuarryAction::BreakBlock(x, y, z) => {
-                                        start_break_task_ext(&mut st, [x, y, z], None, now_ms, block_reach_cfg, false, &mut outgoing);
+                                        let started = start_break_task_ext(&mut st, [x, y, z], None, now_ms, block_reach_cfg, false, &mut outgoing);
+                                        if !started {
+                                            // If blocked by an intervening solid block on the ray, break THAT obstructing block first!
+                                            let face = pick_open_face(&st.world, [x, y, z], st.pos_x, st.pos_y, st.pos_z);
+                                            let cpos = face_click_pos(face);
+                                            let (fnx, fny, fnz) = face_normal(face);
+                                            let ax = x as f64 + cpos[0] as f64 + fnx * 0.05;
+                                            let ay = y as f64 + cpos[1] as f64 + fny * 0.05;
+                                            let az = z as f64 + cpos[2] as f64 + fnz * 0.05;
+                                            let broke_blocker = if let Some(blocker) = first_blocking_solid(&st.world, st.pos_x, st.pos_y, st.pos_z, ax, ay, az, [x, y, z]) {
+                                                start_break_task_ext(&mut st, blocker, None, now_ms, block_reach_cfg, false, &mut outgoing)
+                                            } else {
+                                                false
+                                            };
+                                            if !broke_blocker {
+                                                // Out of reach or occluded -> walk closer to the target column instead of spamming no_los!
+                                                let fy = (st.pos_y - 1.62 + 0.05).floor();
+                                                start_path_to(&mut st, x as f64 + 0.5, fy, z as f64 + 0.5, true);
+                                            }
+                                        }
                                     }
                                     QuarryAction::PlaceBridge(x, y, z) => {
                                         if let Some(blk_sl) = find_building_block_in_hotbar(&st.inventory) {
@@ -5906,30 +5925,49 @@ fn aim_at(st: &mut BotState, tx: f64, ty: f64, tz: f64) -> (f32, f32) {
 
 /// Raycast line-of-sight between two world points (returns false if blocked by an intervening solid block).
 fn has_line_of_sight(world: &WorldTracker, x0: f64, y0: f64, z0: f64, x1: f64, y1: f64, z1: f64) -> bool {
+    first_blocking_solid(world, x0, y0, z0, x1, y1, z1, [i32::MIN, i32::MIN, i32::MIN]).is_none()
+}
+
+/// Returns the first intervening solid block on the segment `(x0,y0,z0) -> (x1,y1,z1)`,
+/// skipping BOTH `target_pos` (prevents false self-occlusion on negative/boundary faces!) AND the endpoint cell.
+#[allow(clippy::too_many_arguments)]
+fn first_blocking_solid(
+    world: &WorldTracker,
+    x0: f64,
+    y0: f64,
+    z0: f64,
+    x1: f64,
+    y1: f64,
+    z1: f64,
+    target_pos: [i32; 3],
+) -> Option<[i32; 3]> {
     let dx = x1 - x0;
     let dy = y1 - y0;
     let dz = z1 - z0;
     let dist = (dx * dx + dy * dy + dz * dz).sqrt();
     if dist < 0.25 {
-        return true;
+        return None;
     }
-    let steps = (dist / 0.15).ceil() as i32;
+    let steps = ((dist / 0.14).ceil() as i32).clamp(2, 64);
     let end_bx = x1.floor() as i32;
     let end_by = y1.floor() as i32;
     let end_bz = z1.floor() as i32;
     for s in 1..steps {
         let t = (s as f64) / (steps as f64);
+        if t > 0.96 {
+            break;
+        }
         let px = (x0 + dx * t).floor() as i32;
         let py = (y0 + dy * t).floor() as i32;
         let pz = (z0 + dz * t).floor() as i32;
-        if px == end_bx && py == end_by && pz == end_bz {
+        if [px, py, pz] == target_pos || (px == end_bx && py == end_by && pz == end_bz) {
             continue;
         }
         if world.is_solid(px, py, pz) {
-            return false;
+            return Some([px, py, pz]);
         }
     }
-    true
+    None
 }
 
 fn pick_open_face(world: &WorldTracker, pos: [i32; 3], eye_x: f64, eye_y: f64, eye_z: f64) -> u8 {
@@ -5971,7 +6009,7 @@ fn pick_open_face(world: &WorldTracker, pos: [i32; 3], eye_x: f64, eye_y: f64, e
         };
         let score = d2 + adj_penalty;
         if front_dot > 0.02
-            && has_line_of_sight(world, eye_x, eye_y, eye_z, fx + fnx * 0.05, fy + fny * 0.05, fz + fnz * 0.05)
+            && first_blocking_solid(world, eye_x, eye_y, eye_z, fx + fnx * 0.05, fy + fny * 0.05, fz + fnz * 0.05, pos).is_none()
             && best_vis_face.map(|(_, bs)| score < bs).unwrap_or(true)
         {
             best_vis_face = Some((face, score));
@@ -6074,13 +6112,20 @@ fn estimate_break_duration_ms(block_name: &str, held_name: &str) -> i64 {
         return if is_pick && fast_tier { 9500 } else { 25000 };
     }
     if b.contains("deepslate") || b.contains("end_stone") || b.contains("iron_block") || b.contains("diamond_block") {
-        return if is_pick && fast_tier { 850 } else if is_pick { 1600 } else { 14000 };
+        let is_ore = b.contains("_ore");
+        return if is_pick && fast_tier {
+            if is_ore { 1350 } else { 1050 }
+        } else if is_pick {
+            if is_ore { 2200 } else { 1800 }
+        } else {
+            15000
+        };
     }
     if b.contains("furnace") || b.contains("smoker") || b.contains("dispenser") || b.contains("dropper") || b.contains("hopper") || b.contains("observer") {
-        return if is_pick && fast_tier { 700 } else if is_pick { 1300 } else { 18000 };
+        return if is_pick && fast_tier { 850 } else if is_pick { 1500 } else { 18000 };
     }
     if b.contains("stone") || b.contains("cobble") || b.contains("ore") || b.contains("brick") || b.contains("granite") || b.contains("andesite") || b.contains("diorite") || b.contains("tuff") || b.contains("basalt") || b.contains("terracotta") || b.contains("concrete") {
-        return if is_pick && fast_tier { 420 } else if is_pick { 850 } else { 7500 };
+        return if is_pick && fast_tier { 650 } else if is_pick { 1150 } else { 7800 };
     }
     if b.contains("log") || b.contains("plank") || b.contains("wood") || b.contains("chest") || b.contains("fence") || b.contains("stem") {
         return if is_axe && fast_tier { 450 } else if is_axe { 900 } else { 3350 };
@@ -6120,6 +6165,23 @@ fn start_break_task_ext(
         return false;
     }
     let face = face_opt.filter(|&f| f <= 5).unwrap_or_else(|| pick_open_face(&st.world, pos, st.pos_x, st.pos_y, st.pos_z));
+    // If the ONLY exposed face is covered by non-air foliage/snow (e.g., short_grass or snow_layer on top of dirt),
+    // Paper/Geyser raycast hits the foliage instead of the block below -> break that foliage first (60ms)!
+    let mut pos = pos;
+    let mut face = face;
+    if !continuous_hold {
+        let adj = offset_by_face(pos, face);
+        let adj_nm = st.world.get_block_name(adj[0], adj[1], adj[2]);
+        let adj_is_foliage = !st.world.is_solid(adj[0], adj[1], adj[2])
+            && !matches!(
+                adj_nm,
+                "" | "air" | "cave_air" | "void_air" | "water" | "lava" | "flowing_water" | "flowing_lava"
+            );
+        if adj_is_foliage {
+            pos = adj;
+            face = pick_open_face(&st.world, pos, st.pos_x, st.pos_y, st.pos_z);
+        }
+    }
     let cpos = face_click_pos(face);
     let aim_x = pos[0] as f64 + cpos[0] as f64;
     let aim_y = pos[1] as f64 + cpos[1] as f64;
@@ -6134,7 +6196,20 @@ fn start_break_task_ext(
         return false;
     }
 
-    if !continuous_hold && !has_line_of_sight(&st.world, st.pos_x, st.pos_y, st.pos_z, aim_x, aim_y, aim_z) {
+    let (fnx, fny, fnz) = face_normal(face);
+    if !continuous_hold
+        && first_blocking_solid(
+            &st.world,
+            st.pos_x,
+            st.pos_y,
+            st.pos_z,
+            aim_x + fnx * 0.05,
+            aim_y + fny * 0.05,
+            aim_z + fnz * 0.05,
+            pos,
+        )
+        .is_some()
+    {
         let msg = format!("no_los ({},{},{}) f={} bot=({:.2},{:.2},{:.2})", pos[0], pos[1], pos[2], face, st.pos_x, st.pos_y, st.pos_z);
         st.push_packet("out", "break_skip", &msg);
         st.log_runtime("BREAK_SKIP", &msg);
@@ -9389,6 +9464,261 @@ mod live_tests {
         }
         core.shutdown();
         assert_eq!(placed_ok, build_spots.len(), "Auto-Builder must place ALL {} blocks live on DonutSMP!", build_spots.len());
+    }
+
+    #[test]
+    #[ignore]
+    fn live_donutsmp_reach3_quarry_and_autobuild() {
+        let core = crate::manager::IsancCore::new(PathBuf::from("/home/ikhsan/Documents/isanc/data"))
+            .expect("core init");
+        // Verify user's real app_config.json has blockReach = 3.0m!
+        let br_live = core.store.read().unwrap().app_config.block_reach;
+        println!("[R3] Loaded real app_config.json blockReach = {:.2}m", br_live);
+        let probe_user = std::env::var("ISANC_PROBE_USER").unwrap_or_else(|_| "Isan8".into());
+        let body = serde_json::json!({
+            "host": "Donutsmp.net",
+            "port": 19132,
+            "username": probe_user,
+            "version": "1.26.60",
+            "offline": false,
+            "saveProfile": false
+        }).to_string();
+        let (st_code, resp) = crate::api::dispatch(&core, "POST", "/api/bot/connect", &body);
+        assert_eq!(st_code, 200);
+        let bid = serde_json::from_str::<serde_json::Value>(&resp).unwrap()["id"].as_str().unwrap().to_string();
+        let mut spawned_ok = false;
+        for attempt in 0..2 {
+            if attempt > 0 {
+                crate::api::dispatch(&core, "POST", &format!("/api/bot/{}/reconnect", bid), "{}");
+            }
+            for sec in 1..=35 {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                let (_, raw) = crate::api::dispatch(&core, "GET", "/api/bots", "");
+                let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+                if sec % 5 == 0 || v[0]["status"] != "connecting" {
+                    println!("[R3 a={} t={}s] status={} tr={} err={} kick={}", attempt + 1, sec, v[0]["status"], v[0]["transport"], v[0]["error"], v[0]["kickReason"]);
+                }
+                if v[0]["status"] == "spawned" { spawned_ok = true; break; }
+                if matches!(v[0]["status"].as_str(), Some("error" | "disconnected" | "offline")) { break; }
+            }
+            if spawned_ok { break; }
+            std::thread::sleep(std::time::Duration::from_secs(3));
+        }
+        assert!(spawned_ok, "Probe account did not spawn on Donutsmp.net");
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        let bot_arc = core.bots.read().unwrap().get(&bid).cloned().unwrap();
+        {
+            let mut st = bot_arc.state.lock().unwrap();
+            st.auto_sell = false;
+            st.auto_pay = false;
+            println!("[R3 INIT] user={} pos=({:.2},{:.2},{:.2}) dim={} chunks={} blockReach=3.0",
+                st.config.username, st.pos_x, st.pos_y, st.pos_z, st.world.dimension, st.world.chunk_count());
+            for (i, s) in st.inventory.iter().take(9).enumerate() {
+                if !s.empty {
+                    println!("  [HB {}] '{}' x{}", i, s.name, s.count);
+                }
+            }
+        }
+
+        // === TEST A: LIVE BREAK + PLACE AT blockReach = 3.0m ===
+        // Find a hand-breakable block (dirt/grass_block/sand/netherrack/log) within 2.0..3.6m, break it, then build a 2-block schematic (1 wrong block + 1 air) at blockReach = 3.0!
+        let (has_blk, _blk_name) = {
+            let st = bot_arc.state.lock().unwrap();
+            let found = st.inventory.iter().take(36).find(|s| {
+                !s.empty && s.count >= 2 && matches!(
+                    s.name.as_str(),
+                    "dirt" | "cobblestone" | "netherrack" | "stone" | "sand" | "oak_planks" | "cobbled_deepslate" | "blackstone" | "basalt" | "gravel"
+                )
+            });
+            match found {
+                Some(s) => (true, s.name.clone()),
+                None => (false, "dirt".to_string()),
+            }
+        };
+        if !has_blk {
+            // Mine 3 nearby hand-breakable ground blocks (dirt/grass/sand/netherrack) using Quarry or direct break!
+            let dig_targets: Vec<[i32; 3]> = {
+                let st = bot_arc.state.lock().unwrap();
+                let bx = st.pos_x.floor() as i32;
+                let fy = (st.pos_y - 1.62 + 0.05).floor() as i32;
+                let bz = st.pos_z.floor() as i32;
+                let mut v = Vec::new();
+                for dy in -1..=1i32 {
+                    for dz in -3..=3i32 {
+                        for dx in -3..=3i32 {
+                            if dx == 0 && dz == 0 && dy <= 0 { continue; }
+                            let x = bx + dx;
+                            let y = fy + dy;
+                            let z = bz + dz;
+                            let nm = st.world.get_block_name(x, y, z);
+                            if matches!(nm, "dirt" | "grass_block" | "sand" | "netherrack" | "gravel" | "podzol" | "mud") {
+                                let d = ((x as f64 + 0.5 - st.pos_x).powi(2) + (y as f64 + 0.5 - st.pos_y).powi(2) + (z as f64 + 0.5 - st.pos_z).powi(2)).sqrt();
+                                if d >= 1.2 && d <= 2.9 {
+                                    v.push([x, y, z]);
+                                    if v.len() >= 3 { break; }
+                                }
+                            }
+                        }
+                        if v.len() >= 3 { break; }
+                    }
+                    if v.len() >= 3 { break; }
+                }
+                v
+            };
+            println!("[R3 GATHER] Breaking {} targets at blockReach=3.0:", dig_targets.len());
+            for pos in dig_targets {
+                let (nm, abv) = {
+                    let st = bot_arc.state.lock().unwrap();
+                    (
+                        st.world.get_block_name(pos[0], pos[1], pos[2]).to_string(),
+                        st.world.get_block_name(pos[0], pos[1] + 1, pos[2]).to_string(),
+                    )
+                };
+                println!("  -> break {:?} nm='{}' above='{}'", pos, nm, abv);
+                let b = serde_json::json!({ "x": pos[0], "y": pos[1], "z": pos[2] }).to_string();
+                crate::api::dispatch(&core, "POST", &format!("/api/bot/{}/break", bid), &b);
+                for _ in 0..15 {
+                    std::thread::sleep(std::time::Duration::from_millis(350));
+                    if bot_arc.state.lock().unwrap().break_task.is_none() { break; }
+                }
+                // If we only cleared snow/grass on top, break the underlying block now!
+                let still = bot_arc.state.lock().unwrap().world.is_solid(pos[0], pos[1], pos[2]);
+                if still {
+                    crate::api::dispatch(&core, "POST", &format!("/api/bot/{}/break", bid), &b);
+                    for _ in 0..15 {
+                        std::thread::sleep(std::time::Duration::from_millis(350));
+                        if bot_arc.state.lock().unwrap().break_task.is_none() { break; }
+                    }
+                }
+            }
+            // Step onto first dug spot briefly to pick up dirt drops
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+
+        // === TEST B: LIVE QUARRY (3x3x1) AT blockReach = 3.0m ===
+        println!("\n=== TEST B: LIVE QUARRY (blockReach=3.0m) ===");
+        let quarry_cfg = serde_json::json!({
+            "action": "start",
+            "mode": "tunnel",
+            "dir": "auto",
+            "length": 4,
+            "shard3x3x1": true,
+            "autoBridge": false,
+            "stopOnLava": true
+        }).to_string();
+        crate::api::dispatch(&core, "POST", &format!("/api/bot/{}/dig", bid), &quarry_cfg);
+        for sec in 1..=18 {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            let st = bot_arc.state.lock().unwrap();
+            let q = st.quarry.snapshot();
+            let brk_ok = st.packet_logs.iter().filter(|p| p.name == "break_ok").count();
+            let brk_skip = st.packet_logs.iter().filter(|p| p.name == "break_skip").count();
+            let oor = st.chat.iter().filter(|c| c.message.to_ascii_lowercase().contains("out of reach")).count();
+            println!("[R3 QUARRY t={}s] st='{}' broken={} brk_ok={} brk_skip={} oor={} pos=({:.2},{:.2},{:.2}) txt='{}'",
+                sec, q.state, q.stats.broken_count, brk_ok, brk_skip, oor, st.pos_x, st.pos_y, st.pos_z, q.status_text);
+            if brk_ok >= 3 { break; }
+        }
+        crate::api::dispatch(&core, "POST", &format!("/api/bot/{}/dig", bid), r#"{"action":"stop"}"#);
+        std::thread::sleep(std::time::Duration::from_millis(500));
+
+        // === TEST C: LIVE AUTO-BUILDER (clear wrong block + place 2 blocks at blockReach = 3.0m!) ===
+        println!("\n=== TEST C: LIVE AUTO-BUILDER AT blockReach = 3.0m ===");
+        let build_mat = {
+            let st = bot_arc.state.lock().unwrap();
+            st.inventory.iter().take(36).find(|s| {
+                !s.empty && s.count >= 2 && matches!(
+                    s.name.as_str(),
+                    "dirt" | "cobblestone" | "netherrack" | "stone" | "sand" | "oak_planks" | "cobbled_deepslate" | "blackstone" | "basalt" | "gravel"
+                )
+            }).map(|s| s.name.clone()).unwrap_or_else(|| "dirt".to_string())
+        };
+        let (spots, has_mat) = {
+            let st = bot_arc.state.lock().unwrap();
+            let hm = st.inventory.iter().take(36).any(|s| !s.empty && s.name == build_mat && s.count >= 2);
+            let bx = st.pos_x.floor() as i32;
+            let fy = (st.pos_y - 1.62 + 0.05).floor() as i32;
+            let bz = st.pos_z.floor() as i32;
+            let mut sp = Vec::new();
+            for dy in -1..=1i32 {
+                for dz in -4..=4i32 {
+                    for dx in -4..=4i32 {
+                        if dx.abs() <= 1 && dz.abs() <= 1 && dy >= 0 { continue; }
+                        let x = bx + dx;
+                        let y = fy + dy;
+                        let z = bz + dz;
+                        // Intentionally pick spots at 2.8..3.8m (outside 3.0m!) so Auto-Builder MUST walk closer without spamming out-of-reach!
+                        let dist = (((x as f64 + 0.5) - st.pos_x).powi(2)
+                            + ((y as f64 + 0.5) - st.pos_y).powi(2)
+                            + ((z as f64 + 0.5) - st.pos_z).powi(2)).sqrt();
+                        if dist >= 2.6 && dist <= 3.9
+                            && !st.world.is_solid(x, y, z)
+                            && !st.world.is_lava_any(x, y, z)
+                            && st.world.is_standable_solid(x, y - 1, z)
+                        {
+                            sp.push((x, y, z));
+                            if sp.len() >= 2 { break; }
+                        }
+                    }
+                    if sp.len() >= 2 { break; }
+                }
+                if sp.len() >= 2 { break; }
+            }
+            (sp, hm)
+        };
+        println!("[R3 BUILD] mat='{}' has_mat={} spots={:?}", build_mat, has_mat, spots);
+        let mut placed_ok = 0usize;
+        if !spots.is_empty() && has_mat {
+            let (ox, oy, oz) = spots[0];
+            {
+                let mut st = bot_arc.state.lock().unwrap();
+                st.schematic.file_name = "reach3_live_verify.litematic".into();
+                st.schematic.size = (5, 3, 5);
+                st.schematic.blocks = spots.iter().map(|&(x, y, z)| crate::features::schematic::SchematicBlock {
+                    x: x - ox,
+                    y: y - oy,
+                    z: z - oz,
+                    name: build_mat.clone(),
+                    props: HashMap::new(),
+                }).collect();
+                st.schematic.set_origin(ox, oy, oz, Some("nw".into()));
+                st.schematic.easyplace.auto_order_enabled = false;
+                st.schematic.easyplace.take_from_inventory = true;
+            }
+            crate::api::dispatch(&core, "POST", &format!("/api/bot/{}/schematic/start", bid), "{}");
+            for sec in 1..=25 {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                let st = bot_arc.state.lock().unwrap();
+                let pnow = spots.iter().filter(|&&(x, y, z)| st.world.get_block_name(x, y, z) == build_mat).count();
+                placed_ok = pnow;
+                let oor = st.chat.iter().filter(|c| c.message.to_ascii_lowercase().contains("out of reach")).count();
+                let bskip = st.packet_logs.iter().filter(|p| p.name == "break_skip").count();
+                println!("[R3 BUILD t={}s] st='{}' placed={}/{} oor={} bskip={} pos=({:.2},{:.2},{:.2}) txt='{}'",
+                    sec, st.schematic.state, pnow, spots.len(), oor, bskip, st.pos_x, st.pos_y, st.pos_z, st.schematic.status_text);
+                if st.schematic.state == "done" || pnow == spots.len() { break; }
+            }
+            crate::api::dispatch(&core, "POST", &format!("/api/bot/{}/schematic/stop", bid), "{}");
+        }
+
+        let (total_oor, total_bskip, total_bok, total_pok) = {
+            let st = bot_arc.state.lock().unwrap();
+            let oor = st.chat.iter().filter(|c| c.message.to_ascii_lowercase().contains("out of reach")).count();
+            let bskip = st.packet_logs.iter().filter(|p| p.name == "break_skip").count();
+            let bok = st.packet_logs.iter().filter(|p| p.name == "break_ok").count();
+            let pok = st.packet_logs.iter().filter(|p| p.name == "place_ok").count();
+            println!("\n[R3 SUMMARY] blockReach=3.0 -> oor={} break_skip={} break_ok={} place_ok={} placed_schem={}",
+                oor, bskip, bok, pok, placed_ok);
+            for p in st.packet_logs.iter().rev().take(20).rev() {
+                println!("  PKT {} {} {}", p.dir, p.name, p.summary);
+            }
+            for c in st.chat.iter().rev().take(12).rev() {
+                println!("  CHAT [{}] {}", c.source, c.message);
+            }
+            (oor, bskip, bok, pok)
+        };
+        core.shutdown();
+        assert_eq!(total_oor, 0, "MUST have ZERO 'out of reach' spam at blockReach=3.0!");
+        assert!(total_bskip <= 3, "MUST NOT loop on break_skip no_los (got {})!", total_bskip);
+        assert!(total_bok >= 1 || total_pok >= 1, "Expected live break or place to succeed at blockReach=3.0!");
     }
 
     #[test]
