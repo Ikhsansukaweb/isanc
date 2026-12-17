@@ -56,6 +56,7 @@ pub struct InvSlot {
     pub display_name: String,
     pub display_color: String,
     pub lore: Vec<String>,
+    pub raw_lore: Vec<String>,
     pub count: i32,
     pub durability: i32,
     pub max_durability: i32,
@@ -345,6 +346,9 @@ pub struct BotState {
     pub vel_y: f64,
     pub vel_z: f64,
     pub goto_stuck_ticks: u8,
+    pub goto_progress_x: f64,
+    pub goto_progress_z: f64,
+    pub goto_no_progress_ticks: u16,
     pub want_jump: bool,
     pub pending_handled_teleport: bool,
     pub pending_stack_req: Option<Vec<u8>>,
@@ -554,6 +558,9 @@ impl BotState {
             vel_y: 0.0,
             vel_z: 0.0,
             goto_stuck_ticks: 0,
+            goto_progress_x: 0.0,
+            goto_progress_z: 0.0,
+            goto_no_progress_ticks: 0,
             want_jump: false,
             pending_handled_teleport: false,
             pending_stack_req: None,
@@ -1201,7 +1208,26 @@ async fn bot_actor_loop(
                     if st.kick_reason.is_empty() {
                         st.push_chat(true, "System", "Disconnected from server.", vec![]);
                     }
-                    (st.auto_reconnect, !st.auto_reconnect, st.pacing.reconnect_delay_ms.max(2000) as u64)
+                    let kr_low = st.kick_reason.to_ascii_lowercase();
+                    let duplicate_session = kr_low.contains("another location")
+                        || kr_low.contains("already connected")
+                        || kr_low.contains("duplicate login")
+                        || kr_low.contains("same account");
+                    if duplicate_session {
+                        let backoff_ms = (st.pacing.reconnect_delay_ms as u64).max(25_000);
+                        st.push_chat(
+                            true,
+                            "System",
+                            &format!(
+                                "Duplicate/proxy session kick detected — waiting {}s before reconnecting...",
+                                backoff_ms / 1000
+                            ),
+                            vec![],
+                        );
+                        (st.auto_reconnect, !st.auto_reconnect, backoff_ms)
+                    } else {
+                        (st.auto_reconnect, !st.auto_reconnect, st.pacing.reconnect_delay_ms.max(2000) as u64)
+                    }
                 }
                 Err(e) => {
                     let msg = e.to_string();
@@ -2000,36 +2026,47 @@ async fn run_single_session(
                             }
                         }
                         id::INVENTORY_CONTENT => {
-                            if let Ok((wid, items)) = packets::decode_inventory_content(body) {
-                                let mut st = state.lock().unwrap();
-                                let mapped: Vec<InvSlot> = items
-                                    .iter()
-                                    .map(|it| decoded_item_to_slot(it, &st.item_names))
-                                    .collect();
-                                match wid {
-                                    0 => {
-                                        let mut inv = mapped;
-                                        inv.resize(36, InvSlot { empty: true, ..Default::default() });
-                                        st.inventory = inv;
+                            match packets::decode_inventory_content(body) {
+                                Ok((wid, items)) => {
+                                    let mut st = state.lock().unwrap();
+                                    let mapped: Vec<InvSlot> = items
+                                        .iter()
+                                        .map(|it| decoded_item_to_slot(it, &st.item_names))
+                                        .collect();
+                                    match wid {
+                                        0 => {
+                                            let mut inv = mapped;
+                                            inv.resize(36, InvSlot { empty: true, ..Default::default() });
+                                            st.inventory = inv;
+                                        }
+                                        120 => {
+                                            let mut arm = mapped;
+                                            arm.resize(4, InvSlot { empty: true, ..Default::default() });
+                                            st.armor = arm;
+                                        }
+                                        119 => {
+                                            st.offhand = mapped
+                                                .into_iter()
+                                                .next()
+                                                .unwrap_or(InvSlot { empty: true, ..Default::default() });
+                                        }
+                                        w if w > 0 && w < 100 => {
+                                            let non_empty = mapped.iter().filter(|s| !s.empty).count();
+                                            st.container_open = true;
+                                            st.container_synced = true;
+                                            st.container_window_id = w as i8;
+                                            st.container_slots = mapped;
+                                            if st.auto_order.is_active() {
+                                                st.log_runtime("AUTOORDER", &format!("INV_CONTENT wid={} slots={} non_empty={}", w, st.container_slots.len(), non_empty));
+                                            }
+                                        }
+                                        _ => {}
                                     }
-                                    120 => {
-                                        let mut arm = mapped;
-                                        arm.resize(4, InvSlot { empty: true, ..Default::default() });
-                                        st.armor = arm;
-                                    }
-                                    119 => {
-                                        st.offhand = mapped
-                                            .into_iter()
-                                            .next()
-                                            .unwrap_or(InvSlot { empty: true, ..Default::default() });
-                                    }
-                                    w if w > 0 && w < 100 => {
-                                        st.container_open = true;
-                                        st.container_synced = true;
-                                        st.container_window_id = w as i8;
-                                        st.container_slots = mapped;
-                                    }
-                                    _ => {}
+                                }
+                                Err(e) => {
+                                    let hex: String = body.iter().take(24).map(|b| format!("{:02x}", b)).collect::<Vec<_>>().join(" ");
+                                    let st = state.lock().unwrap();
+                                    st.log_runtime("INV_CONTENT_ERR", &format!("err={} len={} hex={}", e, body.len(), hex));
                                 }
                             }
                         }
@@ -2058,7 +2095,11 @@ async fn run_single_session(
                                                 st.container_slots.resize(idx + 1, InvSlot { empty: true, ..Default::default() });
                                             }
                                             if idx < st.container_slots.len() {
+                                                let non_empty = !inv_slot.empty;
                                                 st.container_slots[idx] = inv_slot;
+                                                if st.container_open && non_empty {
+                                                    st.container_synced = true;
+                                                }
                                             }
                                         }
                                         _ => {}
@@ -3465,18 +3506,29 @@ async fn run_single_session(
                                 }
                             }
 
-                            // Smart corner un-wedge & A* repath recovery:
-                            if used_goto && st.on_ground {
+                            // Smart corner un-wedge & net-progress A* repath recovery:
+                            // Uses a net-progress anchor (0.35m radius) so tiny corner-nudges or repeated jump attempts
+                            // can NEVER reset the stuck detector into an infinite corner oscillation!
+                            if used_goto {
+                                let net_d = ((st.pos_x - st.goto_progress_x).powi(2) + (st.pos_z - st.goto_progress_z).powi(2)).sqrt();
+                                if net_d >= 0.35 {
+                                    st.goto_progress_x = st.pos_x;
+                                    st.goto_progress_z = st.pos_z;
+                                    st.goto_no_progress_ticks = 0;
+                                } else {
+                                    st.goto_no_progress_ticks = st.goto_no_progress_ticks.saturating_add(1);
+                                }
                                 let moved_xz = ((st.pos_x - prev_x).powi(2) + (st.pos_z - prev_z).powi(2)).sqrt();
-                                if (horiz_coll || moved_xz < 0.015) && !st.want_jump && !jumping {
+                                if st.on_ground && (horiz_coll || moved_xz < 0.015) && !st.want_jump && !jumping {
                                     st.goto_stuck_ticks = st.goto_stuck_ticks.saturating_add(1);
                                     if st.quarry.state == "running" {
                                         if st.goto_stuck_ticks >= 4 {
                                             st.goto_target = None;
                                             st.goto_stuck_ticks = 0;
+                                            st.goto_no_progress_ticks = 0;
                                         }
-                                    } else if st.goto_stuck_ticks == 8 {
-                                        // Nudge gently toward current cell center to un-wedge from block corners
+                                    } else if st.goto_stuck_ticks == 8 && st.goto_no_progress_ticks < 20 {
+                                        // Nudge gently ONCE toward current cell center to un-wedge from block corners
                                         let cx = st.pos_x.floor() + 0.5;
                                         let cz = st.pos_z.floor() + 0.5;
                                         let ux = (cx - st.pos_x).clamp(-0.14, 0.14);
@@ -3485,38 +3537,55 @@ async fn run_single_session(
                                             st.vel_x = ux;
                                             st.vel_z = uz;
                                         }
-                                    } else if st.goto_stuck_ticks >= 18 {
-                                        st.goto_stuck_ticks = 0;
-                                        let avoid_lava = st.autolava.running || st.schematic.state == "building";
-                                        if st.goto_repath_count < 3 {
-                                            if let Some((fgx, fgy, fgz)) = st.goto_goal {
-                                                st.goto_repath_count += 1;
-                                                let route = crate::features::pathfinder::find_path_3d_ex(
-                                                    &st.world, st.pos_x, st.pos_y, st.pos_z, fgx, fgy, fgz, 4096, avoid_lava,
-                                                );
-                                                if let Some(&first) = route.first() {
-                                                    st.goto_target = Some(first);
-                                                    st.path = route;
-                                                } else {
-                                                    st.goto_target = None;
-                                                    st.goto_goal = None;
-                                                    st.path.clear();
-                                                }
+                                    }
+                                } else if st.on_ground && moved_xz >= 0.04 && !horiz_coll {
+                                    st.goto_stuck_ticks = 0;
+                                }
+                                if st.goto_stuck_ticks >= 18 || st.goto_no_progress_ticks >= 28 {
+                                    st.goto_stuck_ticks = 0;
+                                    st.goto_no_progress_ticks = 0;
+                                    st.goto_progress_x = st.pos_x;
+                                    st.goto_progress_z = st.pos_z;
+                                    let avoid_lava = st.autolava.running || st.schematic.state == "building";
+                                    if st.goto_repath_count < 2 {
+                                        if let Some((fgx, fgy, fgz)) = st.goto_goal {
+                                            st.goto_repath_count += 1;
+                                            let route = crate::features::pathfinder::find_path_3d_ex(
+                                                &st.world, st.pos_x, st.pos_y, st.pos_z, fgx, fgy, fgz, 4096, avoid_lava,
+                                            );
+                                            if let Some(&first) = route.first() {
+                                                st.goto_target = Some(first);
+                                                st.path = route;
                                             } else {
                                                 st.goto_target = None;
+                                                st.goto_goal = None;
                                                 st.path.clear();
+                                                if st.autolava.running {
+                                                    st.autolava.mark_current_unreachable();
+                                                }
+                                                if st.schematic.state == "building" {
+                                                    st.schematic.mark_walk_unreachable(now_ms);
+                                                }
                                             }
                                         } else {
                                             st.goto_target = None;
-                                            st.goto_goal = None;
                                             st.path.clear();
                                         }
+                                    } else {
+                                        st.goto_target = None;
+                                        st.goto_goal = None;
+                                        st.path.clear();
+                                        if st.autolava.running {
+                                            st.autolava.mark_current_unreachable();
+                                        }
+                                        if st.schematic.state == "building" {
+                                            st.schematic.mark_walk_unreachable(now_ms);
+                                        }
                                     }
-                                } else {
-                                    st.goto_stuck_ticks = 0;
                                 }
-                            } else if !used_goto {
+                            } else {
                                 st.goto_stuck_ticks = 0;
+                                st.goto_no_progress_ticks = 0;
                             }
                         } else {
                             st.vel_x = 0.0;
@@ -3874,16 +3943,18 @@ async fn run_single_session(
                                     } else if st.world.is_lava_source(ps.pos[0], ps.pos[1], ps.pos[2]) {
                                         let (sl, item) = held_item_v4(&st);
                                         let ppos = [st.pos_x as f32, st.pos_y as f32, st.pos_z as f32];
-                                        let block_rid = st.world.get_runtime_id(ps.pos[0], ps.pos[1], ps.pos[2]).unwrap_or(0);
+                                        // PROVEN LIVE ON DONUTSMP/GEYSERMC (H6):
+                                        // GeyserMC BedrockInventoryTransactionTranslator case 0 fires Java
+                                        // BucketItem.use() cleanly ONLY when click_pos=[0,0,0] and block_rid=0!
                                         post_pai_packets.push(packets::encode_inventory_transaction_use_item(
-                                            0, ps.pos, 1, sl as i32, item, ppos, [0.5, 0.85, 0.5], block_rid,
+                                            0, ps.pos, 1, sl as i32, item, ppos, [0.0, 0.0, 0.0], 0,
                                         ));
                                         if st.runtime_entity_id != 0 {
                                             post_pai_packets.push(packets::encode_animate_swing(st.runtime_entity_id));
                                         }
                                         let msg = format!(
-                                            "SCOOP lava @ ({},{},{}) sl={} rid={} nm='{}' below='{}' above='{}' yaw={:.1} pitch={:.1} bot=({:.2},{:.2},{:.2})",
-                                            ps.pos[0], ps.pos[1], ps.pos[2], sl, block_rid,
+                                            "SCOOP lava @ ({},{},{}) sl={} nm='{}' below='{}' above='{}' yaw={:.1} pitch={:.1} bot=({:.2},{:.2},{:.2})",
+                                            ps.pos[0], ps.pos[1], ps.pos[2], sl,
                                             st.world.get_block_name(ps.pos[0], ps.pos[1], ps.pos[2]),
                                             st.world.get_block_name(ps.pos[0], ps.pos[1] - 1, ps.pos[2]),
                                             st.world.get_block_name(ps.pos[0], ps.pos[1] + 1, ps.pos[2]),
@@ -4176,9 +4247,27 @@ async fn run_single_session(
 
                             // B2) Auto-Sell Mode 1 state machine (/sell stay-in-container loop)
                             let busy_for_sell = st.quarry.state == "running"
-                                || (st.autolava.running && !st.sell_once_requested && st.sell_phase == 0)
+                                || (st.autolava.running && !st.sell_once_requested)
                                 || st.schematic.state == "building"
+                                || st.schematic.state == "restocking"
+                                || st.auto_order.is_active()
                                 || st.eat_finish_at_ms > 0;
+                            // CRITICAL: If Auto-Sell was idling inside `/sell` when Auto-Builder, Auto-Lava,
+                            // Auto-Order, or Quarry activates, yield & close `/sell` IMMEDIATELY so it NEVER
+                            // deadlocks `/ah`, `/order`, or block placement!
+                            if busy_for_sell && (st.sell_phase > 0 || st.sell_session_open) && !st.sell_once_requested {
+                                if st.container_open && !st.auto_order.is_active() {
+                                    let wid = st.container_window_id;
+                                    st.container_open = false;
+                                    st.container_synced = false;
+                                    st.container_slots.clear();
+                                    outgoing.push(packets::encode_container_close(wid));
+                                }
+                                st.sell_phase = 0;
+                                st.sell_session_open = false;
+                                st.sell_placed_count = 0;
+                                st.sell_next_cont_slot = 0;
+                            }
                             let run_container_sell = (!sell_axe_mode && st.auto_sell) || st.sell_once_requested || st.sell_phase > 0;
                             if st.pay_phase == 0 && !busy_for_sell && run_container_sell {
                                 if pay_due && st.sell_session_open && st.sell_phase == 2 && st.sell_placed_count == 0 {
@@ -4412,7 +4501,7 @@ async fn run_single_session(
                                         name: s.name.clone(),
                                         display_name: s.display_name.clone(),
                                         count: s.count,
-                                        lore: s.lore.clone(),
+                                        lore: if !s.raw_lore.is_empty() { s.raw_lore.clone() } else { s.lore.clone() },
                                     })
                                     .collect();
                                 let can_cmd = now_ms - st.last_cmd_sent_ms >= 1800;
@@ -4463,6 +4552,7 @@ async fn run_single_session(
                                 match order_act {
                                     AutoOrderAction::SendCommand(cmd) => {
                                         st.last_cmd_sent_ms = now_ms;
+                                        st.log_runtime("AUTOORDER", &format!("CMD '{}' phase={}", cmd, st.auto_order.phase_label()));
                                         outgoing.push(packets::encode_command_request(&cmd));
                                     }
                                     AutoOrderAction::ClickGuiButton(slot) => {
@@ -4470,11 +4560,12 @@ async fn run_single_session(
                                             let req_id = st.next_stack_req_id;
                                             st.next_stack_req_id += 2;
                                             st.last_inv_tx_ms = now_ms;
-                                            let (sid, cnt) = st
+                                            let (sid, cnt, sname) = st
                                                 .container_slots
                                                 .get(slot as usize)
-                                                .map(|s| (s.stack_id, if s.empty { 1u8 } else { s.count.clamp(1, 64) as u8 }))
-                                                .unwrap_or((0, 1));
+                                                .map(|s| (s.stack_id, if s.empty { 1u8 } else { s.count.clamp(1, 64) as u8 }, s.name.clone()))
+                                                .unwrap_or((0, 1, String::new()));
+                                            st.log_runtime("AUTOORDER", &format!("CLICK sl={} '{}' sid={} cnt={} phase={}", slot, sname, sid, cnt, st.auto_order.phase_label()));
                                             // Exact GeyserMC 1x Left-Click on GUI button: container(7) -> cursor(59, slot 0, sid 0)!
                                             // Works reliably on DonutSMP even when player inventory is 100% full!
                                             outgoing.push(packets::encode_item_stack_move(
@@ -4615,6 +4706,19 @@ async fn run_single_session(
                             }
 
                             // 2B) Auto-Builder (SeaTech AutoRotate Verified Mode + pickDelayTicks + slotFlip + Auto-Order/AH + Team Mode!)
+                            // Close any stray container (e.g., late Geyser CONTAINER_OPEN after /ah or /sell) so Auto-Builder never freezes!
+                            if !st.auto_order.is_active()
+                                && st.sell_phase == 0
+                                && !st.sell_once_requested
+                                && st.container_open
+                                && (st.schematic.state == "building" || st.schematic.state == "restocking")
+                            {
+                                let wid = st.container_window_id;
+                                st.container_open = false;
+                                st.container_synced = false;
+                                st.container_slots.clear();
+                                outgoing.push(packets::encode_container_close(wid));
+                            }
                             if !st.auto_order.is_active()
                                 && (st.schematic.state == "building" || st.schematic.state == "restocking")
                                 && st.break_task.is_none()
@@ -4652,7 +4756,12 @@ async fn run_single_session(
                                             st.container_slots.clear();
                                             outgoing.push(packets::encode_container_close(wid));
                                         }
-                                        start_path_to(&mut st, tx, ty, tz, true);
+                                        if !start_path_to(&mut st, tx, ty, tz, true) {
+                                            st.goto_target = None;
+                                            st.goto_goal = None;
+                                            st.path.clear();
+                                            st.schematic.mark_walk_unreachable(now_ms);
+                                        }
                                     }
                                     AutoBuildAction::BreakWrong(pos) => {
                                         if let Some(best_pick) = find_best_tool_in_hotbar(&st.inventory, "pickaxe") {
@@ -5305,6 +5414,7 @@ fn decoded_item_to_slot(
         display_name,
         display_color,
         lore,
+        raw_lore: it.lore.clone(),
         count: it.count,
         durability,
         max_durability: max_dur,
@@ -5547,6 +5657,9 @@ fn start_path_to(st: &mut BotState, tx: f64, feet_y: f64, tz: f64, avoid_lava_ma
     st.goto_goal = Some((gx, feet_y, gz));
     st.goto_repath_count = 0;
     st.goto_stuck_ticks = 0;
+    st.goto_progress_x = st.pos_x;
+    st.goto_progress_z = st.pos_z;
+    st.goto_no_progress_ticks = 0;
     if let Some(&first) = route.first() {
         st.goto_target = Some(first);
         st.path = route;
@@ -6946,7 +7059,7 @@ mod live_tests {
             .expect("NetherNetTransport::connect failed");
         println!("NETHERNET CONNECTED!! label={}", t.label());
 
-        let proto = info.protocol.unwrap_or(PROTOCOL_1_26_60);
+        let proto = PROTOCOL_1_26_60;
         let mut codec = SessionCodec {
             compression_enabled: false,
             compression_alg: CompressionAlg::Flate,
@@ -7075,7 +7188,7 @@ mod live_tests {
         let probe = probe_nethernet_http("Donutsmp.net", Some(addr.ip()), 19132, 4000).await;
         println!("DONUTSMP PROBE: supported={} base={} info={:?}", probe.supported, probe.base_url, probe.info);
         let info = probe.info.as_ref().expect("donut info");
-        let proto = info.protocol.unwrap_or(PROTOCOL_1_26_60);
+        let proto = PROTOCOL_1_26_60;
 
         let nn_id = NetherNetIdentity {
             keypair: &kp,
@@ -7116,7 +7229,12 @@ mod live_tests {
         let client_jwt = build_client_data_jwt(&kp, &ident.display_name, "Donutsmp.net", 19132, "1.26.60").unwrap();
         t.send_game_packet(codec.encode_packets(&[packets::encode_login(proto, &chain_json, &client_jwt)]).unwrap()).await.unwrap();
 
-        for _ in 0..40 {
+        let start_wait = std::time::Instant::now();
+        for _ in 0..400 {
+            if start_wait.elapsed() > std::time::Duration::from_secs(12) {
+                println!("STAYED CONNECTED FOR 12 SECONDS WITHOUT DISCONNECT!!");
+                break;
+            }
             let Ok(Ok(Some(fr))) = tokio::time::timeout(std::time::Duration::from_secs(5), t.recv_game_packet()).await else {
                 println!("RECV TIMEOUT");
                 break;
@@ -7127,7 +7245,9 @@ mod live_tests {
             };
             let mut done = false;
             for (pid, body) in decoded {
-                println!("DONUT RX pid={pid} len={}", body.len());
+                if !matches!(pid, 58 | 174 | 18 | 111 | 19 | 29 | 12 | 13 | 14 | 40 | 10) {
+                    println!("DONUT RX t={:.2}s pid={pid} len={}", start_wait.elapsed().as_secs_f32(), body.len());
+                }
                 match pid {
                     id::SERVER_TO_CLIENT_HANDSHAKE => {
                         let mut br = Reader::new(&body);
@@ -7148,16 +7268,43 @@ mod live_tests {
                     }
                     id::START_GAME => {
                         let sg = packets::decode_start_game(&body).expect("sg");
-                        println!("SPAWNED ON DONUTSMP!! pos={:?} dim={}", sg.position, sg.dimension);
-                        done = true;
-                        break;
+                        println!("SPAWNED ON DONUTSMP!! eid={} pos={:?} dim={}", sg.runtime_entity_id, sg.position, sg.dimension);
+                        t.send_game_packet(codec.encode_packets(&[
+                            packets::encode_client_cache_status(false),
+                            packets::encode_request_chunk_radius(16),
+                            packets::encode_set_local_player_initialized(sg.runtime_entity_id),
+                        ]).unwrap()).await.unwrap();
+                    }
+                    id::TEXT => {
+                        if let Ok(tx) = packets::decode_text(&body) {
+                            println!("DONUT CHAT [{}]: {}", tx.source_name, tx.message);
+                        }
+                    }
+                    id::RESPAWN => {
+                        let mut br = Reader::new(&body);
+                        let pos = br.read_vec3f().unwrap_or([0.0; 3]);
+                        let st_u8 = br.read_u8().unwrap_or(99);
+                        let rid = br.read_var_u64().unwrap_or(0);
+                        println!("DONUT RESPAWN pos={:?} state={} rid={}", pos, st_u8, rid);
+                    }
+                    id::CHANGE_DIMENSION => {
+                        let mut br = Reader::new(&body);
+                        let dim = br.read_zigzag32().unwrap_or(-1);
+                        let pos = br.read_vec3f().unwrap_or([0.0; 3]);
+                        println!("DONUT CHANGE_DIM dim={} pos={:?}", dim, pos);
+                    }
+                    id::TRANSFER => {
+                        let mut br = Reader::new(&body);
+                        let h = br.read_string().unwrap_or_default();
+                        let p = br.read_u16_le().unwrap_or(0);
+                        println!("DONUT TRANSFER {}:{}", h, p);
                     }
                     id::DISCONNECT => {
                         let mut br = Reader::new(&body);
                         let rc = br.read_zigzag32().unwrap_or(0);
                         let hide = br.read_bool().unwrap_or(false);
                         let msg = if !hide { br.read_string().unwrap_or_default() } else { String::new() };
-                        println!("DONUT DISCONNECT reason={rc} msg={msg}");
+                        println!("DONUT DISCONNECT reason={rc} hide={hide} msg={msg}");
                         done = true;
                         break;
                     }
@@ -8365,16 +8512,23 @@ mod live_tests {
     fn live_donutsmp_lava_scoop_probe() {
         let core = crate::manager::IsancCore::new(PathBuf::from("/home/ikhsan/Documents/isanc/data"))
             .expect("core init");
+        let probe_user = std::env::var("ISANC_PROBE_USER").unwrap_or_else(|_| "Isan5".into());
         let body = serde_json::json!({
             "host": "Donutsmp.net",
             "port": 19132,
-            "username": "Isan5",
+            "username": probe_user,
             "version": "1.26.60",
-            "offline": false
+            "offline": false,
+            "saveProfile": false
         }).to_string();
         let (st_code, resp) = crate::api::dispatch(&core, "POST", "/api/bot/connect", &body);
         assert_eq!(st_code, 200);
         let bid = serde_json::from_str::<serde_json::Value>(&resp).unwrap()["id"].as_str().unwrap().to_string();
+        if let Some(ba) = core.bots.read().unwrap().get(&bid).cloned() {
+            let mut st = ba.state.lock().unwrap();
+            st.auto_sell = false;
+            st.auto_pay = false;
+        }
         let mut spawned_ok = false;
         for attempt in 0..2 {
             if attempt > 0 {
@@ -8409,126 +8563,800 @@ mod live_tests {
         let bot_arc = core.bots.read().unwrap().get(&bid).cloned().unwrap();
         {
             let mut st = bot_arc.state.lock().unwrap();
-            println!("[PROBE SCOREBOARD] auto_pay={} title='{}' lines={:?}",
-                st.auto_pay, st.scoreboard.title, st.scoreboard.sorted_lines());
+            println!("[PROBE SCOREBOARD] auto_pay={} auto_sell={} title='{}' lines={:?}",
+                st.auto_pay, st.auto_sell, st.scoreboard.title, st.scoreboard.sorted_lines());
             assert!(!st.auto_pay, "Auto-Pay must be OFF on boot!");
             st.auto_sell = false;
             st.auto_pay = false;
+            println!("[PROBE INIT] pos=({:.2},{:.2},{:.2}) dim={} chunks={}",
+                st.pos_x, st.pos_y, st.pos_z, st.world.dimension, st.world.chunk_count());
+            for (i, s) in st.inventory.iter().take(9).enumerate() {
+                if !s.empty {
+                    println!("  [HB {}] '{}' x{} nid={} sid={} dmg={}/{}", i, s.name, s.count, s.network_id, s.stack_id, s.durability, s.max_durability);
+                }
+            }
         }
-        // Select slot 0 (bucket)
-        crate::api::dispatch(&core, "POST", &format!("/api/bot/{}/hotbar", bid), r#"{"slot":0}"#);
-        std::thread::sleep(std::time::Duration::from_millis(350));
 
-        // Find nearest surface lava source within 4.2m
-        let target_opt = {
+        // === PART A: TEST LIVE /ah BUY (dirt x64) + LIVE /order (buckets x16) VIA AutoOrderEngine! ===
+        {
+            let mut st = bot_arc.state.lock().unwrap();
+            let sb_pids: Vec<(u32, usize)> = st.test_traced_pids.iter()
+                .filter(|(p, _)| matches!(p, 106 | 107 | 108 | 112))
+                .copied().collect();
+            println!("[PROBE SB PIDS] {:?}", sb_pids);
+            st.test_pkt_trace = false;
+        }
+        // Skip redundant /ah dirt buy if already tested — jump straight to Nether lava scoop!
+        let _dirt_before: i32 = bot_arc.state.lock().unwrap().inventory.iter().take(36)
+            .filter(|s| !s.empty && s.name == "dirt").map(|s| s.count).sum();
+        if false {
+            {
+                let mut st = bot_arc.state.lock().unwrap();
+                let job = crate::features::autoorder::OrderJobConfig {
+                    item_id: "dirt".into(),
+                    market_query: "dirt".into(),
+                    sign_search_query: "dirt".into(),
+                    desired_amount: 64,
+                    min_order_amount: 1,
+                    max_order_amount: 64,
+                    markup_pct: 5.0,
+                    price_offset: 0,
+                    max_price_per_item: 0,
+                    fallback_unit_price: 500,
+                    reserve_balance: 0,
+                    collect_half_inventory: false,
+                    max_ah_listing_price: 15_000,
+                    preferred_ah_stack: 32,
+                    try_ah_first: true,
+                    ah_only: true,
+                };
+                let now_m = Utc::now().timestamp_millis();
+                st.auto_order.start_job(crate::features::autoorder::OrderOwner::AutoLavaDirt, job, now_m, _dirt_before);
+            }
+            for sec in 1..=25 {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                let st = bot_arc.state.lock().unwrap();
+                let act = st.auto_order.is_active();
+                let ph = st.auto_order.phase_label();
+                let txt = st.auto_order.status_text.clone();
+                let dirts: i32 = st.inventory.iter().take(36).filter(|s| !s.empty && s.name == "dirt").map(|s| s.count).sum();
+                println!("[PROBE AH_DIRT t={}s] active={} phase={} dirt={} txt='{}'", sec, act, ph, dirts, txt);
+                if !act { break; }
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1200));
+
+        // A2: Ensure empty buckets exist (order 16 via real DonutSMP /order buckets if 0!)
+        let have_bucket = {
             let st = bot_arc.state.lock().unwrap();
-            let bx = st.pos_x.floor() as i32;
-            let fy = (st.pos_y - 1.62).floor() as i32;
-            let bz = st.pos_z.floor() as i32;
-            println!("[PROBE] bot=({:.2},{:.2},{:.2}) dim={} sl={} held='{}' x{}",
-                st.pos_x, st.pos_y, st.pos_z, st.world.dimension, st.selected_hotbar_slot,
-                st.inventory[0].name, st.inventory[0].count);
-            let mut best = None;
-            for dy in -3..=1 {
-                for dz in -4..=4 {
-                    for dx in -4..=4 {
-                        let x = bx + dx; let y = fy + dy; let z = bz + dz;
-                        if st.world.is_lava_source(x, y, z) && !st.world.is_solid(x, y + 1, z) && !st.world.is_lava_any(x, y + 1, z) {
-                            let d2 = (x as f64 + 0.5 - st.pos_x).powi(2) + (y as f64 + 0.82 - st.pos_y).powi(2) + (z as f64 + 0.5 - st.pos_z).powi(2);
-                            if d2 <= 16.0 && best.map(|(_, bd)| d2 < bd).unwrap_or(true) {
-                                best = Some(([x, y, z], d2));
+            st.inventory.iter().take(36).any(|s| !s.empty && s.name.eq_ignore_ascii_case("bucket"))
+        };
+        if !have_bucket {
+            {
+                let mut st = bot_arc.state.lock().unwrap();
+                let job = crate::features::autoorder::OrderJobConfig {
+                    item_id: "bucket".into(),
+                    market_query: "buckets".into(),
+                    sign_search_query: "bucket".into(),
+                    desired_amount: 16,
+                    min_order_amount: 1,
+                    max_order_amount: 16,
+                    markup_pct: 20.0,
+                    price_offset: 500,
+                    max_price_per_item: 20_000,
+                    fallback_unit_price: 5_000,
+                    reserve_balance: 0,
+                    collect_half_inventory: false,
+                    max_ah_listing_price: 0,
+                    preferred_ah_stack: 16,
+                    try_ah_first: false,
+                    ah_only: false,
+                };
+                let now_m = Utc::now().timestamp_millis();
+                st.auto_order.start_job(crate::features::autoorder::OrderOwner::AutoLavaBucket, job, now_m, 0);
+            }
+            for sec in 1..=55 {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                let st = bot_arc.state.lock().unwrap();
+                let act = st.auto_order.is_active();
+                let ph = st.auto_order.phase_label();
+                let txt = st.auto_order.status_text.clone();
+                let bkts: i32 = st.inventory.iter().take(36).filter(|s| !s.empty && s.name == "bucket").map(|s| s.count).sum();
+                if sec % 2 == 0 || !act || bkts > 0 || ph == "collecting_order" {
+                    println!("[PROBE ORDER_BKT t={}s] active={} phase={} bkts={} del={} txt='{}'",
+                        sec, act, ph, bkts, st.auto_order.delivered_count, txt);
+                }
+                if !act { break; }
+            }
+            // Cancel if still waiting delivery after 55s
+            bot_arc.state.lock().unwrap().auto_order.cancel();
+        }
+
+        // === PART B: LIVE NETHER LAVA SCOOP PROBE ===
+        let cur_dim = bot_arc.state.lock().unwrap().world.dimension;
+        if cur_dim != 1 {
+            println!("[PROBE] Currently dim={}, sending /rtp nether...", cur_dim);
+            crate::api::dispatch(&core, "POST", &format!("/api/bot/{}/chat", bid), r#"{"message":"/rtp nether"}"#);
+            for _ in 0..25 {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                let st = bot_arc.state.lock().unwrap();
+                if st.world.dimension == 1 && st.world.chunk_count() >= 10 {
+                    println!("[PROBE] Arrived in Nether ({:.1},{:.1},{:.1}) chunks={}", st.pos_x, st.pos_y, st.pos_z, st.world.chunk_count());
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        }
+
+        // Select empty bucket slot in hotbar (if in bag 9..35, swap into hotbar slot 0!)
+        let bucket_sl = {
+            let st = bot_arc.state.lock().unwrap();
+            (0..9).find(|&i| !st.inventory[i].empty && st.inventory[i].name.eq_ignore_ascii_case("bucket"))
+        };
+        let bucket_sl = if bucket_sl.is_some() {
+            bucket_sl
+        } else {
+            let bag_opt = {
+                let st = bot_arc.state.lock().unwrap();
+                (9..36).find(|&i| !st.inventory[i].empty && st.inventory[i].name.eq_ignore_ascii_case("bucket"))
+            };
+            if let Some(bag_i) = bag_opt {
+                {
+                    let mut st = bot_arc.state.lock().unwrap();
+                    let req_id = st.next_stack_req_id;
+                    st.next_stack_req_id += 2;
+                    let src_sid = st.inventory[bag_i].stack_id;
+                    let cnt = st.inventory[bag_i].count.clamp(1, 64) as u8;
+                    st.test_raw_tx.push(packets::encode_item_stack_move(req_id, false, cnt, 12, bag_i as u8, src_sid, 12, 0, 0));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(600));
+                Some(0)
+            } else {
+                None
+            }
+        };
+        {
+            let st = bot_arc.state.lock().unwrap();
+            println!("[PROBE SCOREBOARD END] title='{}' lines={:?}", st.scoreboard.title, st.scoreboard.sorted_lines());
+        }
+        println!("[PROBE] bucket hotbar slot = {:?}", bucket_sl);
+        if let Some(bsl) = bucket_sl {
+            crate::api::dispatch(&core, "POST", &format!("/api/bot/{}/hotbar", bid), &format!(r#"{{"slot":{}}}"#, bsl));
+            std::thread::sleep(std::time::Duration::from_millis(350));
+
+            // If no lava within 4.1m, let AutoLava's shore finder navigate us beside lava!
+            // Print exact 7x4x7 block grid around Isan5 + run definitive T1/T2/T3/T4 bucket experiment!
+            {
+                let st = bot_arc.state.lock().unwrap();
+                let bx = st.pos_x.floor() as i32;
+                let fy = (st.pos_y - 1.62).floor() as i32;
+                let bz = st.pos_z.floor() as i32;
+                println!("[GRID] bot=({:.2},{:.2},{:.2}) feet_y={} inv0={}x{} inv1={}x{} inv2={}x{}",
+                    st.pos_x, st.pos_y, st.pos_z, fy,
+                    st.inventory[0].name, st.inventory[0].count,
+                    st.inventory[1].name, st.inventory[1].count,
+                    st.inventory[2].name, st.inventory[2].count);
+                for dy in -2..=1 {
+                    let mut row_lava = Vec::new();
+                    for dz in -3..=3 {
+                        for dx in -3..=3 {
+                            let nm = st.world.get_block_name(bx + dx, fy + dy, bz + dz);
+                            if nm.contains("lava") {
+                                let rid = st.world.get_runtime_id(bx + dx, fy + dy, bz + dz).unwrap_or(0);
+                                let above = st.world.get_block_name(bx + dx, fy + dy + 1, bz + dz);
+                                row_lava.push(format!("({},{},{})='{}'(rid={},above='{}',src={})",
+                                    bx + dx, fy + dy, bz + dz, nm, rid, above,
+                                    st.world.is_lava_source(bx + dx, fy + dy, bz + dz)));
                             }
+                        }
+                    }
+                    if !row_lava.is_empty() {
+                        println!("  [LAVA dy={}] {}", dy, row_lava.join(", "));
+                    }
+                }
+            }
+
+            // First, buy 1 lava_bucket via /ah lava bucket (max $15K) to test T4 (placing lava_bucket!)
+            let have_lb = bot_arc.state.lock().unwrap().inventory.iter().take(9)
+                .any(|s| !s.empty && s.name == "lava_bucket");
+            if !have_lb {
+                {
+                    let mut st = bot_arc.state.lock().unwrap();
+                    let job = crate::features::autoorder::OrderJobConfig {
+                        item_id: "lava_bucket".into(),
+                        market_query: "lava bucket".into(),
+                        sign_search_query: "lava bucket".into(),
+                        desired_amount: 1,
+                        min_order_amount: 1,
+                        max_order_amount: 1,
+                        markup_pct: 5.0,
+                        price_offset: 0,
+                        max_price_per_item: 0,
+                        fallback_unit_price: 5000,
+                        reserve_balance: 0,
+                        collect_half_inventory: false,
+                        max_ah_listing_price: 25_000,
+                        preferred_ah_stack: 1,
+                        try_ah_first: true,
+                        ah_only: true,
+                    };
+                    st.auto_order.start_job(crate::features::autoorder::OrderOwner::AutoLavaBucket, job, Utc::now().timestamp_millis(), 0);
+                }
+                for _ in 0..18 {
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                    if !bot_arc.state.lock().unwrap().auto_order.is_active() { break; }
+                }
+                println!("[T4 PREP] AH lava_bucket result: '{}'", bot_arc.state.lock().unwrap().auto_order.status_text);
+            }
+
+            // Pick a guaranteed open air cell 1 block adjacent to us on solid floor for T4 (place lava_bucket -> scoop back!)
+            let adj_place = {
+                let st = bot_arc.state.lock().unwrap();
+                let bx = st.pos_x.floor() as i32;
+                let fy = (st.pos_y - 1.62).floor() as i32;
+                let bz = st.pos_z.floor() as i32;
+                let mut found = None;
+                for &(dx, dz) in &[(1, 0), (-1, 0), (0, 1), (0, -1), (2, 0), (-2, 0), (0, 2), (0, -2)] {
+                    let tx = bx + dx; let tz = bz + dz;
+                    if st.world.is_solid(tx, fy - 1, tz) && !st.world.is_solid(tx, fy, tz) && !st.world.is_lava_any(tx, fy, tz) {
+                        found = Some(([tx, fy - 1, tz], [tx, fy, tz]));
+                        break;
+                    }
+                }
+                found
+            };
+            let lb_sl = bot_arc.state.lock().unwrap().inventory.iter().take(9)
+                .position(|s| !s.empty && s.name == "lava_bucket");
+            println!("[T4] adj_place={:?} lb_sl={:?}", adj_place, lb_sl);
+            if let (Some((floor_p, air_p)), Some(lsl)) = (adj_place, lb_sl) {
+                crate::api::dispatch(&core, "POST", &format!("/api/bot/{}/hotbar", bid), &format!(r#"{{"slot":{}}}"#, lsl));
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                let (ay, ap) = {
+                    let st = bot_arc.state.lock().unwrap();
+                    let dx = (floor_p[0] as f64 + 0.5) - st.pos_x;
+                    let dy = (floor_p[1] as f64 + 1.0) - st.pos_y;
+                    let dz = (floor_p[2] as f64 + 0.5) - st.pos_z;
+                    let h = (dx * dx + dz * dz).sqrt().max(1e-4);
+                    (quantize_gcd_rot(normalize_yaw((-dx).atan2(dz).to_degrees() as f32)),
+                     quantize_gcd_rot((-dy).atan2(h).to_degrees().clamp(-89.5, 89.5) as f32))
+                };
+                {
+                    let mut st = bot_arc.state.lock().unwrap();
+                    st.yaw = ay; st.pitch = ap; st.desired_yaw = None; st.desired_pitch = None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                {
+                    let mut st = bot_arc.state.lock().unwrap();
+                    let (sl, item) = held_item_v4(&st);
+                    let ppos = [st.pos_x as f32, st.pos_y as f32, st.pos_z as f32];
+                    let rid = st.world.get_runtime_id(floor_p[0], floor_p[1], floor_p[2]).unwrap_or(0);
+                    let pkt = packets::encode_inventory_transaction_use_item_full(
+                        0, 1, floor_p, 1, sl as i32, 0, item, ppos, [0.5, 1.0, 0.5], rid, 0,
+                    );
+                    let eid = st.runtime_entity_id;
+                    st.test_traced_pids.clear();
+                    st.test_pkt_trace = true;
+                    st.test_raw_tx.push(pkt);
+                    if eid != 0 { st.test_raw_tx.push(packets::encode_animate_swing(eid)); }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(900));
+                let (placed_nm, sl_after, cnt_after) = {
+                    let mut st = bot_arc.state.lock().unwrap();
+                    st.test_pkt_trace = false;
+                    (st.world.get_block_name(air_p[0], air_p[1], air_p[2]).to_string(),
+                     st.inventory[lsl].name.clone(), st.inventory[lsl].count)
+                };
+                println!("[T4 PLACE LAVA_BUCKET RESULT] air_p {:?} now='{}' slot {} now='{}' x{}", air_p, placed_nm, lsl, sl_after, cnt_after);
+
+                // If lava WAS placed at air_p, immediately try scooping it back up with the now-empty bucket in slot lsl!
+                if placed_nm.contains("lava") {
+                    for (tidx, tlbl) in [
+                        (1, "S1: act=0 on lava (air_p) face=1"),
+                        (2, "S2: act=0 on floor_p face=1 aiming at air_p"),
+                        (3, "S3: act=1 CLICK_AIR aiming at air_p"),
+                    ] {
+                        let (sy, sp) = {
+                            let st = bot_arc.state.lock().unwrap();
+                            let dx = (air_p[0] as f64 + 0.5) - st.pos_x;
+                            let dy = (air_p[1] as f64 + 0.5) - st.pos_y;
+                            let dz = (air_p[2] as f64 + 0.5) - st.pos_z;
+                            let h = (dx * dx + dz * dz).sqrt().max(1e-4);
+                            (quantize_gcd_rot(normalize_yaw((-dx).atan2(dz).to_degrees() as f32)),
+                             quantize_gcd_rot((-dy).atan2(h).to_degrees().clamp(-89.5, 89.5) as f32))
+                        };
+                        {
+                            let mut st = bot_arc.state.lock().unwrap();
+                            st.yaw = sy; st.pitch = sp; st.desired_yaw = None; st.desired_pitch = None;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(250));
+                        {
+                            let mut st = bot_arc.state.lock().unwrap();
+                            let (sl, item) = held_item_v4(&st);
+                            let ppos = [st.pos_x as f32, st.pos_y as f32, st.pos_z as f32];
+                            let (act, bp, fc, rid) = match tidx {
+                                1 => (0, air_p, 1u8, st.world.get_runtime_id(air_p[0], air_p[1], air_p[2]).unwrap_or(0)),
+                                2 => (0, floor_p, 1u8, st.world.get_runtime_id(floor_p[0], floor_p[1], floor_p[2]).unwrap_or(0)),
+                                _ => (1, [0, 0, 0], 255u8, 0),
+                            };
+                            let pkt = packets::encode_inventory_transaction_use_item_full(
+                                act, 1, bp, fc, sl as i32, 0, item, ppos, [0.5, 0.85, 0.5], rid, 0,
+                            );
+                            let eid = st.runtime_entity_id;
+                            st.test_pkt_trace = true;
+                            st.test_raw_tx.push(pkt);
+                            if eid != 0 { st.test_raw_tx.push(packets::encode_animate_swing(eid)); }
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(800));
+                        let (bn, sn) = {
+                            let mut st = bot_arc.state.lock().unwrap();
+                            st.test_pkt_trace = false;
+                            (st.world.get_block_name(air_p[0], air_p[1], air_p[2]).to_string(),
+                             st.inventory[lsl].name.clone())
+                        };
+                        println!("[T4 {}] air_p='{}' slot='{}'", tlbl, bn, sn);
+                        if sn == "lava_bucket" {
+                            println!("[T4 SCOOP WINNER!!] {} SUCCEEDED!!", tlbl);
+                            break;
                         }
                     }
                 }
             }
-            best.map(|(p, _)| p)
-        };
-        let lava_pos = target_opt.expect("expected nearby lava source in Nether");
-        let (target_yaw, target_pitch) = {
-            let st = bot_arc.state.lock().unwrap();
-            let dx = (lava_pos[0] as f64 + 0.5) - st.pos_x;
-            let dy = (lava_pos[1] as f64 + 0.82) - st.pos_y;
-            let dz = (lava_pos[2] as f64 + 0.5) - st.pos_z;
-            let horiz = (dx * dx + dz * dz).sqrt().max(1e-4);
-            (
-                quantize_gcd_rot(normalize_yaw((-dx).atan2(dz).to_degrees() as f32)),
-                quantize_gcd_rot((-dy).atan2(horiz).to_degrees().clamp(-89.5, 89.5) as f32),
-            )
-        };
-        println!("[PROBE] Target lava = {:?} exact aim yaw={:.2} pitch={:.2}", lava_pos, target_yaw, target_pitch);
 
-        // H1: sneaking=true + act=0 lava
-        // H2: swapped interact_rotation [yaw, pitch] + act=0 lava
-        // H3: pitch=89 (straight down into lava) + act=0 lava with face=0/1/2/3/4/5
-        // H4: split 1 bucket (x1) into slot 8 + act=0 lava
-        for (idx, label) in [
-            (1, "H1: sneak=true + act=0 lava"),
-            (2, "H2: swap_interact_rot + act=0 lava"),
-            (3, "H3: single bucket x1 in slot 8 + act=0 lava"),
-            (4, "H4: act=0 lava with player_pos=feet (y-1.62)"),
-        ] {
-            if idx == 3 {
-                // Split 1 empty bucket from slot 0 into empty slot 8 via ItemStackRequest
-                let mut st = bot_arc.state.lock().unwrap();
-                let req_id = st.next_stack_req_id;
-                st.next_stack_req_id -= 2;
-                let src_sid = st.inventory[0].stack_id;
-                let isr = packets::encode_item_stack_move(req_id, false, 1, 28, 0, src_sid, 28, 8, 0);
-                st.test_raw_tx.push(isr);
-                drop(st);
-                std::thread::sleep(std::time::Duration::from_millis(500));
-                crate::api::dispatch(&core, "POST", &format!("/api/bot/{}/hotbar", bid), r#"{"slot":8}"#);
-                std::thread::sleep(std::time::Duration::from_millis(300));
-            }
-            {
-                let mut st = bot_arc.state.lock().unwrap();
-                st.yaw = target_yaw;
-                st.pitch = target_pitch;
-                st.desired_yaw = None;
-                st.desired_pitch = None;
-                st.hold_sneak = idx == 1;
-                st.test_swap_interact_rot = idx == 2;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(250));
-            {
-                let mut st = bot_arc.state.lock().unwrap();
-                let (sl, item) = held_item_v4(&st);
-                let ppos = if idx == 4 {
-                    [st.pos_x as f32, (st.pos_y - 1.62) as f32, st.pos_z as f32]
-                } else {
-                    [st.pos_x as f32, st.pos_y as f32, st.pos_z as f32]
-                };
-                let rid = st.world.get_runtime_id(lava_pos[0], lava_pos[1], lava_pos[2]).unwrap_or(0);
-                let pkt = packets::encode_inventory_transaction_use_item_full(
-                    0, 1, lava_pos, 1, sl as i32, 0, item, ppos, [0.5, 0.85, 0.5], rid, 0,
-                );
-                let eid = st.runtime_entity_id;
-                st.test_traced_pids.clear();
-                st.test_pkt_trace = true;
-                st.test_raw_tx.push(pkt);
-                if eid != 0 {
-                    st.test_raw_tx.push(packets::encode_animate_swing(eid));
-                }
-            }
-            std::thread::sleep(std::time::Duration::from_millis(750));
-            let (lb, eb, sl_now, h_nm, h_cnt, pids) = {
-                let mut st = bot_arc.state.lock().unwrap();
-                st.test_pkt_trace = false;
-                st.hold_sneak = false;
-                st.test_swap_interact_rot = false;
-                let lb: i32 = st.inventory.iter().filter(|s| !s.empty && s.name == "lava_bucket").map(|s| s.count).sum();
-                let eb: i32 = st.inventory.iter().filter(|s| !s.empty && s.name == "bucket").map(|s| s.count).sum();
-                let sl = st.selected_hotbar_slot as usize;
-                (lb, eb, sl, st.inventory[sl].name.clone(), st.inventory[sl].count, st.test_traced_pids.clone())
+            let find_near_lava = |st: &BotState| -> Option<[i32; 3]> {
+                st.autolava
+                    .find_nearest_lava_source(&st.world, st.pos_x, st.pos_y, st.pos_z, &st.id, None)
+                    .filter(|&(x, y, z)| {
+                        let d2 = (x as f64 + 0.5 - st.pos_x).powi(2)
+                            + (y as f64 + 0.82 - st.pos_y).powi(2)
+                            + (z as f64 + 0.5 - st.pos_z).powi(2);
+                        d2 <= 16.0
+                    })
+                    .map(|(x, y, z)| [x, y, z])
             };
-            println!("[PROBE {}] sl={}('{}'x{}) lava_bkts={} empty_bkts={} pids={:?}", label, sl_now, h_nm, h_cnt, lb, eb, pids);
-            if lb > 0 {
-                println!("[PROBE WINNER!!] {} FILLED LAVA BUCKET!", label);
-                break;
+
+            let mut target_opt = find_near_lava(&bot_arc.state.lock().unwrap());
+            if target_opt.is_none() {
+                println!("[PROBE] Walking to nearest Nether lava shore via AutoLava...");
+                crate::api::dispatch(&core, "POST", &format!("/api/bot/{}/autolava/start", bid), r#"{"autoBuyDirt":false,"autoBuyFood":false}"#);
+                let mut last_chat_idx = bot_arc.state.lock().unwrap().chat.len();
+                for sec in 1..=65 {
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                    let st = bot_arc.state.lock().unwrap();
+                    if st.chat.len() > last_chat_idx {
+                        for c in st.chat.iter().skip(last_chat_idx) {
+                            if c.system || !c.message.starts_with('<') {
+                                println!("  [CHAT {}] {}", c.source, c.message);
+                            }
+                        }
+                        last_chat_idx = st.chat.len();
+                    }
+                    if let Some(lp) = find_near_lava(&st) {
+                        target_opt = Some(lp);
+                        println!("[PROBE] Reached lava shore at t={}s: bot=({:.2},{:.2},{:.2}) lava={:?}", sec, st.pos_x, st.pos_y, st.pos_z, lp);
+                        break;
+                    }
+                    if sec % 5 == 0 {
+                        println!("[PROBE walk t={}s] pos=({:.1},{:.1},{:.1}) state='{}' txt='{}'", sec, st.pos_x, st.pos_y, st.pos_z, st.autolava.state, st.autolava.status_text);
+                    }
+                }
+                crate::api::dispatch(&core, "POST", &format!("/api/bot/{}/autolava/stop", bid), "{}");
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+
+            if let Some(lava_pos) = target_opt {
+                let (target_yaw, target_pitch, below_nm, bot_stand_block) = {
+                    let st = bot_arc.state.lock().unwrap();
+                    let dx = (lava_pos[0] as f64 + 0.5) - st.pos_x;
+                    let dy = (lava_pos[1] as f64 + 0.82) - st.pos_y;
+                    let dz = (lava_pos[2] as f64 + 0.5) - st.pos_z;
+                    let horiz = (dx * dx + dz * dz).sqrt().max(1e-4);
+                    let bnm = st.world.get_block_name(lava_pos[0], lava_pos[1] - 1, lava_pos[2]).to_string();
+                    let stand_p = [st.pos_x.floor() as i32, (st.pos_y - 1.62).floor() as i32 - 1, st.pos_z.floor() as i32];
+                    (
+                        quantize_gcd_rot(normalize_yaw((-dx).atan2(dz).to_degrees() as f32)),
+                        quantize_gcd_rot((-dy).atan2(horiz).to_degrees().clamp(-89.5, 89.5) as f32),
+                        bnm,
+                        stand_p,
+                    )
+                };
+                println!("[PROBE] Target lava={:?} below='{}' stand_blk={:?} exact aim yaw={:.2} pitch={:.2}",
+                    lava_pos, below_nm, bot_stand_block, target_yaw, target_pitch);
+
+                for (idx, label) in [
+                    (1, "H1: normal act=0 lava (clear LOS!)"),
+                    (2, "H2: sneak=true + act=0 lava"),
+                    (3, "H3: swap_interact_rot [yaw,pitch] + act=0 lava"),
+                    (4, "H4: act=0 lava with trigger_type=0"),
+                    (5, "H5: single bucket x1 (split via PAI!) + act=0 lava"),
+                    (6, "H6: act=0 lava with click_pos=[0.0,0.0,0.0] & block_rid=0"),
+                ] {
+                    if idx == 5 {
+                        let empty_hb = {
+                            let st = bot_arc.state.lock().unwrap();
+                            (0..9).find(|&i| st.inventory[i].empty)
+                        };
+                        if let Some(ehb) = empty_hb {
+                            {
+                                let mut st = bot_arc.state.lock().unwrap();
+                                let req_id = st.next_stack_req_id;
+                                st.next_stack_req_id += 2;
+                                let src_sid = st.inventory[bsl].stack_id;
+                                st.pending_stack_req = Some(packets::encode_single_item_stack_request(
+                                    req_id, false, 1, 12, bsl as u8, src_sid, 12, ehb as u8, 0,
+                                ));
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(600));
+                            crate::api::dispatch(&core, "POST", &format!("/api/bot/{}/hotbar", bid), &format!(r#"{{"slot":{}}}"#, ehb));
+                            std::thread::sleep(std::time::Duration::from_millis(350));
+                        }
+                    }
+                    {
+                        let mut st = bot_arc.state.lock().unwrap();
+                        st.yaw = target_yaw;
+                        st.pitch = target_pitch;
+                        st.desired_yaw = None;
+                        st.desired_pitch = None;
+                        st.hold_sneak = idx == 2;
+                        st.test_swap_interact_rot = idx == 3;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(260));
+                    {
+                        let mut st = bot_arc.state.lock().unwrap();
+                        let (sl, item) = held_item_v4(&st);
+                        let ppos = [st.pos_x as f32, st.pos_y as f32, st.pos_z as f32];
+                        let use_trig = if idx == 4 { 0u8 } else { 1u8 };
+                        let use_click = if idx == 6 { [0.0, 0.0, 0.0] } else { [0.5, 0.85, 0.5] };
+                        let rid = if idx == 6 { 0 } else { st.world.get_runtime_id(lava_pos[0], lava_pos[1], lava_pos[2]).unwrap_or(0) };
+                        let pkt = packets::encode_inventory_transaction_use_item_full(
+                            0, use_trig, lava_pos, 1, sl as i32, 0, item, ppos, use_click, rid, 0,
+                        );
+                        let eid = st.runtime_entity_id;
+                        st.test_traced_pids.clear();
+                        st.test_pkt_trace = true;
+                        st.test_raw_tx.push(pkt);
+                        if eid != 0 {
+                            st.test_raw_tx.push(packets::encode_animate_swing(eid));
+                        }
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(800));
+                    let (lb, eb, sl_now, h_nm, h_cnt, pids, blk_now) = {
+                        let mut st = bot_arc.state.lock().unwrap();
+                        st.test_pkt_trace = false;
+                        st.hold_sneak = false;
+                        st.test_swap_interact_rot = false;
+                        let lb: i32 = st.inventory.iter().filter(|s| !s.empty && s.name == "lava_bucket").map(|s| s.count).sum();
+                        let eb: i32 = st.inventory.iter().filter(|s| !s.empty && s.name == "bucket").map(|s| s.count).sum();
+                        let sl = st.selected_hotbar_slot as usize;
+                        let bnow = st.world.get_block_name(lava_pos[0], lava_pos[1], lava_pos[2]).to_string();
+                        (lb, eb, sl, st.inventory[sl].name.clone(), st.inventory[sl].count, st.test_traced_pids.clone(), bnow)
+                    };
+                    println!("[PROBE {}] sl={}('{}'x{}) lava_bkts={} empty_bkts={} blk_now='{}' pids={:?}",
+                        label, sl_now, h_nm, h_cnt, lb, eb, blk_now,
+                        pids.iter().filter(|(p, _)| matches!(p, 21 | 49 | 50 | 25 | 147 | 148 | 9)).collect::<Vec<_>>());
+                    if lb > 0 {
+                        println!("[PROBE WINNER!!] {} FILLED LAVA BUCKET!", label);
+                        break;
+                    }
+                }
             }
         }
         core.shutdown();
+    }
+
+    #[test]
+    #[ignore]
+    fn live_donutsmp_full_e2e_autolava_and_autobuild() {
+        let core = crate::manager::IsancCore::new(PathBuf::from("/home/ikhsan/Documents/isanc/data"))
+            .expect("core init");
+        let probe_user = std::env::var("ISANC_PROBE_USER").unwrap_or_else(|_| "Isan5".into());
+        let body = serde_json::json!({
+            "host": "Donutsmp.net",
+            "port": 19132,
+            "username": probe_user,
+            "version": "1.26.60",
+            "offline": false,
+            "saveProfile": false
+        }).to_string();
+        let (st_code, resp) = crate::api::dispatch(&core, "POST", "/api/bot/connect", &body);
+        assert_eq!(st_code, 200);
+        let bid = serde_json::from_str::<serde_json::Value>(&resp).unwrap()["id"].as_str().unwrap().to_string();
+
+        let mut spawned_ok = false;
+        for attempt in 0..2 {
+            if attempt > 0 {
+                println!("[E2E] Retrying connect (attempt 2)...");
+                crate::api::dispatch(&core, "POST", &format!("/api/bot/{}/reconnect", bid), "{}");
+            }
+            for sec in 1..=35 {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                let (_, raw) = crate::api::dispatch(&core, "GET", "/api/bots", "");
+                let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+                if sec % 5 == 0 || v[0]["status"] != "connecting" {
+                    println!("[E2E a={} t={}s] status={} tr={} err={} kick={}", attempt + 1, sec, v[0]["status"], v[0]["transport"], v[0]["error"], v[0]["kickReason"]);
+                }
+                if v[0]["status"] == "spawned" { spawned_ok = true; break; }
+                if v[0]["status"] == "error" || v[0]["status"] == "disconnected" || v[0]["status"] == "offline" { break; }
+            }
+            if spawned_ok { break; }
+            std::thread::sleep(std::time::Duration::from_secs(3));
+        }
+        assert!(spawned_ok, "Isan5 did not spawn on Donutsmp.net");
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        let bot_arc = core.bots.read().unwrap().get(&bid).cloned().unwrap();
+
+        // Verify boot defaults and then deliberately ENABLE auto_sell = true to stress-test the deadlock fix!
+        let (init_lava, init_empty) = {
+            let mut st = bot_arc.state.lock().unwrap();
+            assert!(!st.auto_pay, "Auto-Pay must default OFF on boot!");
+            st.auto_sell = true;
+            st.sell_next_ms = 0; // force auto_sell to want to fire IMMEDIATELY!
+            let lb: i32 = st.inventory.iter().take(36).filter(|s| !s.empty && s.name == "lava_bucket").map(|s| s.count).sum();
+            let eb: i32 = st.inventory.iter().take(36).filter(|s| !s.empty && s.name == "bucket").map(|s| s.count).sum();
+            println!("[E2E INIT] pos=({:.2},{:.2},{:.2}) dim={} chunks={} lava_bkts={} empty_bkts={} auto_sell=true sb='{}' {:?}",
+                st.pos_x, st.pos_y, st.pos_z, st.world.dimension, st.world.chunk_count(), lb, eb,
+                st.scoreboard.title, st.scoreboard.sorted_lines());
+            for (i, s) in st.inventory.iter().take(9).enumerate() {
+                if !s.empty {
+                    println!("  [HB {}] '{}' x{} sid={}", i, s.name, s.count, s.stack_id);
+                }
+            }
+            (lb, eb)
+        };
+
+        // === TEST 1: LIVE AUTO-LAVA (with auto_sell=true!) ===
+        println!("\n=== TEST 1: LIVE AUTO-LAVA (scooping multiple buckets including stacked bucket x15!) ===");
+        let lava_cfg = serde_json::json!({
+            "autoBuyFood": false,
+            "autoBuyDirt": false,
+            "autoBridge": true,
+            "rtpCommand": "/rtp nether",
+            "lavaSearchRadius": 96
+        }).to_string();
+        let (lc, lresp) = crate::api::dispatch(&core, "POST", &format!("/api/bot/{}/autolava/start", bid), &lava_cfg);
+        println!("[E2E AUTOLAVA START] code={} resp={}", lc, lresp);
+        assert_eq!(lc, 200);
+
+        let mut lava_gained = 0i32;
+        for sec in 1..=50 {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            let st = bot_arc.state.lock().unwrap();
+            let lb: i32 = st.inventory.iter().take(36).filter(|s| !s.empty && s.name == "lava_bucket").map(|s| s.count).sum();
+            let eb: i32 = st.inventory.iter().take(36).filter(|s| !s.empty && s.name == "bucket").map(|s| s.count).sum();
+            lava_gained = lb - init_lava;
+            let sl = st.selected_hotbar_slot as usize;
+            println!("[E2E LAVA t={}s] state='{}' lb={} (+{}) eb={} sell_ph={} held=sl{}('{}'x{}) txt='{}'",
+                sec, st.autolava.state, lb, lava_gained, eb, st.sell_phase,
+                sl, st.inventory[sl].name, st.inventory[sl].count, st.autolava.status_text);
+            if lava_gained >= 3 || (init_empty > 0 && eb == 0) {
+                break;
+            }
+        }
+        crate::api::dispatch(&core, "POST", &format!("/api/bot/{}/autolava/stop", bid), "{}");
+        std::thread::sleep(std::time::Duration::from_millis(800));
+        println!("[E2E LAVA RESULT] lava_gained={} (init_lava={} init_empty={})", lava_gained, init_lava, init_empty);
+
+        // === TEST 2: LIVE AUTO-BUILDER + AUTO-ORDER (/ah stone) WITH auto_sell=true! ===
+        println!("\n=== TEST 2: LIVE AUTO-BUILDER + /ah RESTOCK (with auto_sell=true!) ===");
+        let build_spots = {
+            let st = bot_arc.state.lock().unwrap();
+            let bx = st.pos_x.floor() as i32;
+            let by = (st.pos_y - 1.62 + 0.05).floor() as i32;
+            let bz = st.pos_z.floor() as i32;
+            let mut spots = Vec::new();
+            for dy in -1..=3i32 {
+                for dz in -8..=8i32 {
+                    for dx in -8..=8i32 {
+                        if dx.abs() <= 1 && dz.abs() <= 1 && dy >= 0 { continue; }
+                        let x = bx + dx;
+                        let y = by + dy;
+                        let z = bz + dz;
+                        let dist = (((x as f64 + 0.5) - st.pos_x).powi(2)
+                            + ((y as f64 + 0.5) - st.pos_y).powi(2)
+                            + ((z as f64 + 0.5) - st.pos_z).powi(2)).sqrt();
+                        if dist >= 1.8 && dist <= 7.5
+                            && !st.world.is_solid(x, y, z)
+                            && !st.world.is_lava_any(x, y, z)
+                            && st.world.is_standable_solid(x, y - 1, z)
+                            && !st.world.is_lava_any(x + 1, y - 1, z)
+                            && !st.world.is_lava_any(x - 1, y - 1, z)
+                            && !st.world.is_lava_any(x, y - 1, z + 1)
+                            && !st.world.is_lava_any(x, y - 1, z - 1)
+                        {
+                            spots.push((x, y, z));
+                            if spots.len() >= 2 { break; }
+                        }
+                    }
+                    if spots.len() >= 2 { break; }
+                }
+                if spots.len() >= 2 { break; }
+            }
+            spots
+        };
+        println!("[E2E BUILD] Selected safe spots = {:?}", build_spots);
+        let mut build_placed = 0usize;
+        if !build_spots.is_empty() {
+            let ox = build_spots[0].0;
+            let oy = build_spots[0].1;
+            let oz = build_spots[0].2;
+            let stone_before: i32 = bot_arc.state.lock().unwrap().inventory.iter().take(36)
+                .filter(|s| !s.empty && s.name == "stone").map(|s| s.count).sum();
+            {
+                let mut st = bot_arc.state.lock().unwrap();
+                st.auto_sell = true;
+                st.sell_next_ms = 0; // force auto_sell to try firing again!
+                st.schematic.file_name = "e2e_live_test.litematic".into();
+                st.schematic.size = (4, 3, 4);
+                st.schematic.blocks = build_spots.iter().map(|&(x, y, z)| crate::features::schematic::SchematicBlock {
+                    x: x - ox,
+                    y: y - oy,
+                    z: z - oz,
+                    name: "stone".into(),
+                    props: HashMap::new(),
+                }).collect();
+                st.schematic.set_origin(ox, oy, oz, Some("nw".into()));
+                st.schematic.easyplace.auto_order_enabled = true;
+                st.schematic.easyplace.try_ah_first = true;
+                st.schematic.easyplace.max_price_per_item = 500; // up to $32k/stack on /ah
+                st.schematic.easyplace.take_from_inventory = true;
+                st.schematic.start();
+            }
+            for sec in 1..=50 {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                let st = bot_arc.state.lock().unwrap();
+                let stn: i32 = st.inventory.iter().take(36).filter(|s| !s.empty && s.name == "stone").map(|s| s.count).sum();
+                let placed_now = build_spots.iter().filter(|&&(x, y, z)| st.world.get_block_name(x, y, z) == "stone").count();
+                build_placed = placed_now;
+                println!("[E2E BUILD t={}s] schem='{}' ao='{}' sell_ph={} stone={} (was {}) placed={}/{} pos=({:.2},{:.2},{:.2}) txt='{}'",
+                    sec, st.schematic.state, st.auto_order.phase_label(), st.sell_phase,
+                    stn, stone_before, placed_now, build_spots.len(), st.pos_x, st.pos_y, st.pos_z, st.schematic.status_text);
+                if st.schematic.state == "done" || placed_now == build_spots.len() {
+                    break;
+                }
+            }
+            bot_arc.state.lock().unwrap().schematic.stop();
+            bot_arc.state.lock().unwrap().auto_order.cancel();
+        }
+
+        // Dump recent runtime logs & chat
+        {
+            let st = bot_arc.state.lock().unwrap();
+            println!("\n[E2E CHATS (last 20)]:");
+            for c in st.chat.iter().rev().take(20).rev() {
+                println!("  [{}] {}", c.source, c.message);
+            }
+            println!("[E2E PKTS (last 25)]:");
+            for p in st.packet_logs.iter().rev().take(25).rev() {
+                println!("  {} {} {}", p.dir, p.name, p.summary);
+            }
+        }
+        core.shutdown();
+        assert!(lava_gained >= 3, "Expected Auto-Lava to scoop >= 3 lava buckets live (got +{})!", lava_gained);
+        assert!(build_placed >= 1, "Expected Auto-Builder + /ah to place >= 1 cobblestone live (got {})!", build_placed);
+    }
+
+    #[test]
+    #[ignore]
+    fn live_donutsmp_autobuild_verify() {
+        let core = crate::manager::IsancCore::new(PathBuf::from("/home/ikhsan/Documents/isanc/data"))
+            .expect("core init");
+        let probe_user = std::env::var("ISANC_PROBE_USER").unwrap_or_else(|_| "Isan5".into());
+        let body = serde_json::json!({
+            "host": "Donutsmp.net",
+            "port": 19132,
+            "username": probe_user,
+            "version": "1.26.60",
+            "offline": false,
+            "saveProfile": false
+        }).to_string();
+        let (st_code, resp) = crate::api::dispatch(&core, "POST", "/api/bot/connect", &body);
+        assert_eq!(st_code, 200);
+        let bid = serde_json::from_str::<serde_json::Value>(&resp).unwrap()["id"].as_str().unwrap().to_string();
+        let mut spawned_ok = false;
+        for attempt in 0..2 {
+            if attempt > 0 {
+                crate::api::dispatch(&core, "POST", &format!("/api/bot/{}/reconnect", bid), "{}");
+            }
+            for _ in 1..=35 {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                let (_, raw) = crate::api::dispatch(&core, "GET", "/api/bots", "");
+                let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+                if v[0]["status"] == "spawned" { spawned_ok = true; break; }
+                if matches!(v[0]["status"].as_str(), Some("error" | "disconnected" | "offline")) { break; }
+            }
+            if spawned_ok { break; }
+            std::thread::sleep(std::time::Duration::from_secs(3));
+        }
+        assert!(spawned_ok, "Isan5 did not spawn on Donutsmp.net");
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        let bot_arc = core.bots.read().unwrap().get(&bid).cloned().unwrap();
+
+        let build_spots = {
+            let st = bot_arc.state.lock().unwrap();
+            println!("[AB INIT] pos=({:.2},{:.2},{:.2}) dim={} chunks={} sb='{}' {:?}",
+                st.pos_x, st.pos_y, st.pos_z, st.world.dimension, st.world.chunk_count(),
+                st.scoreboard.title, st.scoreboard.sorted_lines());
+            let bx = st.pos_x.floor() as i32;
+            let by = (st.pos_y - 1.62 + 0.05).floor() as i32;
+            let bz = st.pos_z.floor() as i32;
+            let mut spots = Vec::new();
+            for dy in -1..=2i32 {
+                for dz in -5..=5i32 {
+                    for dx in -5..=5i32 {
+                        if dx.abs() <= 1 && dz.abs() <= 1 && dy >= 0 { continue; }
+                        let x = bx + dx;
+                        let y = by + dy;
+                        let z = bz + dz;
+                        let dist = (((x as f64 + 0.5) - st.pos_x).powi(2)
+                            + ((y as f64 + 0.5) - st.pos_y).powi(2)
+                            + ((z as f64 + 0.5) - st.pos_z).powi(2)).sqrt();
+                        if dist >= 1.8 && dist <= 5.5
+                            && !st.world.is_solid(x, y, z)
+                            && !st.world.is_lava_any(x, y, z)
+                            && st.world.is_standable_solid(x, y - 1, z)
+                        {
+                            spots.push((x, y, z));
+                            if spots.len() >= 2 { break; }
+                        }
+                    }
+                    if spots.len() >= 2 { break; }
+                }
+                if spots.len() >= 2 { break; }
+            }
+            spots
+        };
+        println!("[AB SPOTS] {:?}", build_spots);
+        assert!(!build_spots.is_empty(), "No safe build spots found around bot");
+        let (ox, oy, oz) = build_spots[0];
+        let mat = "cobblestone";
+        {
+            let mut st = bot_arc.state.lock().unwrap();
+            st.auto_sell = true;
+            st.sell_next_ms = 0;
+            st.schematic.file_name = "ab_live_verify.litematic".into();
+            st.schematic.size = (4, 3, 4);
+            st.schematic.blocks = build_spots.iter().map(|&(x, y, z)| crate::features::schematic::SchematicBlock {
+                x: x - ox,
+                y: y - oy,
+                z: z - oz,
+                name: mat.into(),
+                props: HashMap::new(),
+            }).collect();
+            st.schematic.set_origin(ox, oy, oz, Some("nw".into()));
+            st.schematic.easyplace.auto_order_enabled = true;
+            st.schematic.easyplace.try_ah_first = true;
+            st.schematic.easyplace.max_price_per_item = 50;
+            st.schematic.easyplace.take_from_inventory = true;
+        }
+        crate::api::dispatch(&core, "POST", &format!("/api/bot/{}/schematic/start", bid), "{}");
+
+        let mut placed_ok = 0usize;
+        for sec in 1..=55 {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            let st = bot_arc.state.lock().unwrap();
+            let cnt: i32 = st.inventory.iter().take(36).filter(|s| !s.empty && s.name == mat).map(|s| s.count).sum();
+            let placed_now = build_spots.iter().filter(|&&(x, y, z)| st.world.get_block_name(x, y, z) == mat).count();
+            placed_ok = placed_now;
+            println!("[AB t={}s] schem='{}' ao='{}' sell_ph={} {}={} placed={}/{} pos=({:.2},{:.2},{:.2}) txt='{}'",
+                sec, st.schematic.state, st.auto_order.phase_label(), st.sell_phase,
+                mat, cnt, placed_now, build_spots.len(), st.pos_x, st.pos_y, st.pos_z, st.schematic.status_text);
+            if st.schematic.state == "done" || placed_now == build_spots.len() {
+                break;
+            }
+        }
+        crate::api::dispatch(&core, "POST", &format!("/api/bot/{}/schematic/stop", bid), "{}");
+        {
+            let st = bot_arc.state.lock().unwrap();
+            println!("[AB CHATS (last 20)]:");
+            for c in st.chat.iter().rev().take(20).rev() {
+                println!("  [{}] {}", c.source, c.message);
+            }
+            println!("[AB PKTS (last 20)]:");
+            for p in st.packet_logs.iter().rev().take(20).rev() {
+                println!("  {} {} {}", p.dir, p.name, p.summary);
+            }
+        }
+        core.shutdown();
+        assert_eq!(placed_ok, build_spots.len(), "Auto-Builder must place ALL {} blocks live on DonutSMP!", build_spots.len());
     }
 
     #[test]

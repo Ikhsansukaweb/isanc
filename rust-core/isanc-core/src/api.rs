@@ -1031,12 +1031,23 @@ pub fn dispatch(core: &IsancCore, method: &str, raw_path: &str, body_str: &str) 
                     } else {
                         core.team.leave("autolava", bot_id);
                     }
+                    st.goto_target = None;
+                    st.goto_goal = None;
+                    st.path.clear();
+                    st.goto_stuck_ticks = 0;
+                    st.goto_no_progress_ticks = 0;
                     st.autolava.start(cfg);
                 }
                 "autolava/stop" => {
                     core.team.leave("autolava", bot_id);
                     let mut st = bot.state.lock().unwrap();
                     st.autolava.stop();
+                    st.goto_target = None;
+                    st.goto_goal = None;
+                    st.path.clear();
+                    st.goto_stuck_ticks = 0;
+                    st.goto_no_progress_ticks = 0;
+                    st.pending_scoop = None;
                     if matches!(
                         st.auto_order.owner,
                         crate::features::OrderOwner::AutoLavaBucket
@@ -1085,12 +1096,20 @@ pub fn dispatch(core: &IsancCore, method: &str, raw_path: &str, body_str: &str) 
                     } else {
                         core.team.leave("autobuild", bot_id);
                     }
+                    st.goto_target = None;
+                    st.goto_goal = None;
+                    st.path.clear();
+                    st.goto_stuck_ticks = 0;
+                    st.goto_no_progress_ticks = 0;
                     st.autobuild_order_retry_ms = 0;
                     st.schematic.start();
                 }
                 "schematic/pause" => {
                     let mut st = bot.state.lock().unwrap();
                     st.schematic.pause();
+                    st.goto_target = None;
+                    st.goto_goal = None;
+                    st.path.clear();
                     if st.auto_order.owner == crate::features::OrderOwner::AutoBuilder {
                         st.auto_order.cancel();
                     }
@@ -1099,6 +1118,10 @@ pub fn dispatch(core: &IsancCore, method: &str, raw_path: &str, body_str: &str) 
                     core.team.leave("autobuild", bot_id);
                     let mut st = bot.state.lock().unwrap();
                     st.schematic.stop();
+                    st.goto_target = None;
+                    st.goto_goal = None;
+                    st.path.clear();
+                    st.pending_place = None;
                     if st.auto_order.owner == crate::features::OrderOwner::AutoBuilder {
                         st.auto_order.cancel();
                     }

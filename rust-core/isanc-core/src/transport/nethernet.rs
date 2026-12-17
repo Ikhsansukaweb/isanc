@@ -318,6 +318,8 @@ impl NetherNetTransport {
         }
 
         let mut se = SettingEngine::default();
+        // Disable mDNS so webrtc-rs does not bind/leak 224.0.0.251:5353 UDP sockets per session
+        se.set_ice_multicast_dns_mode(webrtc::ice::mdns::MulticastDnsMode::Disabled);
         se.set_srtp_protection_profiles(vec![
             SrtpProtectionProfile::Srtp_Aead_Aes_128_Gcm,
             SrtpProtectionProfile::Srtp_Aes128_Cm_Hmac_Sha1_80,
@@ -328,6 +330,23 @@ impl NetherNetTransport {
             ..Default::default()
         };
         let pc = Arc::new(api.new_peer_connection(config).await?);
+
+        match Self::connect_with_pc(Arc::clone(&pc), base_url, info, &network_id, identity).await {
+            Ok(t) => Ok(t),
+            Err(e) => {
+                let _ = pc.close().await;
+                Err(e)
+            }
+        }
+    }
+
+    async fn connect_with_pc(
+        pc: Arc<RTCPeerConnection>,
+        base_url: &str,
+        info: &NetherNetJoinInfo,
+        network_id: &str,
+        identity: Option<&NetherNetIdentity<'_>>,
+    ) -> Result<Self> {
 
         // Create Bedrock NetherNet DataChannels: ReliableDataChannel & UnreliableDataChannel
         let rel_init = RTCDataChannelInit {

@@ -158,7 +158,9 @@ pub struct AutoLavaEngine {
     pub current_target_since_ms: i64,
     pub unreachable_skips: u32,
     pub last_action_ms: i64,
+    pub last_wide_scan_ms: i64,
     pub last_rtp_ms: i64,
+    pub last_rtp_origin: Option<(f64, f64)>,
     pub last_sell_trigger_ms: i64,
     pub order_retry_after_ms: i64,
     pub dirt_retry_after_ms: i64,
@@ -188,7 +190,9 @@ impl AutoLavaEngine {
             current_target_since_ms: 0,
             unreachable_skips: 0,
             last_action_ms: 0,
+            last_wide_scan_ms: 0,
             last_rtp_ms: 0,
+            last_rtp_origin: None,
             last_sell_trigger_ms: 0,
             order_retry_after_ms: 0,
             dirt_retry_after_ms: 0,
@@ -210,6 +214,7 @@ impl AutoLavaEngine {
         self.current_target = None;
         self.current_target_since_ms = 0;
         self.unreachable_skips = 0;
+        self.last_wide_scan_ms = 0;
         self.last_sell_trigger_ms = 0;
         self.order_retry_after_ms = 0;
         self.dirt_retry_after_ms = 0;
@@ -332,9 +337,9 @@ impl AutoLavaEngine {
             if world.is_solid(px, py, pz) {
                 return false;
             }
-            // Reject rays grazing within 0.06m above a solid ledge (prevents Paper/Java outline clip)
-            if t > 0.15 {
-                let py_lo = (ry - 0.06).floor() as i32;
+            // Reject rays grazing within 0.16m above a solid shore ledge (prevents Java/Paper outline clip!)
+            if t > 0.12 {
+                let py_lo = (ry - 0.16).floor() as i32;
                 if (px, py_lo, pz) != target && world.is_solid(px, py_lo, pz) {
                     return false;
                 }
@@ -362,10 +367,65 @@ impl AutoLavaEngine {
             && Self::has_clear_fluid_los_single(world, x0, y0, z0, tx, ly as f64 + 0.65, tz, (lx, ly, lz))
     }
 
-    /// Strict lava source finder — ONLY returns surface blocks where `is_lava_source(x,y,z)` is true
-    /// (liquid_depth == 0, air above, NOT submerged under lava!), and Pass 1 strictly verifies
-    /// clear fluid line-of-sight so Java/Geyser `BucketItem.use()` never hits the floor ledge!
-    pub fn find_nearest_lava_source(
+    /// Pass 1 (ultra-fast): Reachable nearby surface lava source within 4.3m with CLEAR fluid LOS.
+    pub fn find_immediate_lava_source(
+        &self,
+        world: &WorldTracker,
+        bot_x: f64,
+        bot_y: f64,
+        bot_z: f64,
+        bot_id: &str,
+        team: Option<&TeamCoordinator>,
+    ) -> Option<(i32, i32, i32)> {
+        let feet_y = bot_y - 1.62;
+        let bx = bot_x.floor() as i32;
+        let by = feet_y.floor() as i32;
+        let bz = bot_z.floor() as i32;
+
+        let mut best_near: Option<((i32, i32, i32), f64)> = None;
+        for dy in -3..=2 {
+            for dz in -4..=4 {
+                for dx in -4..=4 {
+                    let x = bx + dx;
+                    let y = by + dy;
+                    let z = bz + dz;
+                    if self.skipped_sources.contains(&(x, y, z)) {
+                        continue;
+                    }
+                    if self.config.team_mode {
+                        if let Some(tc) = team {
+                            if tc.is_claimed_by_other("autolava", bot_id, (x, y, z)) {
+                                continue;
+                            }
+                        }
+                    }
+                    if !world.is_lava_source(x, y, z) {
+                        continue;
+                    }
+                    if dx == 0 && dz == 0 && dy <= 0 {
+                        continue;
+                    }
+                    if world.is_solid(x, y + 1, z) || world.is_lava_any(x, y + 1, z) {
+                        continue;
+                    }
+                    let tx = x as f64 + 0.5;
+                    let ty = y as f64 + 0.82;
+                    let tz = z as f64 + 0.5;
+                    let d2 = (tx - bot_x).powi(2) + (ty - bot_y).powi(2) + (tz - bot_z).powi(2);
+                    if d2 <= 18.49 // <= 4.30m (Java BucketItem.use() fluid raycast range is 4.5m!)
+                        && Self::has_clear_fluid_los(world, bot_x, bot_y, bot_z, x, y, z)
+                        && best_near.map(|(_, bd)| d2 < bd).unwrap_or(true)
+                    {
+                        best_near = Some(((x, y, z), d2));
+                    }
+                }
+            }
+        }
+        best_near.map(|(pos, _)| pos)
+    }
+
+    /// Pass 2 (wide shore scan): Finds the nearest reachable shore-backed lava source in loaded chunks.
+    pub fn find_wide_lava_source(
         &self,
         world: &WorldTracker,
         bot_x: f64,
@@ -387,57 +447,12 @@ impl AutoLavaEngine {
             (0.0, 0.0)
         };
 
-        // Pass 1: Reachable nearby surface lava source with CLEAR fluid LOS (instant scoop!)
-        let mut best_near: Option<((i32, i32, i32), f64)> = None;
-        for dy in -3..=2 {
-            for dz in -4..=4 {
-                for dx in -4..=4 {
-                    let x = bx + dx;
-                    let y = by + dy;
-                    let z = bz + dz;
-                    if self.skipped_sources.contains(&(x, y, z)) {
-                        continue;
-                    }
-                    if self.config.team_mode {
-                        if let Some(tc) = team {
-                            if tc.is_claimed_by_other("autolava", bot_id, (x, y, z)) {
-                                continue;
-                            }
-                        }
-                    }
-                    if !world.is_lava_source(x, y, z) {
-                        continue;
-                    }
-                    // Must be open surface lava (never submerged under lava or capped by solid block!)
-                    if dx == 0 && dz == 0 && dy <= 0 {
-                        continue;
-                    }
-                    if world.is_solid(x, y + 1, z) || world.is_lava_any(x, y + 1, z) {
-                        continue;
-                    }
-                    let tx = x as f64 + 0.5;
-                    let ty = y as f64 + 0.82;
-                    let tz = z as f64 + 0.5;
-                    let d2 = (tx - bot_x).powi(2) + (ty - bot_y).powi(2) + (tz - bot_z).powi(2);
-                    if d2 <= 18.49 // <= 4.30m (Java BucketItem.use() fluid raycast range is 4.5m!)
-                        && Self::has_clear_fluid_los(world, bot_x, bot_y, bot_z, x, y, z)
-                        && best_near.map(|(_, bd)| d2 < bd).unwrap_or(true)
-                    {
-                        best_near = Some(((x, y, z), d2));
-                    }
-                }
-            }
-        }
-        if let Some((pos, _)) = best_near {
-            return Some(pos);
-        }
-
         // Pass 2: Wide lava SHORE scan across loaded chunks (NEVER pick deep-ocean tiles with no shore!)
         // Collect top shore-backed candidates and verify real 3D A* reachability so a bot spawned on a high
         // Nether cliff (e.g. y=52 above y=31 lava sea) immediately /rtp's instead of skipping 10,000 unreachable tiles!
         let mut candidates: Vec<((i32, i32, i32), (i32, i32, i32), f64)> = Vec::new();
         let min_y = (by - 20).max(4);
-        let max_y = (by + 10).min(115);
+        let max_y = (by + 8).min(115);
         let scan_r = radius.min(48);
         let mut dz = -scan_r;
         while dz <= scan_r {
@@ -488,7 +503,8 @@ impl AutoLavaEngine {
             dz += 2;
         }
         candidates.sort_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal));
-        for &(lpos, shore, _) in candidates.iter().take(10) {
+        let bot_feet_y = bot_y - 1.62;
+        for &(lpos, shore, _) in candidates.iter().take(4) {
             let route = crate::features::pathfinder::find_path_3d_ex(
                 world,
                 bot_x,
@@ -497,14 +513,41 @@ impl AutoLavaEngine {
                 shore.0 as f64 + 0.5,
                 shore.1 as f64,
                 shore.2 as f64 + 0.5,
-                2500,
+                1800,
                 true,
             );
-            if !route.is_empty() {
-                return Some(lpos);
+            // Accept COMPLETE routes to shore, OR partial routes that make real progress
+            // (closer by >= 5m and within 6 blocks vertically — still rejects sheer 20-block cliffs!).
+            if let Some(&(end_x, end_y, end_z)) = route.last() {
+                let sx = shore.0 as f64 + 0.5;
+                let sy = shore.1 as f64;
+                let sz = shore.2 as f64 + 0.5;
+                let start_hd = ((bot_x - sx).powi(2) + (bot_z - sz).powi(2)).sqrt();
+                let end_hd = ((end_x - sx).powi(2) + (end_z - sz).powi(2)).sqrt();
+                let end_dy = (end_y - sy).abs();
+                let complete = end_hd <= 2.5 && end_dy <= 1.5;
+                let strong_progress = (start_hd - end_hd) >= 5.0
+                    && end_dy <= 6.0
+                    && (end_y - bot_feet_y).abs() <= 10.0;
+                if complete || strong_progress {
+                    return Some(lpos);
+                }
             }
         }
         None
+    }
+
+    pub fn find_nearest_lava_source(
+        &self,
+        world: &WorldTracker,
+        bot_x: f64,
+        bot_y: f64,
+        bot_z: f64,
+        bot_id: &str,
+        team: Option<&TeamCoordinator>,
+    ) -> Option<(i32, i32, i32)> {
+        self.find_immediate_lava_source(world, bot_x, bot_y, bot_z, bot_id, team)
+            .or_else(|| self.find_wide_lava_source(world, bot_x, bot_y, bot_z, bot_id, team))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -597,7 +640,7 @@ impl AutoLavaEngine {
         // go straight to Nether FIRST instead of wasting time on tiny Overworld lava puddles!
         let wants_nether = self.config.rtp_command.to_ascii_lowercase().contains("nether");
         if wants_nether && world.dimension != 1 {
-            if now_ms - self.last_rtp_ms >= 8000 {
+            if now_ms - self.last_rtp_ms >= 18_000 {
                 self.last_rtp_ms = now_ms;
                 self.stats.rtp_count += 1;
                 self.skipped_sources.clear();
@@ -607,12 +650,36 @@ impl AutoLavaEngine {
                 return AutoLavaStep::SendCommand(rtp);
             }
             self.state = "rtp_nether".into();
-            self.status_text = "Waiting for /rtp nether cooldown...".into();
+            self.status_text = "Waiting for /rtp nether warmup/cooldown...".into();
             return AutoLavaStep::Idle;
         }
 
-        // Keep a sticky target while walking toward a lava shore (up to 12s) so A* doesn't
-        // zig-zag between two adjacent lava sea blocks every 2 seconds!
+        // Detect actual teleport completion (position jumped >16m) and only THEN reset skipped_sources!
+        if let Some((ox, oz)) = self.last_rtp_origin {
+            if ((bot_x - ox).powi(2) + (bot_z - oz).powi(2)).sqrt() > 16.0 {
+                self.last_rtp_origin = None;
+                self.skipped_sources.clear();
+                self.current_target = None;
+                self.unreachable_skips = 0;
+                self.last_wide_scan_ms = 0;
+            }
+        }
+
+        // Wait for chunks to finish loading after /rtp or spawn before deciding no lava is reachable
+        if world.chunk_count() < 16 {
+            self.status_text = format!("Loading Nether chunks ({}/16)...", world.chunk_count());
+            return AutoLavaStep::Idle;
+        }
+        if now_ms - self.last_rtp_ms < 5_500 {
+            self.status_text = "Waiting for /rtp teleport to settle...".into();
+            return AutoLavaStep::Idle;
+        }
+
+        // 1) Pass 1 (always runs, <0.05ms): immediately scoop any reachable lava right in front of the bot!
+        // 2) Keep a sticky target while walking toward a lava shore (up to 12s) so A* doesn't zig-zag!
+        // 3) Pass 2 (wide shore + A* scan): rate-limited to max once per 2.5s; NEVER fall through to /rtp
+        //    when throttled (wait for the real Pass-2 scan first!).
+        let immediate_lava = self.find_immediate_lava_source(world, bot_x, bot_y, bot_z, bot_id, team);
         let sticky_ok = self.current_target.filter(|&(lx, ly, lz)| {
             now_ms - self.current_target_since_ms < 12_000
                 && !self.skipped_sources.contains(&(lx, ly, lz))
@@ -620,12 +687,20 @@ impl AutoLavaEngine {
                 && !world.is_solid(lx, ly + 1, lz)
                 && !world.is_lava_any(lx, ly + 1, lz)
         });
-        let found_lava = sticky_ok.or_else(|| {
-            let next = self.find_nearest_lava_source(world, bot_x, bot_y, bot_z, bot_id, team);
+        let found_lava = if let Some(pos) = immediate_lava.or(sticky_ok) {
+            Some(pos)
+        } else if self.unreachable_skips >= 8 {
+            None
+        } else if now_ms - self.last_wide_scan_ms < 2_500 {
+            // Wide scan on cooldown — stay idle until cooldown expires (do NOT prematurely /rtp!).
+            return AutoLavaStep::Idle;
+        } else {
+            self.last_wide_scan_ms = now_ms;
+            let next = self.find_wide_lava_source(world, bot_x, bot_y, bot_z, bot_id, team);
             self.current_target = next;
             self.current_target_since_ms = now_ms;
             next
-        });
+        };
 
         // We have empty buckets -> find lava source (NEVER flowing lava!)
         if self.unreachable_skips < 8 {
@@ -637,6 +712,8 @@ impl AutoLavaEngine {
                 if d <= 4.25 && Self::has_clear_fluid_los(world, bot_x, bot_y, bot_z, lx, ly, lz) {
                     self.current_target = None;
                     self.unreachable_skips = 0;
+                    // Pause ~610ms after firing a scoop so Paper/Geyser inventory + block updates settle cleanly
+                    self.last_action_ms = now_ms + 350;
                     if self.config.team_mode {
                         if let Some(tc) = team {
                             tc.claim_block("autolava", bot_id, (lx, ly, lz), 4000);
@@ -686,11 +763,12 @@ impl AutoLavaEngine {
             }
         }
 
-        // No reachable lava shore found -> RTP command (cooldown 8s)
-        if now_ms - self.last_rtp_ms >= 8000 {
+        // No reachable lava shore found -> RTP command (cooldown 18s so DonutSMP warmup/cooldown never cancels!)
+        let since_rtp = now_ms - self.last_rtp_ms;
+        if since_rtp >= 18_000 {
             self.last_rtp_ms = now_ms;
+            self.last_rtp_origin = Some((bot_x, bot_z));
             self.stats.rtp_count += 1;
-            self.skipped_sources.clear();
             self.current_target = None;
             self.unreachable_skips = 0;
             self.state = "rtp_nether".into();
@@ -703,6 +781,9 @@ impl AutoLavaEngine {
             return AutoLavaStep::SendCommand(rtp);
         }
 
+        let rem_s = ((18_000 - since_rtp) / 1000).max(1);
+        self.state = "find_lava_sea".into();
+        self.status_text = format!("No reachable lava here — next /rtp in {}s...", rem_s);
         AutoLavaStep::Idle
     }
 

@@ -318,8 +318,9 @@ impl AutoOrderEngine {
 
     pub fn on_chat(&mut self, plain: &str, now_ms: i64) {
         let low = plain.to_ascii_lowercase();
-        if low.contains("delivered you") {
-            let num: i32 = plain
+        if let Some(pos) = low.find("delivered you") {
+            let after = &plain[(pos + "delivered you".len()).min(plain.len())..];
+            let num: i32 = after
                 .split_whitespace()
                 .find_map(|w| w.trim_matches(|c: char| !c.is_ascii_digit()).parse::<i32>().ok())
                 .unwrap_or(1);
@@ -330,6 +331,17 @@ impl AutoOrderEngine {
                     "Order filled {}/{} — preparing collect...",
                     self.delivered_count,
                     self.ordered_amount.max(self.delivered_count)
+                );
+            }
+        }
+        if low.contains("order is complete") {
+            let target = self.ordered_amount.max(self.cur_order_amount).max(1);
+            self.delivered_count = self.delivered_count.max(target);
+            self.last_delivery_chat_ms = now_ms;
+            if self.phase == OrderPhase::OrderWaitingDelivery {
+                self.status_text = format!(
+                    "Order complete ({}/{}) — collecting now!",
+                    self.delivered_count, target
                 );
             }
         }
@@ -381,7 +393,9 @@ impl AutoOrderEngine {
             return AutoOrderAction::Idle;
         }
 
-        let cont_ready = container_open && container_synced && !container_slots.is_empty();
+        let cont_ready = container_open
+            && container_synced
+            && container_slots.iter().any(|s| !s.empty);
         let fp = container_fingerprint(container_slots);
         let elapsed = now_ms.saturating_sub(self.phase_since_ms);
 
@@ -446,12 +460,18 @@ impl AutoOrderEngine {
                 if !cont_ready {
                     return AutoOrderAction::Idle;
                 }
-                if self.sort_clicks < 4 {
+                // Wait for container content to refresh after clicking the Filter button before re-checking!
+                if !self.prev_fp.is_empty() && fp == self.prev_fp && elapsed < 1800 {
+                    return AutoOrderAction::Idle;
+                }
+                self.prev_fp.clear();
+                if self.sort_clicks < 5 {
                     if let Some(sort_slot) = find_ah_sort_button(container_slots) {
                         if !is_lowest_price_active(&sort_slot.lore) {
                             self.prev_fp = fp;
                             self.sort_clicks += 1;
-                            self.next_act_ms = now_ms + 520;
+                            self.phase_since_ms = now_ms;
+                            self.next_act_ms = now_ms + 320;
                             return AutoOrderAction::ClickGuiButton(sort_slot.slot as u8);
                         }
                     }
@@ -488,7 +508,8 @@ impl AutoOrderEngine {
                 if matches.is_empty() {
                     matches = find_cheapest_ah_listings(container_slots, &cfg.item_id, cfg.max_ah_listing_price, 1);
                 }
-                if let Some(best) = matches.first() {
+                let pick_idx = (self.ah_round as usize).min(matches.len().saturating_sub(1));
+                if let Some(best) = matches.get(pick_idx) {
                     self.prev_fp = fp;
                     self.spent_est = best.price;
                     self.pending_log = Some(format!(
@@ -533,9 +554,10 @@ impl AutoOrderEngine {
                     self.finish_now(true, format!("Bought +{} {} from /ah (${})", gained, cfg.item_id, self.spent_est), now_ms);
                     return AutoOrderAction::Idle;
                 }
-                if self.chat_already_bought && self.ah_round == 0 {
+                if self.chat_already_bought && self.ah_round < 2 {
+                    self.chat_already_bought = false;
                     self.ah_round += 1;
-                    self.set_phase(OrderPhase::PreClose, now_ms, 250, "Listing already bought — retrying /ah...".to_string());
+                    self.set_phase(OrderPhase::PreClose, now_ms, 250, "Listing already bought — trying next /ah listing...".to_string());
                     return AutoOrderAction::Idle;
                 }
                 if self.chat_no_money || elapsed > 3200 {
@@ -892,6 +914,8 @@ impl AutoOrderEngine {
                     } else if let Some(conf_btn) = find_order_confirm_button(container_slots) {
                         self.chat_order_confirmed = false;
                         self.chat_no_money = false;
+                        self.delivered_count = 0;
+                        self.last_delivery_chat_ms = 0;
                         self.set_phase(OrderPhase::OrderWaitConfirmResult, now_ms, 360, "Confirming adjusted order...".to_string());
                         return AutoOrderAction::ClickGuiButton(conf_btn as u8);
                     }
@@ -920,6 +944,8 @@ impl AutoOrderEngine {
                     if let Some(conf_btn) = find_order_confirm_button(container_slots) {
                         self.chat_order_confirmed = false;
                         self.chat_no_money = false;
+                        self.delivered_count = 0;
+                        self.last_delivery_chat_ms = 0;
                         self.set_phase(
                             OrderPhase::OrderWaitConfirmResult,
                             now_ms,
@@ -952,11 +978,13 @@ impl AutoOrderEngine {
                     return AutoOrderAction::Idle;
                 }
                 if self.chat_order_confirmed || !container_open || elapsed > 3_500 {
+                    // IMPORTANT: Preserve `delivered_count` & `last_delivery_chat_ms` here!
+                    // On DonutSMP, players often fill cheap orders within 100ms of clicking Confirm
+                    // (BEFORE OrderWaitConfirmResult's 360ms tick fires!). Wiping them here caused
+                    // AutoOrder to miss instant deliveries and stall for 30s!
                     self.ordered_amount = self.cur_order_amount;
-                    self.delivered_count = 0;
                     self.orders_placed += 1;
                     self.last_recheck_ms = now_ms;
-                    self.last_delivery_chat_ms = 0;
                     let est = ((self.cur_order_amount as f64) * (self.active_order_price as f64) * (1.0 + DONUT_ORDER_TAX_RATE)).ceil() as i64;
                     self.spent_est = est;
                     self.pending_log = Some(format!(
@@ -967,7 +995,7 @@ impl AutoOrderEngine {
                         OrderPhase::OrderWaitingDelivery,
                         now_ms,
                         500,
-                        format!("Waiting delivery: 0/{} {}...", self.ordered_amount, cfg.item_id),
+                        format!("Waiting delivery: {}/{} {}...", self.delivered_count, self.ordered_amount, cfg.item_id),
                     );
                     if container_open {
                         return AutoOrderAction::CloseContainer;
@@ -1181,7 +1209,10 @@ impl AutoOrderEngine {
                 if self.acquired_total > 0 || inv.target_count > 0 {
                     self.finish_now(true, format!("Collected {} {}", self.acquired_total, cfg.item_id), now_ms);
                 } else {
-                    // Storage empty -> go back to waiting delivery
+                    // Storage empty -> reset delivered counter so OrderWaitingDelivery actually waits for
+                    // new deliveries / periodic poll instead of spinning every 2s!
+                    self.delivered_count = 0;
+                    self.last_delivery_chat_ms = 0;
                     self.last_recheck_ms = now_ms;
                     self.set_phase(
                         OrderPhase::OrderWaitingDelivery,
@@ -1298,6 +1329,7 @@ pub fn parse_money_text(text: &str) -> Option<i64> {
                             'k' => val *= 1_000.0,
                             'm' => val *= 1_000_000.0,
                             'b' => val *= 1_000_000_000.0,
+                            't' => val *= 1_000_000_000_000.0,
                             _ => {}
                         }
                     }
@@ -1410,9 +1442,10 @@ pub fn item_matches_target(slot_name: &str, display_name: &str, target_item: &st
     if s_norm == t_norm {
         return true;
     }
-    // Check display name exact spaced match (avoid substring traps like `stone` matching `cobblestone`!)
+    // Check display name exact spaced match (NEVER loose ends_with — avoids `stone` matching `end stone` / `smooth stone`!)
     let tgt_spaced = tgt.replace('_', " ");
-    d_nm == tgt_spaced || d_nm.ends_with(&format!(" {}", tgt_spaced)) && !d_nm.contains("cobble")
+    let d_clean = d_nm.trim_start_matches(|c: char| c.is_ascii_digit() || c == 'x' || c == ' ');
+    d_nm == tgt_spaced || d_clean == tgt_spaced
 }
 
 #[derive(Debug, Clone)]
@@ -1619,8 +1652,22 @@ fn find_ah_sort_button(slots: &[GuiSlotView]) -> Option<&GuiSlotView> {
 fn is_lowest_price_active(lore: &[String]) -> bool {
     lore.iter().any(|l| {
         let low = strip_mc_colors(l).to_ascii_lowercase();
-        low.contains("lowest price")
-            && (l.contains("§a") || l.contains("§b") || l.contains("§e") || l.contains('▪') || l.contains('»') || l.contains('✔'))
+        if !low.contains("lowest price") {
+            return false;
+        }
+        // On DonutSMP, ALL filter options carry the `▪` bullet:
+        //   inactive = `§r§8▪ Lowest Price` (dark gray §8 or gray §7)
+        //   active   = `§r§f▪ Lowest Price` (bright white §f, green §a, aqua §b, yellow §e, or ✔/»)
+        let raw_low = l.to_ascii_lowercase();
+        let is_dim = raw_low.contains("§8") || raw_low.contains("§7");
+        !is_dim
+            && (raw_low.contains("§f")
+                || raw_low.contains("§a")
+                || raw_low.contains("§b")
+                || raw_low.contains("§e")
+                || raw_low.contains("§d")
+                || l.contains('»')
+                || l.contains('✔'))
     })
 }
 
@@ -1718,5 +1765,43 @@ mod tests {
         assert!(matches!(unsynced, AutoOrderAction::Idle), "must not click unsynced container");
         let synced = eng.tick(3150, true, true, &slots, false, false, &inv, true);
         assert!(matches!(synced, AutoOrderAction::ClickGuiButton(13)), "GUI buttons must use ClickGuiButton");
+    }
+
+    #[test]
+    fn donutsmp_filter_trillion_exact_item_and_delivery_parser() {
+        // 1) DonutSMP Filter #47 active white (§f) vs inactive gray (§8)
+        let inactive_lore = vec![
+            "§7Click to change".into(),
+            "".into(),
+            "§r§8▪ Lowest Price".into(),
+            "§r§f▪ Highest Price".into(),
+            "§r§8▪ Recently Listed".into(),
+        ];
+        let active_lore = vec![
+            "§7Click to change".into(),
+            "".into(),
+            "§r§f▪ Lowest Price".into(),
+            "§r§8▪ Highest Price".into(),
+            "§r§8▪ Recently Listed".into(),
+        ];
+        assert!(!is_lowest_price_active(&inactive_lore));
+        assert!(is_lowest_price_active(&active_lore));
+
+        // 2) Trillion prices on DonutSMP /ah ("$ 1T") must NOT parse as $1!
+        assert_eq!(parse_money_text("§r§2$§f 1T"), Some(1_000_000_000_000));
+        assert_eq!(parse_money_text("§r§2$§f 9.3K"), Some(9_300));
+
+        // 3) Exact item matcher rejects substring traps (stone != end_stone / smooth_stone / cobblestone)
+        assert!(item_matches_target("stone", "Stone", "stone"));
+        assert!(!item_matches_target("end_stone", "End Stone", "stone"));
+        assert!(!item_matches_target("smooth_stone", "Smooth Stone", "stone"));
+        assert!(!item_matches_target("cobblestone", "Cobblestone", "stone"));
+
+        // 4) Delivery chat parser ignores digits inside player usernames!
+        let mut eng = AutoOrderEngine::new();
+        eng.on_chat("silbro400 delivered you 5 Buckets", 1000);
+        assert_eq!(eng.delivered_count, 5);
+        eng.on_chat("DyThien1303 delivered you 2 Cobblestone", 2000);
+        assert_eq!(eng.delivered_count, 7);
     }
 }

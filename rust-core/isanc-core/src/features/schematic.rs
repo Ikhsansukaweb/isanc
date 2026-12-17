@@ -209,6 +209,7 @@ pub struct SchematicEngine {
     pending_verify: Option<PendingVerify>,
     last_action_ms: i64,
     last_claimed_pos: Option<(i32, i32, i32)>,
+    last_walk_target: Option<[i32; 3]>,
 }
 
 impl SchematicEngine {
@@ -220,6 +221,12 @@ impl SchematicEngine {
             easyplace: EasyPlaceConfig::default(),
             team_total: 1,
             ..Default::default()
+        }
+    }
+
+    pub fn mark_walk_unreachable(&mut self, now_ms: i64) {
+        if let Some(pos) = self.last_walk_target.take() {
+            self.skipped_until.insert(pos, now_ms + 6_000);
         }
     }
 
@@ -686,13 +693,15 @@ impl SchematicEngine {
         for best in candidates.iter().filter(|c| c.has_material && (c.is_wrong_block || has_solid_neighbor(world, c.world_pos))) {
             let [tx, ty, tz] = best.world_pos;
             let blk = &self.blocks[best.block_idx];
-            let stand = find_stand_for_block(self, world, tx, ty, tz, blk, bot_x, bot_z, org.y, max_reach);
+            let overlaps = overlaps_pos(bot_x, bot_y, bot_z, best.world_pos);
+            let stand = find_stand_for_block(self, world, tx, ty, tz, blk, bot_x, bot_y, bot_z, org.y, max_reach);
             let h_dist = ((stand.0 - bot_x).powi(2) + (stand.2 - bot_z).powi(2)).sqrt();
             let v_dist = ((stand.1 + 1.62) - bot_y).abs();
-            // If we are ALREADY standing at the best spot and Pass A couldn't place it, try lenient fallback once,
-            // otherwise temporarily skip this block so Auto-Builder never freezes forever on one tricky spot!
-            if h_dist < 0.85 && v_dist < 0.65 {
-                if !best.is_wrong_block && !overlaps_pos(bot_x, bot_y, bot_z, best.world_pos) {
+            // Only consider "already arrived" when genuinely centered on stand (<0.45m) AND not overlapping target!
+            // (Old 0.85m threshold trapped bots standing inside/touching the target block in an infinite skip loop!)
+            let at_stand = !overlaps && h_dist < 0.45 && v_dist < 0.55;
+            if at_stand {
+                if !best.is_wrong_block {
                     if let Some(solved) = solve_autorotate_verified_ex(self, world, best.world_pos, blk, bot_x, bot_y, bot_z, max_reach, false) {
                         self.last_action_ms = now_ms;
                         self.pending_verify = Some(PendingVerify {
@@ -708,10 +717,17 @@ impl SchematicEngine {
                         return AutoBuildAction::PlaceVerified(solved);
                     }
                 }
-                self.skipped_until.insert(best.world_pos, now_ms + 4500);
+                self.skipped_until.insert(best.world_pos, now_ms + 3000);
+                continue;
+            }
+            // Even when overlapping or slightly off stand, if we are already almost at `stand` (<0.25m) and still
+            // overlapping, skip briefly so we don't micro-stutter on an unreachable spot.
+            if overlaps && h_dist < 0.25 && v_dist < 0.55 {
+                self.skipped_until.insert(best.world_pos, now_ms + 3000);
                 continue;
             }
             self.last_action_ms = now_ms;
+            self.last_walk_target = Some(best.world_pos);
             self.status_text = format!(
                 "Moving to ({},{},{}) for '{}' [Y={}]",
                 tx, ty, tz, blk.name, ty
@@ -723,10 +739,11 @@ impl SchematicEngine {
         if let Some(best) = candidates.iter().find(|c| c.has_material) {
             let [tx, ty, tz] = best.world_pos;
             let blk = &self.blocks[best.block_idx];
-            let stand = find_stand_for_block(self, world, tx, ty, tz, blk, bot_x, bot_z, org.y, max_reach);
+            let stand = find_stand_for_block(self, world, tx, ty, tz, blk, bot_x, bot_y, bot_z, org.y, max_reach);
             let h_dist = ((stand.0 - bot_x).powi(2) + (stand.2 - bot_z).powi(2)).sqrt();
-            if h_dist >= 0.85 {
+            if h_dist >= 0.45 {
                 self.last_action_ms = now_ms;
+                self.last_walk_target = Some(best.world_pos);
                 self.status_text = format!("Approaching ({},{},{}) for '{}'", tx, ty, tz, blk.name);
                 return AutoBuildAction::WalkTo(stand.0, stand.1, stand.2);
             }
@@ -998,6 +1015,12 @@ pub fn solve_autorotate_verified_ex(
         let front_dot = n[0] * vx + n[1] * vy + n[2] * vz;
         let los_clear = front_dot >= -0.02
             && has_clear_face_los(world, bot_x, bot_y, bot_z, cx, cy, cz, rp, target);
+        let front_ok = if strict_quadrant {
+            los_clear
+        } else {
+            // In fallback mode (already standing next to target), permit front-facing clicks even if a corner grazes
+            los_clear || front_dot >= 0.05
+        };
         let pref_idx = preferred_faces.iter().position(|&f| f == face);
         if pref_idx.is_none() && engine.easyplace.block_wrong_facing && (want_top_half || !axis.is_empty() || name.contains("hopper")) {
             continue;
@@ -1006,7 +1029,7 @@ pub fn solve_autorotate_verified_ex(
             ref_pos: rp,
             face,
             click_pos: cp,
-            front_facing: los_clear,
+            front_facing: front_ok,
             pref_rank: pref_idx.unwrap_or(99),
             dist,
         });
@@ -1173,8 +1196,8 @@ fn overlaps_pos(bot_x: f64, bot_y: f64, bot_z: f64, pos: [i32; 3]) -> bool {
         && (pos[1] as f64 + 1.0) > feet_y + 0.02
 }
 
-/// Find the best walkable standing cell near `(tx, ty, tz)` that puts the bot on the CORRECT side
-/// for SeaTech AutoRotate (Verified) directional placement and strictly within `max_reach`!
+/// Find the best walkable, A*-reachable standing cell near `(tx, ty, tz)` that puts the bot on
+/// the CORRECT non-overlapping side for SeaTech AutoRotate (Verified) placement within `max_reach`!
 #[allow(clippy::too_many_arguments)]
 fn find_stand_for_block(
     engine: &SchematicEngine,
@@ -1184,13 +1207,14 @@ fn find_stand_for_block(
     tz: i32,
     blk: &SchematicBlock,
     bot_x: f64,
+    bot_y: f64,
     bot_z: f64,
     floor_hint: i32,
     max_reach: f64,
 ) -> (f64, f64, f64) {
     let eff_reach = max_reach.clamp(2.5, 4.45);
     let max_r = (eff_reach.ceil() as i32).clamp(2, 4);
-    let mut best: Option<((f64, f64, f64), f64)> = None;
+    let mut cands: Vec<((f64, f64, f64), f64)> = Vec::new();
     for r in 1..=max_r {
         for dz in -r..=r {
             for dx in -r..=r {
@@ -1213,6 +1237,10 @@ fn find_stand_for_block(
                         let cx = sx as f64 + 0.5;
                         let cy_eye = sy as f64 + 1.62;
                         let cz = sz as f64 + 0.5;
+                        // Never pick a stand cell whose center overlaps the target block!
+                        if overlaps_pos(cx, cy_eye, cz, [tx, ty, tz]) {
+                            continue;
+                        }
                         let strict_ok = solve_autorotate_verified_ex(engine, world, [tx, ty, tz], blk, cx, cy_eye, cz, eff_reach, true).is_some();
                         let loose_ok = if strict_ok {
                             true
@@ -1221,7 +1249,8 @@ fn find_stand_for_block(
                         };
                         let d_bot = ((cx - bot_x).powi(2) + (cz - bot_z).powi(2)).sqrt();
                         let d_blk = ((cx - (tx as f64 + 0.5)).powi(2) + (cz - (tz as f64 + 0.5)).powi(2)).sqrt();
-                        // Strongly prioritize strict 0°-deviation AutoRotate cells comfortably inside reach!
+                        // Strongly prioritize strict 0°-deviation AutoRotate cells comfortably inside reach
+                        // and prefer r>=2 slightly over touching r=1 so goto stop-tolerance never overlaps the target!
                         let tier_pen = if strict_ok {
                             0.0
                         } else if loose_ok {
@@ -1229,18 +1258,41 @@ fn find_stand_for_block(
                         } else {
                             80.0
                         };
+                        let close_pen = if r == 1 && dy == 0 { 1.1 } else { 0.0 };
                         let reach_pen = if d_blk > eff_reach - 0.35 { 8.0 } else { 0.0 };
-                        let score = tier_pen + reach_pen + d_bot + (dy.abs() as f64) * 1.5;
-                        if best.map(|(_, bs)| score < bs).unwrap_or(true) {
-                            best = Some(((cx, sy as f64, cz), score));
-                        }
+                        let score = tier_pen + close_pen + reach_pen + d_bot + (dy.abs() as f64) * 1.5;
+                        cands.push(((cx, sy as f64, cz), score));
                     }
                 }
             }
         }
     }
-    let fb_off = (eff_reach * 0.55).clamp(1.2, 2.2);
-    best.map(|(p, _)| p).unwrap_or((tx as f64 + fb_off, (ty.max(floor_hint)) as f64, tz as f64 + 0.5))
+    cands.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+    // Verify real 3D A* reachability on the top 6 candidates so we never pick a stand behind a wall or off a cliff!
+    for &(pos, _) in cands.iter().take(6) {
+        let d_now = ((pos.0 - bot_x).powi(2) + (pos.2 - bot_z).powi(2)).sqrt();
+        if d_now < 0.8 && ((pos.1 + 1.62) - bot_y).abs() < 0.6 {
+            return pos;
+        }
+        let route = crate::features::pathfinder::find_path_3d_ex(
+            world,
+            bot_x,
+            bot_y,
+            bot_z,
+            pos.0,
+            pos.1,
+            pos.2,
+            1200,
+            true,
+        );
+        if let Some(&(ex, ey, ez)) = route.last() {
+            if ((ex - pos.0).powi(2) + (ez - pos.2).powi(2)).sqrt() <= 1.25 && (ey - pos.1).abs() <= 1.1 {
+                return pos;
+            }
+        }
+    }
+    let fb_off = (eff_reach * 0.55).clamp(1.5, 2.4);
+    cands.first().map(|(p, _)| *p).unwrap_or((tx as f64 + fb_off, (ty.max(floor_hint)) as f64, tz as f64 + 0.5))
 }
 
 pub fn normalize_block_id(raw: &str) -> String {

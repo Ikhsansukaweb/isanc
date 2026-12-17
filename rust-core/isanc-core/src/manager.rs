@@ -62,20 +62,55 @@ impl IsancCore {
         if !lic.valid {
             return Err(format!("Lisensi tidak aktif: {}", lic.status_msg));
         }
+        let bot_id = id.filter(|s| !s.is_empty()).unwrap_or_else(|| {
+            format!("bot_{}", &uuid::Uuid::new_v4().to_string()[..8])
+        });
+
+        // Stop any existing bot with the SAME ID or SAME username+host so two sessions never
+        // collide on the same Xbox/Minecraft account ("You joined from another location.")!
+        let mut stopped_old: Vec<Arc<BotInstance>> = Vec::new();
+        {
+            let mut map = self.bots.write().unwrap();
+            let dup_ids: Vec<String> = map
+                .iter()
+                .filter(|(k, b)| {
+                    *k == &bot_id
+                        || (b.username.eq_ignore_ascii_case(&cfg.username)
+                            && b.state
+                                .lock()
+                                .map(|st| st.config.host.eq_ignore_ascii_case(&cfg.host))
+                                .unwrap_or(false))
+                })
+                .map(|(k, _)| k.clone())
+                .collect();
+            for dk in dup_ids {
+                if let Some(old) = map.remove(&dk) {
+                    old.send(BotCmd::Remove);
+                    stopped_old.push(old);
+                }
+            }
+        }
+        // Wait briefly for replaced session(s) to close WebRTC/RakNet sockets before dialing anew
+        if !stopped_old.is_empty() {
+            for _ in 0..20 {
+                let all_closed = stopped_old.iter().all(|b| {
+                    b.state
+                        .lock()
+                        .map(|st| st.status == "offline" || st.status == "error")
+                        .unwrap_or(true)
+                });
+                if all_closed {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(30));
+            }
+        }
+
         if lic.max_bots > 0 {
             let cur = self.bots.read().unwrap().len() as i32;
             if cur >= lic.max_bots {
                 return Err(format!("Batas lisensi maksimal {} bot aktif tercapai.", lic.max_bots));
             }
-        }
-
-        let bot_id = id.filter(|s| !s.is_empty()).unwrap_or_else(|| {
-            format!("bot_{}", &uuid::Uuid::new_v4().to_string()[..8])
-        });
-
-        // Stop existing bot with same ID if any
-        if let Some(old) = self.bots.write().unwrap().remove(&bot_id) {
-            old.send(BotCmd::Remove);
         }
 
         let (proxy_cfg, proxy_label) = self.resolve_proxy(cfg.proxy_id.as_deref());
