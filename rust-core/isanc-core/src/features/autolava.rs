@@ -51,7 +51,7 @@ pub struct AutoLavaConfig {
 fn def_markup() -> f64 { 5.0 }
 fn def_fallback_bucket_price() -> i64 { 2500 }
 fn def_max_dirt_price() -> i64 { 50_000 }
-fn def_max_food_price() -> i64 { 80_000 }
+fn def_max_food_price() -> i64 { 120_000 }
 fn def_tax() -> f64 { 2.0 }
 fn def_search_r() -> i32 { 96 }
 fn def_profit_share() -> f64 { 50.0 }
@@ -78,7 +78,7 @@ impl Default for AutoLavaConfig {
             auto_buy_dirt: true,
             max_dirt_stack_price: 50_000,
             auto_buy_food: true,
-            max_food_stack_price: 80_000,
+            max_food_stack_price: 120_000,
             food_item: "golden_carrot".into(),
             min_food_count: 16,
             min_bridge_blocks: 8,
@@ -163,8 +163,13 @@ pub struct AutoLavaEngine {
     pub last_rtp_origin: Option<(f64, f64)>,
     pub last_sell_trigger_ms: i64,
     pub order_retry_after_ms: i64,
+    pub order_fail_streak: u32,
     pub dirt_retry_after_ms: i64,
     pub food_retry_after_ms: i64,
+    pub bridge_dir: Option<(i32, i32)>,
+    pub bridge_target: Option<(i32, i32, i32)>,
+    pub bridge_step_since_ms: i64,
+    pub bridge_stuck_blocks: HashSet<(i32, i32, i32)>,
     pub cycle_start_balance: i64,
     pub team_slot: usize,
     pub team_total: usize,
@@ -195,8 +200,13 @@ impl AutoLavaEngine {
             last_rtp_origin: None,
             last_sell_trigger_ms: 0,
             order_retry_after_ms: 0,
+            order_fail_streak: 0,
             dirt_retry_after_ms: 0,
             food_retry_after_ms: 0,
+            bridge_dir: None,
+            bridge_target: None,
+            bridge_step_since_ms: 0,
+            bridge_stuck_blocks: HashSet::new(),
             cycle_start_balance: 0,
             team_slot: 0,
             team_total: 1,
@@ -217,8 +227,13 @@ impl AutoLavaEngine {
         self.last_wide_scan_ms = 0;
         self.last_sell_trigger_ms = 0;
         self.order_retry_after_ms = 0;
+        self.order_fail_streak = 0;
         self.dirt_retry_after_ms = 0;
         self.food_retry_after_ms = 0;
+        self.bridge_dir = None;
+        self.bridge_target = None;
+        self.bridge_step_since_ms = 0;
+        self.bridge_stuck_blocks.clear();
     }
 
     pub fn stop(&mut self) {
@@ -238,8 +253,50 @@ impl AutoLavaEngine {
         self.unreachable_skips = self.unreachable_skips.saturating_add(1);
     }
 
+    /// Strict FULL STILL LAVA SOURCE check (NEVER flowing lava, NEVER submerged pit lava!).
+    /// - Requires `world.is_lava_source(x, y, z)` (`minecraft:lava[liquid_depth == 0]` ONLY).
+    /// - Requires open exposed air/non-solid/non-lava space directly above `(x, y + 1, z)`.
+    /// - Anti-pit flowing-lava guard: rejects submerged holes underneath a lava sea (`y == 30`)
+    ///   where >= 2 cardinal neighbors at `(x±1, y+1, z±1)` are lava (which immediately flow in
+    ///   and fill `(x, y+1, z)` with `flowing_lava`!).
+    /// - Nether waterfall guard: in the Nether (`dim == 1`), ignores stray 1-block ceiling/wall
+    ///   lava pockets high above the lava sea (`y > 33`) unless surrounded by >= 3 source blocks.
+    pub fn is_scoopable_lava_source(world: &WorldTracker, x: i32, y: i32, z: i32) -> bool {
+        if !world.is_lava_source(x, y, z) {
+            return false;
+        }
+        if world.is_solid(x, y + 1, z) || world.is_lava_any(x, y + 1, z) {
+            return false;
+        }
+        // Reject submerged pits underneath a lava sea (e.g. Y=30 directly below a freshly scooped Y=31 hole)
+        let mut above_lava_nbrs = 0u8;
+        for &(ox, oz) in &[(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            if world.is_lava_any(x + ox, y + 1, z + oz) {
+                above_lava_nbrs += 1;
+            }
+        }
+        if above_lava_nbrs >= 2 {
+            return false;
+        }
+        // In the Nether, avoid tiny 1-block waterfall pockets high up on caves/walls (Y > 33)
+        if world.dimension == 1 && y > 33 {
+            let mut pool_srcs = 0u8;
+            for dz in -1..=1 {
+                for dx in -1..=1 {
+                    if (dx != 0 || dz != 0) && world.is_lava_source(x + dx, y, z + dz) {
+                        pool_srcs += 1;
+                    }
+                }
+            }
+            if pool_srcs < 3 {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Find the closest safe walkable shore block within 3 blocks of lava `(lx, ly, lz)`
-    /// that has clear fluid line-of-sight and is within Java's 4.5m bucket raycast range.
+    /// that has clear fluid line-of-sight and is within clean steep bucket raycast range (`<= 3.80m`).
     fn find_shore_for_lava(
         world: &WorldTracker,
         bot_x: f64,
@@ -254,7 +311,7 @@ impl AutoLavaEngine {
         let ty = ly as f64 + 0.82;
         let tz = lz as f64 + 0.5;
         let mut best_stand: Option<((i32, i32, i32), f64)> = None;
-        for sy in (ly..=(ly + 3)).rev() {
+        for sy in (ly + 1..=(ly + 3)).rev() {
             for dz in -3..=3i32 {
                 for dx in -3..=3i32 {
                     if dx == 0 && dz == 0 {
@@ -271,7 +328,7 @@ impl AutoLavaEngine {
                     let eye_y = sy as f64 + 1.62;
                     let eye_z = sz as f64 + 0.5;
                     let sd = ((tx - eye_x).powi(2) + (ty - eye_y).powi(2) + (tz - eye_z).powi(2)).sqrt();
-                    if sd <= 4.15 && Self::has_clear_fluid_los(world, eye_x, eye_y, eye_z, lx, ly, lz) {
+                    if sd <= 3.80 && Self::has_clear_fluid_los(world, eye_x, eye_y, eye_z, lx, ly, lz) {
                         let walk_d = ((eye_x - bot_x).powi(2) + (eye_z - bot_z).powi(2)).sqrt()
                             + ((sy - feet_y).abs() as f64 * 1.8);
                         if best_stand.map(|(_, bd)| walk_d < bd).unwrap_or(true) {
@@ -357,7 +414,7 @@ impl AutoLavaEngine {
         true
     }
 
-    fn has_clear_fluid_los(
+    pub fn has_clear_fluid_los(
         world: &WorldTracker,
         x0: f64,
         y0: f64,
@@ -404,20 +461,17 @@ impl AutoLavaEngine {
                             }
                         }
                     }
-                    if !world.is_lava_source(x, y, z) {
+                    if !Self::is_scoopable_lava_source(world, x, y, z) {
                         continue;
                     }
                     if dx == 0 && dz == 0 && dy <= 0 {
-                        continue;
-                    }
-                    if world.is_solid(x, y + 1, z) || world.is_lava_any(x, y + 1, z) {
                         continue;
                     }
                     let tx = x as f64 + 0.5;
                     let ty = y as f64 + 0.82;
                     let tz = z as f64 + 0.5;
                     let d2 = (tx - bot_x).powi(2) + (ty - bot_y).powi(2) + (tz - bot_z).powi(2);
-                    if d2 <= 18.49 // <= 4.30m (Java BucketItem.use() fluid raycast range is 4.5m!)
+                    if d2 <= 14.82 // <= 3.85m (clean steep fluid raycast — avoids grazing flowing lava!)
                         && Self::has_clear_fluid_los(world, bot_x, bot_y, bot_z, x, y, z)
                         && best_near.map(|(_, bd)| d2 < bd).unwrap_or(true)
                     {
@@ -476,7 +530,7 @@ impl AutoLavaEngine {
                             }
                         }
                     }
-                    if world.is_lava_source(x, y, z) && !world.is_solid(x, y + 1, z) && !world.is_lava_any(x, y + 1, z) {
+                    if Self::is_scoopable_lava_source(world, x, y, z) {
                         // Fast shore pre-filter: must have at least one solid block within ±2 horizontally
                         let near_land = [
                             (2, 0), (-2, 0), (0, 2), (0, -2),
@@ -542,6 +596,318 @@ impl AutoLavaEngine {
         None
     }
 
+    /// Count unskipped full lava sources ahead in a 14-block-long x 7-block-wide cone along cardinal `(dx, dz)`.
+    fn count_sea_lava_ahead(
+        &self,
+        world: &WorldTracker,
+        sx: i32,
+        sea_y: i32,
+        sz: i32,
+        dx: i32,
+        dz: i32,
+    ) -> usize {
+        let mut count = 0usize;
+        let (px, pz) = (-dz, dx); // perpendicular unit vector
+        for step in 1..=14i32 {
+            for lat in -3..=3i32 {
+                let x = sx + dx * step + px * lat;
+                let z = sz + dz * step + pz * lat;
+                if !self.skipped_sources.contains(&(x, sea_y, z))
+                    && Self::is_scoopable_lava_source(world, x, sea_y, z)
+                {
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
+    /// True if advancing 1 block in `(dx, dz)` from `(bx, feet_y, bz)` leads out over a real lava sea.
+    fn can_bridge_step(
+        &self,
+        world: &WorldTracker,
+        bx: i32,
+        feet_y: i32,
+        bz: i32,
+        sea_y: i32,
+        dx: i32,
+        dz: i32,
+    ) -> bool {
+        let nx = bx + dx;
+        let nz = bz + dz;
+        let bridge_y = feet_y - 1;
+        if self.bridge_stuck_blocks.contains(&(nx, bridge_y, nz)) {
+            return false;
+        }
+        // Head & feet clearance along the bridge step (never walk into a wall or lava body!)
+        if !crate::features::pathfinder::is_passable(world, nx, feet_y, nz)
+            || !crate::features::pathfinder::is_passable(world, nx, feet_y + 1, nz)
+            || crate::features::pathfinder::has_adjacent_lava(world, nx, feet_y, nz)
+        {
+            return false;
+        }
+        // Must have lava at `sea_y` directly beneath/at next step OR within 3 blocks straight ahead
+        let over_lava = (1..=3i32).any(|s| {
+            let cx = bx + dx * s;
+            let cz = bz + dz * s;
+            world.is_lava_any(cx, sea_y, cz)
+                || world.is_lava_any(cx - dz, sea_y, cz + dx)
+                || world.is_lava_any(cx + dz, sea_y, cz - dx)
+        });
+        over_lava && self.count_sea_lava_ahead(world, bx, sea_y, bz, dx, dz) >= 2
+    }
+
+    /// Pass 2B-1 (immediate bridge continuation): If the bot is already at a lava sea edge/bridge
+    /// (`feet_y == sea_y + 2` or `sea_y + 1`), extend the bridge 1 block forward OR step onto the
+    /// newly placed bridge block so Pass 1 can scoop all newly reachable full lava sources!
+    fn find_active_bridge_action(
+        &mut self,
+        world: &WorldTracker,
+        bot_x: f64,
+        bot_y: f64,
+        bot_z: f64,
+        now_ms: i64,
+    ) -> Option<AutoLavaStep> {
+        if !self.config.auto_bridge || self.inv.bridge_blocks <= 0 {
+            return None;
+        }
+        let mut bx = bot_x.floor() as i32;
+        let feet_y = (bot_y - 1.62 + 0.05).floor() as i32;
+        let mut bz = bot_z.floor() as i32;
+        let bridge_y = feet_y - 1;
+
+        // If actively sneaking out on a block overhang to place `bridge_target`, NEVER cancel or pull back
+        // just because `bot_x.floor()` crossed the edge into the target air/lava cell!
+        if let Some((tx, ty, tz)) = self.bridge_target {
+            if ty == bridge_y && !world.is_solid(tx, ty, tz) && !self.bridge_stuck_blocks.contains(&(tx, ty, tz)) {
+                let hd = ((bot_x - (tx as f64 + 0.5)).powi(2) + (bot_z - (tz as f64 + 0.5)).powi(2)).sqrt();
+                if hd <= 1.75 {
+                    if now_ms - self.bridge_step_since_ms > 4_500 {
+                        self.bridge_stuck_blocks.insert((tx, ty, tz));
+                        self.bridge_dir = None;
+                        self.bridge_target = None;
+                    } else {
+                        self.state = "bridge_to_lava".into();
+                        self.status_text = format!("Placing bridge block @ ({},{},{})...", tx, ty, tz);
+                        return Some(AutoLavaStep::BridgeAt(tx, ty, tz));
+                    }
+                }
+            } else if world.is_solid(tx, ty, tz) {
+                self.bridge_target = None;
+            }
+        }
+
+        // If on a sneak overhang, snap `(bx, bz)` to the solid block supporting our 0.299m AABB footprint!
+        if !world.is_standable_solid(bx, bridge_y, bz) {
+            let r = 0.299;
+            let mut snapped = None;
+            for &(cx, cz) in &[
+                (bot_x - r, bot_z), (bot_x + r, bot_z), (bot_x, bot_z - r), (bot_x, bot_z + r),
+                (bot_x - r, bot_z - r), (bot_x + r, bot_z - r), (bot_x - r, bot_z + r), (bot_x + r, bot_z + r),
+            ] {
+                let sx = cx.floor() as i32;
+                let sz = cz.floor() as i32;
+                if world.is_standable_solid(sx, bridge_y, sz) {
+                    snapped = Some((sx, sz));
+                    break;
+                }
+            }
+            if let Some((sx, sz)) = snapped {
+                bx = sx;
+                bz = sz;
+            } else {
+                return None;
+            }
+        }
+
+        // Prefer bridging 1 block ABOVE lava (`sea_y = feet_y - 2`, e.g. Y=32 dirt over Y=31 lava!)
+        // with fallback to flush (`feet_y - 1`, works on BOTH Y=31 lava seas AND Y=45/Y=58 Nether lava lakes!).
+        let candidate_sea_ys = [feet_y - 2, feet_y - 1];
+        let mut chosen: Option<(i32, (i32, i32), usize)> = None;
+        for &sy in &candidate_sea_ys {
+            if sy < 4 || sy > 115 {
+                continue;
+            }
+            // Keep our sticky bridge direction if it still leads into open full lava sources!
+            if let Some((sdx, sdz)) = self.bridge_dir {
+                if self.can_bridge_step(world, bx, feet_y, bz, sy, sdx, sdz) {
+                    let c = self.count_sea_lava_ahead(world, bx, sy, bz, sdx, sdz);
+                    chosen = Some((sy, (sdx, sdz), c));
+                    break;
+                }
+            }
+            // Otherwise evaluate all 4 cardinal directions and pick the densest open lava sea!
+            const DIRS: [(i32, i32); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
+            let mut best_dir: Option<((i32, i32), usize)> = None;
+            for &(dx, dz) in &DIRS {
+                if self.can_bridge_step(world, bx, feet_y, bz, sy, dx, dz) {
+                    let c = self.count_sea_lava_ahead(world, bx, sy, bz, dx, dz);
+                    if best_dir.map(|(_, bc)| c > bc).unwrap_or(true) {
+                        best_dir = Some(((dx, dz), c));
+                    }
+                }
+            }
+            if let Some((d, c)) = best_dir {
+                chosen = Some((sy, d, c));
+                break;
+            }
+        }
+
+        let (sea_y, (dx, dz), ahead_cnt) = chosen?;
+        self.bridge_dir = Some((dx, dz));
+        let nx = bx + dx;
+        let nz = bz + dz;
+
+        if !world.is_solid(nx, bridge_y, nz) {
+            // Watchdog: if the same bridge cell fails to confirm for >4.5s, mark it stuck & switch dir!
+            if self.bridge_target == Some((nx, bridge_y, nz)) {
+                if now_ms - self.bridge_step_since_ms > 4_500 {
+                    self.bridge_stuck_blocks.insert((nx, bridge_y, nz));
+                    self.bridge_dir = None;
+                    self.bridge_target = None;
+                    return None;
+                }
+            } else {
+                self.bridge_target = Some((nx, bridge_y, nz));
+                self.bridge_step_since_ms = now_ms;
+                self.stats.blocks_bridged += 1;
+            }
+            self.state = "bridge_to_lava".into();
+            self.status_text = format!(
+                "Bridging over lava sea @ ({},{},{}) [{} sources ahead]",
+                nx, bridge_y, nz, ahead_cnt
+            );
+            return Some(AutoLavaStep::BridgeAt(nx, bridge_y, nz));
+        }
+
+        // Next bridge block IS ALREADY SOLID -> step forward onto it so Pass 1 scoops new lava!
+        self.bridge_target = None;
+        if crate::features::pathfinder::is_walkable_stand(world, nx, feet_y, nz)
+            && !crate::features::pathfinder::has_adjacent_lava(world, nx, feet_y, nz)
+        {
+            self.state = "bridge_to_lava".into();
+            self.status_text = format!(
+                "Advancing along bridge ({},{},{}) [sea Y={}, {} sources]",
+                nx, feet_y, nz, sea_y, ahead_cnt
+            );
+            return Some(AutoLavaStep::WalkTo(
+                nx as f64 + 0.5,
+                feet_y as f64,
+                nz as f64 + 0.5,
+            ));
+        }
+        None
+    }
+
+    /// Pass 2B-2 (bridge launchpad finder): When all immediate shore lava is scooped, walk to the
+    /// closest safe shore/bridge edge facing an open lava sea (`>= 4` full lava sources ahead)
+    /// so `find_active_bridge_action` can bridge right out over the sea instead of `/rtp`-ing!
+    fn find_bridge_launchpad(
+        &self,
+        world: &WorldTracker,
+        bot_x: f64,
+        bot_y: f64,
+        bot_z: f64,
+    ) -> Option<((i32, i32, i32), (i32, i32))> {
+        if !self.config.auto_bridge || self.inv.bridge_blocks <= 0 {
+            return None;
+        }
+        let feet_y = (bot_y - 1.62 + 0.05).floor() as i32;
+        let bx = bot_x.floor() as i32;
+        let bz = bot_z.floor() as i32;
+        let scan_r = self.config.lava_search_radius.clamp(16, 48);
+        // Support BOTH the main Nether Y=31 lava sea AND real upper Nether lava lakes (e.g. Y=45/Y=58)!
+        let min_sea_y = (feet_y - 18).max(4);
+        let max_sea_y = (feet_y + 6).min(115);
+
+        const DIRS: [(i32, i32); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
+        let mut candidates: Vec<((i32, i32, i32), (i32, i32), f64)> = Vec::new();
+
+        let mut dz = -scan_r;
+        while dz <= scan_r {
+            let mut dx = -scan_r;
+            while dx <= scan_r {
+                let sx = bx + dx;
+                let sz = bz + dz;
+                for sea_y in (min_sea_y..=max_sea_y).rev() {
+                    // Check stand at `sea_y + 2` (preferred: bridge in air at `sea_y + 1`) and `sea_y + 1` (flush)
+                    for &sy in &[sea_y + 2, sea_y + 1] {
+                        if !crate::features::pathfinder::is_walkable_stand(world, sx, sy, sz)
+                            || crate::features::pathfinder::has_adjacent_lava(world, sx, sy, sz)
+                        {
+                            continue;
+                        }
+                        for &(ddx, ddz) in &DIRS {
+                            let nx = sx + ddx;
+                            let nz = sz + ddz;
+                            if world.is_solid(nx, sy - 1, nz)
+                                || self.bridge_stuck_blocks.contains(&(nx, sy - 1, nz))
+                            {
+                                continue;
+                            }
+                            if !crate::features::pathfinder::is_passable(world, nx, sy, nz)
+                                || !crate::features::pathfinder::is_passable(world, nx, sy + 1, nz)
+                                || crate::features::pathfinder::has_adjacent_lava(world, nx, sy, nz)
+                            {
+                                continue;
+                            }
+                            if !world.is_lava_any(nx, sea_y, nz)
+                                && !world.is_lava_any(nx + ddx, sea_y, nz + ddz)
+                            {
+                                continue;
+                            }
+                            let ahead = self.count_sea_lava_ahead(world, sx, sea_y, sz, ddx, ddz);
+                            if ahead >= 4 {
+                                let hd = ((dx * dx + dz * dz) as f64).sqrt();
+                                let elev_bonus = if sy == sea_y + 2 { 4.5 } else { 0.0 };
+                                let sea_bonus = if world.dimension == 1 && (29..=32).contains(&sea_y) { 4.0 } else { 0.0 };
+                                let score = hd + ((sy - feet_y).abs() as f64 * 2.4)
+                                    - (ahead.min(25) as f64 * 0.45)
+                                    - elev_bonus
+                                    - sea_bonus;
+                                candidates.push(((sx, sy, sz), (ddx, ddz), score));
+                            }
+                        }
+                    }
+                }
+                dx += 2;
+            }
+            dz += 2;
+        }
+
+        candidates.sort_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal));
+        let bot_feet_y = bot_y - 1.62;
+        for &(pad, dir, _) in candidates.iter().take(6) {
+            let route = crate::features::pathfinder::find_path_3d_ex(
+                world,
+                bot_x,
+                bot_y,
+                bot_z,
+                pad.0 as f64 + 0.5,
+                pad.1 as f64,
+                pad.2 as f64 + 0.5,
+                1800,
+                true,
+            );
+            if let Some(&(end_x, end_y, end_z)) = route.last() {
+                let px = pad.0 as f64 + 0.5;
+                let py = pad.1 as f64;
+                let pz = pad.2 as f64 + 0.5;
+                let start_hd = ((bot_x - px).powi(2) + (bot_z - pz).powi(2)).sqrt();
+                let end_hd = ((end_x - px).powi(2) + (end_z - pz).powi(2)).sqrt();
+                let end_dy = (end_y - py).abs();
+                let complete = end_hd <= 2.2 && end_dy <= 1.5;
+                let strong_progress = (start_hd - end_hd) >= 4.0
+                    && end_dy <= 5.0
+                    && (end_y - bot_feet_y).abs() <= 9.0;
+                if complete || strong_progress {
+                    return Some((pad, dir));
+                }
+            }
+        }
+        None
+    }
+
     pub fn find_nearest_lava_source(
         &self,
         world: &WorldTracker,
@@ -593,10 +959,10 @@ impl AutoLavaEngine {
         }
         self.last_action_ms = now_ms;
 
-        // Sell safely BEFORE risking death with large stacks of lava buckets in the Nether!
+        // Sell safely BEFORE risking death OR ordering new buckets while still holding lava buckets!
         if (self.inv.free_slots <= 2 && self.inv.lava_buckets > 0)
             || self.inv.lava_buckets >= 12
-            || (self.inv.empty_buckets == 0 && self.inv.lava_buckets >= 4)
+            || (self.inv.empty_buckets == 0 && self.inv.lava_buckets > 0)
         {
             if now_ms - self.last_sell_trigger_ms >= 3500 {
                 self.last_sell_trigger_ms = now_ms;
@@ -646,6 +1012,23 @@ impl AutoLavaEngine {
 
         // 3) Need empty buckets -> run full DonutSMP /order buckets -> Your Orders -> New Order -> Wait -> Collect!
         if self.inv.empty_buckets == 0 {
+            if near_lava_danger {
+                // Step back from lava shore before opening /order GUI!
+                for dz in -3..=3i32 {
+                    for dx in -3..=3i32 {
+                        if dx == 0 && dz == 0 { continue; }
+                        let sx = cur_bx + dx;
+                        let sz = cur_bz + dz;
+                        if crate::features::pathfinder::is_walkable_stand(world, sx, cur_by, sz)
+                            && !crate::features::pathfinder::has_adjacent_lava(world, sx, cur_by, sz)
+                        {
+                            self.state = "step_safe".into();
+                            self.status_text = "Stepping away from lava before /order...".into();
+                            return AutoLavaStep::WalkTo(sx as f64 + 0.5, cur_by as f64, sz as f64 + 0.5);
+                        }
+                    }
+                }
+            }
             if now_ms >= self.order_retry_after_ms {
                 self.state = "ordering_buckets".into();
                 self.status_text = "Starting /order buckets pipeline...".into();
@@ -678,6 +1061,9 @@ impl AutoLavaEngine {
             if ((bot_x - ox).powi(2) + (bot_z - oz).powi(2)).sqrt() > 16.0 {
                 self.last_rtp_origin = None;
                 self.skipped_sources.clear();
+                self.bridge_stuck_blocks.clear();
+                self.bridge_dir = None;
+                self.bridge_target = None;
                 self.current_target = None;
                 self.unreachable_skips = 0;
                 self.last_wide_scan_ms = 0;
@@ -694,23 +1080,42 @@ impl AutoLavaEngine {
             return AutoLavaStep::Idle;
         }
 
-        // 1) Pass 1 (always runs, <0.05ms): immediately scoop any reachable lava right in front of the bot!
-        // 2) Keep a sticky target while walking toward a lava shore (up to 12s) so A* doesn't zig-zag!
-        // 3) Pass 2 (wide shore + A* scan): rate-limited to max once per 2.5s; NEVER fall through to /rtp
-        //    when throttled (wait for the real Pass-2 scan first!).
-        let immediate_lava = self.find_immediate_lava_source(world, bot_x, bot_y, bot_z, bot_id, team);
+        // 1) Pass 1 (always runs, <0.05ms): immediately scoop any reachable FULL lava source right here!
+        if let Some((lx, ly, lz)) = self.find_immediate_lava_source(world, bot_x, bot_y, bot_z, bot_id, team) {
+            self.current_target = None;
+            self.bridge_target = None;
+            self.unreachable_skips = 0;
+            // Pause ~610ms after firing a scoop so Paper/Geyser inventory + block updates settle cleanly
+            self.last_action_ms = now_ms + 350;
+            if self.config.team_mode {
+                if let Some(tc) = team {
+                    tc.claim_block("autolava", bot_id, (lx, ly, lz), 4000);
+                }
+            }
+            self.state = "scoop_lava".into();
+            self.status_text = format!("Scooping full lava source ({}, {}, {})", lx, ly, lz);
+            self.stats.lava_scooped += 1;
+            return AutoLavaStep::ScoopSource(lx, ly, lz);
+        }
+
+        // 2) Pass 2B-1 (ACTIVE BRIDGE CONTINUATION): If already on a lava-sea edge or active dirt bridge,
+        //    keep extending the bridge straight out across the lava sea instead of wandering or /rtp-ing!
+        if let Some(bridge_step) = self.find_active_bridge_action(world, bot_x, bot_y, bot_z, now_ms) {
+            self.unreachable_skips = 0;
+            return bridge_step;
+        }
+
+        // 3) Pass 2A (sticky / wide shore scan): Walk to a nearby reachable shore-backed full lava source!
         let sticky_ok = self.current_target.filter(|&(lx, ly, lz)| {
             now_ms - self.current_target_since_ms < 12_000
                 && !self.skipped_sources.contains(&(lx, ly, lz))
-                && world.is_lava_source(lx, ly, lz)
-                && !world.is_solid(lx, ly + 1, lz)
-                && !world.is_lava_any(lx, ly + 1, lz)
+                && Self::is_scoopable_lava_source(world, lx, ly, lz)
         });
-        let found_lava = if let Some(pos) = immediate_lava.or(sticky_ok) {
+        let found_lava = if let Some(pos) = sticky_ok {
             Some(pos)
         } else if self.unreachable_skips >= 8 {
             None
-        } else if now_ms - self.last_wide_scan_ms < 2_500 {
+        } else if now_ms - self.last_wide_scan_ms < 2_200 {
             // Wide scan on cooldown — stay idle until cooldown expires (do NOT prematurely /rtp!).
             return AutoLavaStep::Idle;
         } else {
@@ -721,58 +1126,13 @@ impl AutoLavaEngine {
             next
         };
 
-        // We have empty buckets -> find lava source (NEVER flowing lava!)
         if self.unreachable_skips < 8 {
             if let Some((lx, ly, lz)) = found_lava {
-                let tx = lx as f64 + 0.5;
-                let ty = ly as f64 + 0.82;
-                let tz = lz as f64 + 0.5;
-                let d = ((tx - bot_x).powi(2) + (ty - bot_y).powi(2) + (tz - bot_z).powi(2)).sqrt();
-                if d <= 4.25 && Self::has_clear_fluid_los(world, bot_x, bot_y, bot_z, lx, ly, lz) {
-                    self.current_target = None;
-                    self.unreachable_skips = 0;
-                    // Pause ~610ms after firing a scoop so Paper/Geyser inventory + block updates settle cleanly
-                    self.last_action_ms = now_ms + 350;
-                    if self.config.team_mode {
-                        if let Some(tc) = team {
-                            tc.claim_block("autolava", bot_id, (lx, ly, lz), 4000);
-                        }
-                    }
-                    self.state = "scoop_lava".into();
-                    self.status_text = format!("Scooping lava source ({}, {}, {})", lx, ly, lz);
-                    self.stats.lava_scooped += 1;
-                    return AutoLavaStep::ScoopSource(lx, ly, lz);
-                }
-
-                // Pick a real walkable safe shore block near the lava with clear fluid LOS!
-                let feet_y = (bot_y - 1.62 + 0.05).floor() as i32;
                 if let Some(((sx, sy, sz), _)) = Self::find_shore_for_lava(world, bot_x, bot_y, bot_z, lx, ly, lz) {
                     self.state = "find_lava_sea".into();
                     self.status_text = format!("Approaching lava ({},{},{}) via shore ({},{},{})", lx, ly, lz, sx, sy, sz);
                     return AutoLavaStep::WalkTo(sx as f64 + 0.5, sy as f64, sz as f64 + 0.5);
                 }
-
-                // Otherwise bridge along ONE cardinal axis toward the lava sea if we have blocks
-                let raw_dx = tx - bot_x;
-                let raw_dz = tz - bot_z;
-                let dx = if raw_dx.abs() > 0.25 { raw_dx.signum() as i32 } else { 0 };
-                let dz = if raw_dz.abs() > 0.25 { raw_dz.signum() as i32 } else { 0 };
-                let (bdx, bdz) = if raw_dx.abs() >= raw_dz.abs() { (dx, 0) } else { (0, dz) };
-                let nx = bot_x.floor() as i32 + bdx;
-                let nz = bot_z.floor() as i32 + bdz;
-
-                if self.config.auto_bridge
-                    && (bdx != 0 || bdz != 0)
-                    && !world.is_solid(nx, feet_y - 1, nz)
-                    && self.inv.bridge_blocks > 0
-                {
-                    self.state = "bridge_to_lava".into();
-                    self.status_text = format!("Bridging to lava sea ({}, {}, {})", lx, ly, lz);
-                    self.stats.blocks_bridged += 1;
-                    return AutoLavaStep::BridgeAt(nx, feet_y - 1, nz);
-                }
-
-                // Cannot reach/scoop this lava without bridge blocks -> skip it and look for another reachable source or RTP!
                 self.skipped_sources.insert((lx, ly, lz));
                 self.current_target = None;
                 self.unreachable_skips = self.unreachable_skips.saturating_add(1);
@@ -780,6 +1140,16 @@ impl AutoLavaEngine {
                 self.status_text = format!("Skipped unreachable lava ({},{},{}) — scanning next...", lx, ly, lz);
                 return AutoLavaStep::Idle;
             }
+        }
+
+        // 4) Pass 2B-2 (BRIDGE LAUNCHPAD): All shore tiles scooped? Walk to the closest safe edge
+        //    facing the open lava sea and start bridging out across it instead of spamming /rtp!
+        if let Some(((px, py, pz), dir)) = self.find_bridge_launchpad(world, bot_x, bot_y, bot_z) {
+            self.bridge_dir = Some(dir);
+            self.unreachable_skips = 0;
+            self.state = "bridge_to_lava".into();
+            self.status_text = format!("Walking to bridge launchpad ({},{},{})...", px, py, pz);
+            return AutoLavaStep::WalkTo(px as f64 + 0.5, py as f64, pz as f64 + 0.5);
         }
 
         // No reachable lava shore found -> RTP command (cooldown 18s so DonutSMP warmup/cooldown never cancels!)
@@ -817,5 +1187,159 @@ impl AutoLavaEngine {
             stats: self.stats.clone(),
             inventory: self.inv.clone(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::world::palette::PALETTE;
+
+    fn make_world_with_16_chunks() -> WorldTracker {
+        let mut wt = WorldTracker::new();
+        wt.dimension = 1; // Nether
+        // Populate 16 empty chunk columns so world.chunk_count() >= 16
+        for cz in -2..2 {
+            for cx in -2..2 {
+                wt.insert_empty_chunk_for_test(cx, cz);
+            }
+        }
+        wt
+    }
+
+    #[test]
+    fn palette_only_marks_full_still_lava_as_source() {
+        let mut lava_srcs = 0usize;
+        let mut lava_non_srcs = 0usize;
+        let mut flowing_srcs = 0usize;
+        for (rid, st) in PALETTE.states.iter().enumerate() {
+            let nm = PALETTE.name(rid as u32);
+            if nm == "lava" {
+                if st.is_lava_source() {
+                    lava_srcs += 1;
+                } else {
+                    lava_non_srcs += 1;
+                }
+            } else if nm == "flowing_lava" && st.is_lava_source() {
+                flowing_srcs += 1;
+            }
+        }
+        assert_eq!(lava_srcs, 1, "Only liquid_depth==0 minecraft:lava may be a source!");
+        assert_eq!(lava_non_srcs, 15, "All 15 flowing liquid_depth 1..15 states must NOT be sources!");
+        assert_eq!(flowing_srcs, 0, "No flowing_lava state may ever be a lava source!");
+    }
+
+    #[test]
+    fn scoopable_filter_rejects_flowing_pit_and_wall_waterfall() {
+        let mut wt = make_world_with_16_chunks();
+        let lava_src = PALETTE.find_first_state("lava").expect("lava[0]");
+        let lava_flow = lava_src + 2; // liquid_depth=2
+        let flowing_lava = PALETTE.find_first_state("flowing_lava").expect("flowing_lava[0]") + 1;
+        let netherrack = PALETTE.find_first_state("netherrack").expect("netherrack");
+
+        // 1) Open surface Y=31 full lava source -> scoopable
+        wt.set_block(5, 31, 5, lava_src);
+        assert!(AutoLavaEngine::is_scoopable_lava_source(&wt, 5, 31, 5));
+
+        // 2) Flowing lava (both lava[depth=2] and flowing_lava[depth=1]) -> NEVER scoopable
+        wt.set_block(6, 31, 5, lava_flow);
+        wt.set_block(7, 31, 5, flowing_lava);
+        assert!(!AutoLavaEngine::is_scoopable_lava_source(&wt, 6, 31, 5));
+        assert!(!AutoLavaEngine::is_scoopable_lava_source(&wt, 7, 31, 5));
+
+        // 3) Submerged Y=30 full lava under a freshly scooped Y=31 hole surrounded by Y=31 lava -> REJECTED!
+        wt.set_block(10, 30, 10, lava_src);
+        wt.set_block(11, 31, 10, lava_src);
+        wt.set_block(9, 31, 10, lava_src);
+        assert!(!AutoLavaEngine::is_scoopable_lava_source(&wt, 10, 30, 10));
+
+        // 4) High Y=92 stray 1-block Nether waterfall pocket on blackstone -> REJECTED!
+        wt.set_block(0, 91, 0, netherrack);
+        wt.set_block(0, 92, 0, lava_src);
+        assert!(!AutoLavaEngine::is_scoopable_lava_source(&wt, 0, 92, 0));
+    }
+
+    #[test]
+    fn autolava_bridges_over_lava_sea_instead_of_rtp_and_sells_single_bucket() {
+        let mut wt = make_world_with_16_chunks();
+        let lava_src = PALETTE.find_first_state("lava").expect("lava[0]");
+        let dirt = PALETTE.find_first_state("dirt").expect("dirt");
+
+        // Build a 3x3 shore island at Y=32 (feet_y=33), surrounded by a huge Y=31 lava sea!
+        for z in -12..=12 {
+            for x in -12..=12 {
+                wt.set_block(x, 31, z, lava_src);
+            }
+        }
+        for z in -1..=1 {
+            for x in -1..=1 {
+                wt.set_block(x, 32, z, dirt);
+            }
+        }
+
+        let mut al = AutoLavaEngine::new();
+        al.start(None);
+        al.last_rtp_ms = 0;
+
+        // 1) When empty_buckets == 0 && lava_buckets == 1, MUST sell FIRST instead of /order!
+        let sell_step = al.tick(
+            10_000,
+            "b1",
+            &wt,
+            0.5,
+            33.0 + 1.62,
+            0.5,
+            AutoLavaInvSnap { empty_buckets: 0, lava_buckets: 1, bridge_blocks: 32, food_count: 16, free_slots: 20 },
+            false,
+            None,
+        );
+        assert!(matches!(sell_step, AutoLavaStep::SellAll), "Expected SellAll for 1 lava bucket when empty_buckets==0, got {:?}", sell_step);
+
+        // 2) Mark all immediately reachable shore lava within 4 blocks as already scooped ->
+        //    standing at edge (1, 33, 0) with dirt blocks MUST emit BridgeAt(2, 32, 0), NOT /rtp!
+        for z in -5..=5 {
+            for x in -5..=5 {
+                al.skipped_sources.insert((x, 31, z));
+            }
+        }
+        al.last_action_ms = 0;
+        let bridge_step = al.tick(
+            20_000,
+            "b1",
+            &wt,
+            1.5,
+            33.0 + 1.62,
+            0.5,
+            AutoLavaInvSnap { empty_buckets: 8, lava_buckets: 0, bridge_blocks: 32, food_count: 16, free_slots: 20 },
+            false,
+            None,
+        );
+        match bridge_step {
+            AutoLavaStep::BridgeAt(bx, by, bz) => {
+                assert_eq!(by, 32, "Bridge should be placed at Y=32 (1 block above Y=31 lava)!");
+                assert!((bx == 2 && bz == 0) || (bx == 1 && (bz == 1 || bz == -1)), "Unexpected bridge target ({},{},{})", bx, by, bz);
+            }
+            other => panic!("Expected AutoLavaStep::BridgeAt over open lava sea, got {:?}", other),
+        }
+
+        // 3) While sneaking out on the overhang (`bot_x = 2.08`, floor == 2 == target air cell!),
+        //    Auto-Lava MUST stay sticky on BridgeAt(2, 32, 0) instead of pulling back!
+        al.last_action_ms = 0;
+        let overhang_step = al.tick(
+            20_400,
+            "b1",
+            &wt,
+            2.08,
+            33.0 + 1.62,
+            0.5,
+            AutoLavaInvSnap { empty_buckets: 8, lava_buckets: 0, bridge_blocks: 32, food_count: 16, free_slots: 20 },
+            false,
+            None,
+        );
+        assert!(
+            matches!(overhang_step, AutoLavaStep::BridgeAt(2, 32, 0)),
+            "Expected sticky BridgeAt(2,32,0) on sneak overhang, got {:?}",
+            overhang_step
+        );
     }
 }

@@ -391,6 +391,8 @@ pub struct BotState {
     pub autobuild_pick_wait_until_ms: i64,
     pub deferred_swap_back: Option<(u8, i64)>,
     pub last_place_verify: Option<PlaceVerifyTrack>,
+    pub last_scoop_verify: Option<(i64, [i32; 3], i32, f64)>,
+    pub last_auto_respawn_ms: i64,
     pub last_cpmp_snap_ms: i64,
     pub runtime_log_path: Option<PathBuf>,
     #[cfg(test)]
@@ -600,6 +602,8 @@ impl BotState {
             autobuild_pick_wait_until_ms: 0,
             deferred_swap_back: None,
             last_place_verify: None,
+            last_scoop_verify: None,
+            last_auto_respawn_ms: 0,
             last_cpmp_snap_ms: 0,
             runtime_log_path: None,
             #[cfg(test)]
@@ -630,6 +634,7 @@ impl BotState {
         self.pending_place = None;
         self.deferred_swap_back = None;
         self.last_place_verify = None;
+        self.last_scoop_verify = None;
         self.bridge_sneak_until_ms = 0;
         self.autobuild_pick_wait_until_ms = 0;
         self.pending_scoop = None;
@@ -2120,15 +2125,43 @@ async fn run_single_session(
                         }
                         id::UPDATE_ATTRIBUTES => {
                             if let Ok((rid, attrs)) = packets::decode_update_attributes(body) {
-                                let mut st = state.lock().unwrap();
-                                if rid == st.runtime_entity_id {
-                                    for (name, cur, _max) in attrs {
-                                        if name == "minecraft:health" {
-                                            st.health = cur as f64;
-                                        } else if name == "minecraft:player.hunger" {
-                                            st.food = cur as f64;
+                                let respawn_now = {
+                                    let mut st = state.lock().unwrap();
+                                    let mut need_respawn = None;
+                                    if rid == st.runtime_entity_id {
+                                        for (name, cur, _max) in attrs {
+                                            if name == "minecraft:health" {
+                                                let prev_hp = st.health;
+                                                st.health = cur as f64;
+                                                if cur <= 0.0 && st.runtime_entity_id != 0 {
+                                                    let now_d = Utc::now().timestamp_millis();
+                                                    if prev_hp > 0.0 || now_d - st.last_auto_respawn_ms >= 2500 {
+                                                        st.last_auto_respawn_ms = now_d;
+                                                        st.auto_order.cancel();
+                                                        st.pending_place = None;
+                                                        st.pending_scoop = None;
+                                                        st.goto_target = None;
+                                                        st.goto_goal = None;
+                                                        st.path.clear();
+                                                        st.sell_phase = 0;
+                                                        st.sell_once_requested = false;
+                                                        st.bridge_sneak_until_ms = 0;
+                                                        need_respawn = Some((
+                                                            [st.pos_x as f32, st.pos_y as f32, st.pos_z as f32],
+                                                            st.runtime_entity_id,
+                                                        ));
+                                                    }
+                                                }
+                                            } else if name == "minecraft:player.hunger" {
+                                                st.food = cur as f64;
+                                            }
                                         }
                                     }
+                                    need_respawn
+                                };
+                                if let Some((pos, r)) = respawn_now {
+                                    replies.push(packets::encode_respawn(pos, r));
+                                    replies.push(packets::encode_player_action(r, 7, [0, 0, 0], 0));
                                 }
                             }
                         }
@@ -2440,7 +2473,7 @@ async fn run_single_session(
                         }
                         id::RESPAWN => {
                             let mut br = Reader::new(body);
-                            if let (Ok(pos), Ok(_st_u8), Ok(rid)) = (br.read_vec3f(), br.read_u8(), br.read_var_u64()) {
+                            if let (Ok(pos), Ok(st_u8), Ok(rid)) = (br.read_vec3f(), br.read_u8(), br.read_var_u64()) {
                                 let use_rid = {
                                     let mut st = state.lock().unwrap();
                                     if rid != 0 { st.runtime_entity_id = rid; }
@@ -2454,11 +2487,20 @@ async fn run_single_session(
                                     st.sign_editor.open = false;
                                     st.sign_editor.has_text = false;
                                     st.modal_form.open = false;
+                                    st.auto_order.cancel();
+                                    st.sell_phase = 0;
+                                    st.sell_once_requested = false;
                                     st.pending_place = None;
                                     st.pending_scoop = None;
+                                    st.goto_target = None;
+                                    st.goto_goal = None;
+                                    st.path.clear();
                                     st.bridge_sneak_until_ms = 0;
+                                    st.autolava.bridge_dir = None;
+                                    st.autolava.bridge_target = None;
                                     st.pending_handled_teleport = true;
-                                    st.push_chat(true, "Respawn", "Respawn complete (HP 20).", vec![]);
+                                    st.push_chat(true, "Respawn", &format!("Respawn complete (state={}, HP 20).", st_u8), vec![]);
+                                    st.log_runtime("RESPAWN", &format!("state={} pos=({:.1},{:.1},{:.1})", st_u8, pos[0], pos[1], pos[2]));
                                     st.runtime_entity_id
                                 };
                                 replies.push(packets::encode_respawn(pos, use_rid));
@@ -3434,7 +3476,10 @@ async fn run_single_session(
 
                             if st.vel_x.abs() > 1e-5 {
                                 let nx = st.pos_x + st.vel_x;
+                                // While actively sneaking for bridge overhang (`physics_sneak`), vanilla sneak edge-guard
+                                // (`has_solid_footprint`) keeps the bot safely on the bridge block so it can reach the side face!
                                 let lava_cliff_x = st.autolava.running && st.on_ground && !in_kb_grace && !in_lava
+                                    && !physics_sneak
                                     && is_lava_drop_unsafe(&st.world, nx, cur_feet_y, st.pos_z);
                                 let edge_block = lava_cliff_x || (physics_sneak && st.on_ground && !in_kb_grace
                                     && !has_solid_footprint(&st.world, nx, cur_feet_y - 0.08, st.pos_z));
@@ -3458,6 +3503,7 @@ async fn run_single_session(
                                 let nz = st.pos_z + st.vel_z;
                                 let cfy = st.pos_y - 1.62;
                                 let lava_cliff_z = st.autolava.running && st.on_ground && !in_kb_grace && !in_lava
+                                    && !physics_sneak
                                     && is_lava_drop_unsafe(&st.world, st.pos_x, cfy, nz);
                                 let edge_block = lava_cliff_z || (physics_sneak && st.on_ground && !in_kb_grace
                                     && !has_solid_footprint(&st.world, st.pos_x, cfy - 0.08, nz));
@@ -3875,6 +3921,36 @@ async fn run_single_session(
                             }
                         }
 
+                        // Verify real server confirmation of previous lava scoop (SCOOP_OK vs SCOOP_MISS)
+                        if let Some((sent_ms, spos, before_lb, sdist)) = st.last_scoop_verify {
+                            let cur_lb: i32 = st.inventory.iter().take(36)
+                                .filter(|s| !s.empty && s.name.eq_ignore_ascii_case("lava_bucket"))
+                                .map(|s| s.count).sum();
+                            if cur_lb > before_lb {
+                                let msg = format!(
+                                    "OK lava @ ({},{},{}) d={:.2}m in {}ms (lava_buckets {}->{})",
+                                    spos[0], spos[1], spos[2], sdist, now_ms - sent_ms, before_lb, cur_lb
+                                );
+                                st.push_packet("in", "scoop_ok", &msg);
+                                st.log_runtime("SCOOP_OK", &msg);
+                                st.last_scoop_verify = None;
+                            } else if now_ms - sent_ms > 700 {
+                                let cur_nm = st.world.get_block_name(spos[0], spos[1], spos[2]).to_string();
+                                let cur_rid = st.world.get_runtime_id(spos[0], spos[1], spos[2]).unwrap_or(0);
+                                let mx = ((st.pos_x + spos[0] as f64 + 0.5) * 0.5).floor() as i32;
+                                let my = ((st.pos_y + spos[1] as f64 + 0.82) * 0.5).floor() as i32;
+                                let mz = ((st.pos_z + spos[2] as f64 + 0.5) * 0.5).floor() as i32;
+                                let mid_nm = st.world.get_block_name(mx, my, mz).to_string();
+                                let msg = format!(
+                                    "MISS lava @ ({},{},{}) d={:.2}m blk='{}'(rid={}) mid='{}'@({},{},{}) lava_buckets={}",
+                                    spos[0], spos[1], spos[2], sdist, cur_nm, cur_rid, mid_nm, mx, my, mz, cur_lb
+                                );
+                                st.push_packet("in", "scoop_miss", &msg);
+                                st.log_runtime("SCOOP_MISS", &msg);
+                                st.last_scoop_verify = None;
+                            }
+                        }
+
                         // Execute 2-stage AutoLava scoop (PROVEN from GeyserMC BedrockInventoryTransactionTranslator:
                         // case 1 CLICK_AIR ignores buckets! Buckets MUST use case 0 CLICK_BLOCK at the lava pos!
                         // Stage 0 (Tick N): settle smooth rotation + snap aim to lava surface (y+0.82) + equip empty bucket.
@@ -3886,7 +3962,7 @@ async fn run_single_session(
                                 st.autolava.skipped_sources.insert((ps.pos[0], ps.pos[1], ps.pos[2]));
                             } else if ps.stage == 0 {
                                 let rot_ready = (st.desired_yaw.is_none() && st.desired_pitch.is_none())
-                                    || (now_ms - ps.queued_at_ms >= 500);
+                                    || (now_ms - ps.queued_at_ms >= 900);
                                 if now_ms < ps.ready_at_ms || !rot_ready {
                                     st.pending_scoop = Some(ps);
                                 } else {
@@ -3905,7 +3981,7 @@ async fn run_single_session(
                                         st.desired_pitch = None;
                                         sync_hotbar_if_changed(&mut st, b_sl as u8, &mut post_pai_packets);
                                         ps.stage = 1;
-                                        ps.ready_at_ms = now_ms + 50; // Next tick: Java already has exact rot + held bucket!
+                                        ps.ready_at_ms = now_ms + 110; // Hold exact locked aim for 2 server ticks before firing BucketItem.use()!
                                         st.pending_scoop = Some(ps);
                                     } else if let Some(bag_idx) = (9..36).find(|&i| {
                                         !st.inventory[i].empty && st.inventory[i].name.eq_ignore_ascii_case("bucket")
@@ -3945,9 +4021,18 @@ async fn run_single_session(
                                         sync_hotbar_if_changed(&mut st, b_sl as u8, &mut post_pai_packets);
                                         ps.ready_at_ms = now_ms + 50;
                                         st.pending_scoop = Some(ps);
-                                    } else if st.world.is_lava_source(ps.pos[0], ps.pos[1], ps.pos[2]) {
+                                    } else if crate::features::autolava::AutoLavaEngine::is_scoopable_lava_source(
+                                        &st.world, ps.pos[0], ps.pos[1], ps.pos[2],
+                                    ) && crate::features::autolava::AutoLavaEngine::has_clear_fluid_los(
+                                        &st.world, st.pos_x, st.pos_y, st.pos_z, ps.pos[0], ps.pos[1], ps.pos[2],
+                                    ) {
                                         let (sl, item) = held_item_v4(&st);
                                         let ppos = [st.pos_x as f32, st.pos_y as f32, st.pos_z as f32];
+                                        let sdist = (dx * dx + dy * dy + dz * dz).sqrt();
+                                        let rid_now = st.world.get_runtime_id(ps.pos[0], ps.pos[1], ps.pos[2]).unwrap_or(0);
+                                        let lb_before: i32 = st.inventory.iter().take(36)
+                                            .filter(|s| !s.empty && s.name.eq_ignore_ascii_case("lava_bucket"))
+                                            .map(|s| s.count).sum();
                                         // PROVEN LIVE ON DONUTSMP/GEYSERMC (H6):
                                         // GeyserMC BedrockInventoryTransactionTranslator case 0 fires Java
                                         // BucketItem.use() cleanly ONLY when click_pos=[0,0,0] and block_rid=0!
@@ -3958,8 +4043,8 @@ async fn run_single_session(
                                             post_pai_packets.push(packets::encode_animate_swing(st.runtime_entity_id));
                                         }
                                         let msg = format!(
-                                            "SCOOP lava @ ({},{},{}) sl={} nm='{}' below='{}' above='{}' yaw={:.1} pitch={:.1} bot=({:.2},{:.2},{:.2})",
-                                            ps.pos[0], ps.pos[1], ps.pos[2], sl,
+                                            "SCOOP lava @ ({},{},{}) rid={} d={:.2}m sl={} nm='{}' below='{}' above='{}' yaw={:.1} pitch={:.1} bot=({:.2},{:.2},{:.2})",
+                                            ps.pos[0], ps.pos[1], ps.pos[2], rid_now, sdist, sl,
                                             st.world.get_block_name(ps.pos[0], ps.pos[1], ps.pos[2]),
                                             st.world.get_block_name(ps.pos[0], ps.pos[1] - 1, ps.pos[2]),
                                             st.world.get_block_name(ps.pos[0], ps.pos[1] + 1, ps.pos[2]),
@@ -3967,6 +4052,10 @@ async fn run_single_session(
                                         );
                                         st.push_packet("out", "scoop_lava", &msg);
                                         st.log_runtime("SCOOP_SEND", &msg);
+                                        st.last_scoop_verify = Some((now_ms, ps.pos, lb_before, sdist));
+                                        st.autolava.skipped_sources.insert((ps.pos[0], ps.pos[1], ps.pos[2]));
+                                    } else {
+                                        // Target changed into flowing lava / occluded before firing -> abort cleanly!
                                         st.autolava.skipped_sources.insert((ps.pos[0], ps.pos[1], ps.pos[2]));
                                     }
                                 }
@@ -4289,7 +4378,14 @@ async fn run_single_session(
                                 } else if now_ms >= st.sell_next_ms {
                                     match st.sell_phase {
                                         0 => {
-                                            let has_sellable = st.inventory.iter().take(36).any(|s| !s.empty && !is_protected_sell_item(&s.name));
+                                            let autolava_only = st.autolava.running;
+                                            let has_sellable = st.inventory.iter().take(36).any(|s| {
+                                                !s.empty && if autolava_only {
+                                                    s.name.eq_ignore_ascii_case("lava_bucket")
+                                                } else {
+                                                    !is_protected_sell_item(&s.name)
+                                                }
+                                            });
                                             if has_sellable || st.sell_once_requested {
                                                 if st.container_open && st.container_synced && st.sell_session_open && st.container_slots.len() >= 27 {
                                                     st.sell_phase = 2;
@@ -4343,12 +4439,19 @@ async fn run_single_session(
                                                 {
                                                     st.sell_next_cont_slot += 1;
                                                 }
+                                                let autolava_only = st.autolava.running;
                                                 let next_inv = if st.sell_next_cont_slot < max_put && !pay_due {
                                                     st.inventory
                                                         .iter()
                                                         .take(36)
                                                         .enumerate()
-                                                        .find(|(_, s)| !s.empty && !is_protected_sell_item(&s.name))
+                                                        .find(|(_, s)| {
+                                                            !s.empty && if autolava_only {
+                                                                s.name.eq_ignore_ascii_case("lava_bucket")
+                                                            } else {
+                                                                !is_protected_sell_item(&s.name)
+                                                            }
+                                                        })
                                                         .map(|(i, _)| i as u8)
                                                 } else {
                                                     None
@@ -4466,6 +4569,25 @@ async fn run_single_session(
                             last_auto_tick_ms = now_ms;
                             let bot_id_local = st.id.clone();
 
+                            // 0) Dead-bot Auto-Respawn watchdog: NEVER loop /bal or /order while dead on respawn screen!
+                            if st.health <= 0.0 && st.status == "spawned" {
+                                if st.runtime_entity_id != 0 && now_ms - st.last_auto_respawn_ms >= 2500 {
+                                    st.last_auto_respawn_ms = now_ms;
+                                    let pos = [st.pos_x as f32, st.pos_y as f32, st.pos_z as f32];
+                                    let rid = st.runtime_entity_id;
+                                    outgoing.push(packets::encode_respawn(pos, rid));
+                                    outgoing.push(packets::encode_player_action(rid, 7, [0, 0, 0], 0));
+                                }
+                                st.auto_order.cancel();
+                                st.pending_place = None;
+                                st.pending_scoop = None;
+                                st.goto_target = None;
+                                st.goto_goal = None;
+                                st.path.clear();
+                                st.sell_phase = 0;
+                                st.sell_once_requested = false;
+                            }
+
                             // 1) Safety Shield stranger check (respects Global Friends + .Geyser prefix + own bots)
                             let rad = st.safety.stranger_radius.max(4) as f64;
                             for pl in st.players.values() {
@@ -4488,7 +4610,7 @@ async fn run_single_session(
                             }
 
                             // 2A) Shared DonutSMP Auto-Order & Auto-AH State Machine (powers Auto-Lava & Auto-Builder!)
-                            if st.auto_order.is_active() && st.sell_phase == 0 && !st.sell_once_requested {
+                            if st.health > 0.0 && st.auto_order.is_active() && st.sell_phase == 0 && !st.sell_once_requested {
                                 let target_item = st
                                     .auto_order
                                     .job
@@ -4670,7 +4792,15 @@ async fn run_single_session(
                                                     st.autolava.stats.orders_placed = st.auto_order.orders_placed;
                                                 }
                                                 if !ok {
-                                                    st.autolava.order_retry_after_ms = now_ms + 12_000;
+                                                    st.autolava.order_fail_streak = st.autolava.order_fail_streak.saturating_add(1);
+                                                    let backoff_ms = match st.autolava.order_fail_streak {
+                                                        1 => 15_000,
+                                                        2 => 30_000,
+                                                        _ => 60_000,
+                                                    };
+                                                    st.autolava.order_retry_after_ms = now_ms + backoff_ms;
+                                                } else {
+                                                    st.autolava.order_fail_streak = 0;
                                                 }
                                                 st.autolava.state = if ok { "find_lava_sea".into() } else { "order_retry_wait".into() };
                                                 st.autolava.status_text = message;
@@ -4681,7 +4811,7 @@ async fn run_single_session(
                                                 } else {
                                                     let low_bal = message.to_ascii_lowercase().contains("enough")
                                                         || message.to_ascii_lowercase().contains("balance");
-                                                    st.autolava.dirt_retry_after_ms = now_ms + if low_bal { 180_000 } else { 60_000 };
+                                                    st.autolava.dirt_retry_after_ms = now_ms + if low_bal { 180_000 } else { 90_000 };
                                                 }
                                                 st.autolava.status_text = message;
                                             }
@@ -4689,9 +4819,7 @@ async fn run_single_session(
                                                 if ok && acquired > 0 {
                                                     st.autolava.stats.food_stacks_bought += 1;
                                                 } else {
-                                                    let low_bal = message.to_ascii_lowercase().contains("enough")
-                                                        || message.to_ascii_lowercase().contains("balance");
-                                                    st.autolava.food_retry_after_ms = now_ms + if low_bal { 180_000 } else { 60_000 };
+                                                    st.autolava.food_retry_after_ms = now_ms + 180_000;
                                                 }
                                                 st.autolava.status_text = message;
                                             }
@@ -4956,7 +5084,7 @@ async fn run_single_session(
                             }
 
                             // 4) Auto Lava tick (full DonutSMP /order buckets + /ah dirt & food + strict source scoop + /sell + Team Mode)
-                            if st.autolava.running && !st.auto_order.is_active() && st.pending_place.is_none() && st.pending_scoop.is_none() {
+                            if st.health > 0.0 && st.autolava.running && !st.auto_order.is_active() && st.pending_place.is_none() && st.pending_scoop.is_none() {
                                 let inv_snap = st.autolava_inv_snap();
                                 let sell_busy = st.sell_phase > 0 || st.sell_once_requested;
                                 let bx = st.pos_x;
@@ -5107,9 +5235,37 @@ async fn run_single_session(
                                         }
                                     }
                                     AutoLavaStep::BridgeAt(x, y, z) => {
-                                        let blk_sl = find_building_block_in_hotbar(&st.inventory)
-                                            .unwrap_or(st.selected_hotbar_slot.min(8));
-                                        try_bridge_place_smart(&mut st, [x, y, z], blk_sl, now_ms, block_reach_cfg);
+                                        if let Some(blk_sl) = find_building_block_in_hotbar(&st.inventory) {
+                                            try_bridge_place_smart(&mut st, [x, y, z], blk_sl, now_ms, block_reach_cfg);
+                                        } else if st.pending_stack_req.is_none() && !st.container_open {
+                                            // Bridge blocks are in inventory bag (9..35) -> swap into a safe hotbar slot!
+                                            const BRIDGE_NAMES: &[&str] = &[
+                                                "dirt", "cobblestone", "cobbled_deepslate", "netherrack", "stone", "deepslate",
+                                                "tuff", "andesite", "diorite", "granite", "sandstone", "planks", "basalt", "blackstone",
+                                            ];
+                                            if let Some(bag_idx) = (9..36.min(st.inventory.len())).find(|&i| {
+                                                let s = &st.inventory[i];
+                                                !s.empty && BRIDGE_NAMES.iter().any(|p| s.name.to_ascii_lowercase().contains(p))
+                                            }) {
+                                                let dst_hb = (0..9)
+                                                    .find(|&i| st.inventory[i].empty)
+                                                    .or_else(|| {
+                                                        (0..9).rev().find(|&i| {
+                                                            let nm = st.inventory[i].name.to_ascii_lowercase();
+                                                            nm != "bucket" && !is_food_item(&nm)
+                                                        })
+                                                    })
+                                                    .unwrap_or(8);
+                                                queue_inv_swap(
+                                                    &mut st,
+                                                    "hotbar_and_inventory",
+                                                    bag_idx as u8,
+                                                    "hotbar_and_inventory",
+                                                    dst_hb as u8,
+                                                    &mut outgoing,
+                                                );
+                                            }
+                                        }
                                     }
                                     AutoLavaStep::SellAll => {
                                         // Trigger real Auto-Sell Mode 1 state machine (no raw /sell spam!)
@@ -6302,30 +6458,74 @@ fn try_bridge_place_smart(
             return;
         }
     }
+    let sneaking_edge = now_ms < st.bridge_sneak_until_ms;
+    let eff_eye_y = if sneaking_edge { st.pos_y - 0.35 } else { st.pos_y };
     if let Some((ref_pos, face)) =
-        find_bridge_support_visible(&st.world, target, st.pos_x, st.pos_y, st.pos_z, max_reach)
+        find_bridge_support_visible(&st.world, target, st.pos_x, eff_eye_y, st.pos_z, max_reach)
     {
         st.goto_target = None;
         st.goto_goal = None;
         st.path.clear();
-        let sneaking_edge = now_ms < st.bridge_sneak_until_ms;
         queue_place_block_ext(st, ref_pos, face, hotbar_slot, now_ms, None, max_reach);
         if sneaking_edge {
-            st.bridge_sneak_until_ms = now_ms + 350;
+            st.bridge_sneak_until_ms = now_ms + 850;
             if let Some(ref mut pp) = st.pending_place {
                 pp.fake_sneak = true;
+                // Recompute aim pitch with exact sneaking eye height (feet_y + 1.27) so Java/Paper hits the side face cleanly!
+                let cpos = pp.click_pos;
+                let dx = (ref_pos[0] as f64 + cpos[0] as f64) - st.pos_x;
+                let dy = (ref_pos[1] as f64 + cpos[1] as f64) - eff_eye_y;
+                let dz = (ref_pos[2] as f64 + cpos[2] as f64) - st.pos_z;
+                let horiz = (dx * dx + dz * dz).sqrt().max(1e-4);
+                let syaw = quantize_gcd_rot(normalize_yaw((-dx).atan2(dz).to_degrees() as f32));
+                let spitch = quantize_gcd_rot((-dy).atan2(horiz).to_degrees().clamp(-89.5, 89.5) as f32);
+                pp.aim_yaw = syaw;
+                pp.aim_pitch = spitch;
+                st.desired_yaw = Some(syaw);
+                st.desired_pitch = Some(spitch);
             }
         }
         return;
     }
-    // No immediately visible face -> if a horizontal support exists (e.g. block under our feet),
-    // crouch-step to its overhang edge so the side face becomes legally visible (`front_dot > 0`)!
-    if let Some((ref_pos, face)) = find_bridge_support(&st.world, target) {
+    // No immediately visible face -> prefer the horizontal solid block directly under the bot's feet
+    // (snapping across the 0.299m AABB footprint if already creeping on the overhang!)
+    let mut bot_bx = st.pos_x.floor() as i32;
+    let bot_under_y = (st.pos_y - 1.62 + 0.05).floor() as i32 - 1;
+    let mut bot_bz = st.pos_z.floor() as i32;
+    if !st.world.is_solid(bot_bx, bot_under_y, bot_bz) {
+        let r = 0.299;
+        for &(cx, cz) in &[
+            (st.pos_x - r, st.pos_z), (st.pos_x + r, st.pos_z),
+            (st.pos_x, st.pos_z - r), (st.pos_x, st.pos_z + r),
+        ] {
+            let sx = cx.floor() as i32;
+            let sz = cz.floor() as i32;
+            if st.world.is_solid(sx, bot_under_y, sz) {
+                bot_bx = sx;
+                bot_bz = sz;
+                break;
+            }
+        }
+    }
+    let under_support = if target[1] == bot_under_y && st.world.is_solid(bot_bx, bot_under_y, bot_bz) {
+        let ddx = target[0] - bot_bx;
+        let ddz = target[2] - bot_bz;
+        match (ddx, ddz) {
+            (0, 1) => Some(([bot_bx, bot_under_y, bot_bz], 3u8)),
+            (0, -1) => Some(([bot_bx, bot_under_y, bot_bz], 2u8)),
+            (1, 0) => Some(([bot_bx, bot_under_y, bot_bz], 5u8)),
+            (-1, 0) => Some(([bot_bx, bot_under_y, bot_bz], 4u8)),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    if let Some((ref_pos, face)) = under_support.or_else(|| find_bridge_support(&st.world, target)) {
         if (2..=5).contains(&face) {
             let (nx, _, nz) = face_normal(face);
             let edge_x = ref_pos[0] as f64 + 0.5 + nx * 0.74;
             let edge_z = ref_pos[2] as f64 + 0.5 + nz * 0.74;
-            st.bridge_sneak_until_ms = now_ms + 650;
+            st.bridge_sneak_until_ms = now_ms + 850;
             st.path.clear();
             st.goto_goal = None;
             st.goto_target = Some((edge_x, st.pos_y, edge_z));
@@ -6540,15 +6740,17 @@ fn has_solid_footprint(world: &WorldTracker, x: f64, y: f64, z: f64) -> bool {
 /// Hard lava-fall guard for Auto-Lava: returns true if moving the player's AABB to `(x, feet_y, z)`
 /// would touch lava at body/feet level OR step off an unsupported edge above lava!
 fn is_lava_drop_unsafe(world: &WorldTracker, x: f64, feet_y: f64, z: f64) -> bool {
-    let r = 0.34;
+    let r = 0.32;
     let fy = (feet_y + 0.05).floor() as i32;
+    let under_nm = world.get_block_name(x.floor() as i32, fy - 1, z.floor() as i32);
+    let under_sunk = matches!(under_nm, "soul_sand" | "mud");
     let corners = [(x - r, z - r), (x + r, z - r), (x - r, z + r), (x + r, z + r), (x, z)];
     for &(cx, cz) in &corners {
         let bx = cx.floor() as i32;
         let bz = cz.floor() as i32;
         if world.is_lava_any(bx, fy, bz)
             || world.is_lava_any(bx, fy + 1, bz)
-            || world.is_lava_any(bx, fy - 1, bz)
+            || (under_sunk && world.is_lava_any(bx, fy - 1, bz))
         {
             return true;
         }
@@ -6668,7 +6870,10 @@ fn find_bridge_support_visible(
             continue;
         }
         let dot = norm[0] * vx + norm[1] * vy + norm[2] * vz;
-        if dot < -0.02 {
+        // When standing above a block sneaking out over its side face to bridge over air/lava,
+        // require >= 0.14m overhang past the edge so pitch quantization never clips the top face!
+        let min_dot = if (2..=5).contains(&face) && eye_y > ry as f64 + 1.0 { 0.14 } else { -0.02 };
+        if dot < min_dot {
             continue;
         }
         // Check no solid block blocks LOS from eyes to face click point (pull slightly off face into target air)
@@ -9752,5 +9957,126 @@ mod live_tests {
         assert_eq!(lines.len(), 5);
         assert_eq!(lines[0].1, "$ Money: 3M");
         assert_eq!(lines[4].1, "Playtime: 4h 12m");
+    }
+
+    #[test]
+    #[ignore]
+    fn live_donutsmp_autolava_bridge_and_full_source_only() {
+        let core = crate::manager::IsancCore::new(PathBuf::from("/home/ikhsan/Documents/isanc/data"))
+            .expect("core init");
+        let reach_cfg = core.store.read().unwrap().app_config.block_reach;
+        println!("[AUTOLAVA E2E] Starting with real app_config blockReach={:.2}m", reach_cfg);
+
+        let body = serde_json::json!({
+            "host": "Donutsmp.net",
+            "port": 19132,
+            "username": "Isan5",
+            "version": "1.26.60",
+            "offline": false,
+            "saveProfile": false
+        }).to_string();
+        let (st_code, resp) = crate::api::dispatch(&core, "POST", "/api/bot/connect", &body);
+        assert_eq!(st_code, 200);
+        let bid = serde_json::from_str::<serde_json::Value>(&resp).unwrap()["id"].as_str().unwrap().to_string();
+        if let Some(ba) = core.bots.read().unwrap().get(&bid).cloned() {
+            let mut st = ba.state.lock().unwrap();
+            st.auto_sell = false;
+            st.auto_pay = false;
+        }
+        let mut spawned = false;
+        for _sec in 1..=35 {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            let (_, raw) = crate::api::dispatch(&core, "GET", "/api/bots", "");
+            let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            if v[0]["status"] == "spawned" { spawned = true; break; }
+            if matches!(v[0]["status"].as_str(), Some("error" | "disconnected" | "offline")) {
+                println!("[AUTOLAVA E2E] early exit status={} err={} kick={}", v[0]["status"], v[0]["error"], v[0]["kickReason"]);
+                break;
+            }
+        }
+        assert!(spawned, "Isan5 did not spawn");
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        let bot_arc = core.bots.read().unwrap().get(&bid).cloned().unwrap();
+
+        // Start Auto-Lava with autoBridge=true, autoBuyDirt=true, autoBuyFood=false (fast test focus on bridging + full lava scoop!)
+        let cfg_json = serde_json::json!({
+            "autoBridge": true,
+            "autoBuyDirt": true,
+            "autoBuyFood": false,
+            "maxOrderAmount": 16,
+            "minBridgeBlocks": 16,
+            "rtpCommand": "/rtp nether",
+            "collectHalfInventory": true
+        }).to_string();
+        let (sc, sr) = crate::api::dispatch(&core, "POST", &format!("/api/bot/{}/autolava/start", bid), &cfg_json);
+        println!("[AUTOLAVA E2E] start -> {} {}", sc, sr);
+        assert_eq!(sc, 200);
+
+        let mut saw_bridge_ok = 0usize;
+        let mut saw_scoop_ok = 0usize;
+        let mut saw_scoop_send = 0usize;
+        let mut saw_scoop_miss = 0usize;
+        let mut saw_flowing_scoop = 0usize;
+        let mut saw_sell = 0usize;
+
+        for sec in 1..=150 {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            let st = bot_arc.state.lock().unwrap();
+            if st.status != "spawned" {
+                println!("[AUTOLAVA E2E t={}s] status changed to '{}' err='{}' kick='{}'", sec, st.status, st.error, st.kick_reason);
+                break;
+            }
+            let pok = st.packet_logs.iter().filter(|p| p.name == "place_ok").count();
+            let pfail = st.packet_logs.iter().filter(|p| p.name == "place_fail").count();
+            let ssend = st.packet_logs.iter().filter(|p| p.name == "scoop_lava").count();
+            let sok = st.packet_logs.iter().filter(|p| p.name == "scoop_ok").count();
+            let smiss = st.packet_logs.iter().filter(|p| p.name == "scoop_miss").count();
+            let bad_flow = st.packet_logs.iter()
+                .filter(|p| p.name == "scoop_lava" && (p.summary.contains("flowing_lava") || p.summary.contains("nm='air'")))
+                .count();
+            let inv = st.autolava_inv_snap();
+            saw_bridge_ok = pok;
+            saw_scoop_ok = sok;
+            saw_scoop_send = ssend;
+            saw_scoop_miss = smiss;
+            saw_flowing_scoop = bad_flow;
+            saw_sell = st.stats.sell_runs as usize;
+
+            if sec % 5 == 0 || pok > 0 && sec % 3 == 0 {
+                println!(
+                    "[AL t={:3}s] dim={} hp={:.0} pos=({:.1},{:.1},{:.1}) st='{}' eb={} lb={} dirt={} pok={} pfail={} scoop={}(ok={},miss={}) rtp={} sell={} txt='{}'",
+                    sec, st.world.dimension, st.health, st.pos_x, st.pos_y, st.pos_z,
+                    st.autolava.state, inv.empty_buckets, inv.lava_buckets, inv.bridge_blocks,
+                    pok, pfail, ssend, sok, smiss, st.autolava.stats.rtp_count, saw_sell,
+                    st.autolava.status_text
+                );
+            }
+            // Stop early once we have live-proven BOTH bridging over lava sea AND full-source scooping!
+            if pok >= 2 && sok >= 3 {
+                println!("[AUTOLAVA E2E] SUCCESS EARLY AT t={}s: bridge_ok={} scoop_ok={} (miss={})!", sec, pok, sok, smiss);
+                break;
+            }
+        }
+
+        {
+            let st = bot_arc.state.lock().unwrap();
+            println!("\n[AUTOLAVA E2E SUMMARY] bridge_ok={} scoop_send={} scoop_ok={} scoop_miss={} flowing_bad={} sell_runs={} rtp={}",
+                saw_bridge_ok, saw_scoop_send, saw_scoop_ok, saw_scoop_miss, saw_flowing_scoop, saw_sell, st.autolava.stats.rtp_count);
+            let mut pkts: Vec<_> = st.packet_logs.iter()
+                .filter(|p| matches!(p.name.as_str(), "place_block" | "place_ok" | "place_fail" | "place_skip" | "scoop_lava" | "scoop_ok" | "scoop_miss"))
+                .rev().take(30).collect();
+            pkts.reverse();
+            for p in pkts {
+                println!("  PKT {} {} {}", p.dir, p.name, p.summary);
+            }
+            for c in st.chat.iter().rev().take(15).rev() {
+                println!("  CHAT [{}] {}", c.source, c.message);
+            }
+        }
+        crate::api::dispatch(&core, "POST", &format!("/api/bot/{}/autolava/stop", bid), "{}");
+        core.shutdown();
+        assert_eq!(saw_flowing_scoop, 0, "MUST NEVER scoop flowing_lava!");
+        assert!(saw_scoop_ok >= 1, "Expected >= 1 confirmed full-lava SCOOP_OK!");
+        assert!(saw_bridge_ok >= 1, "Expected >= 1 confirmed dirt bridge PLACE_OK over Nether lava sea!");
     }
 }

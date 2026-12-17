@@ -506,7 +506,13 @@ impl AutoOrderEngine {
                     }
                 }
                 if matches.is_empty() {
-                    matches = find_cheapest_ah_listings(container_slots, &cfg.item_id, cfg.max_ah_listing_price, 1);
+                    // For ah_only bulk supplies (e.g., golden_carrot food / dirt), never pay stack price for 1x item!
+                    let fallback_min_cnt = if cfg.ah_only && cfg.preferred_ah_stack >= 8 {
+                        (cfg.preferred_ah_stack / 2).max(4)
+                    } else {
+                        1
+                    };
+                    matches = find_cheapest_ah_listings(container_slots, &cfg.item_id, cfg.max_ah_listing_price, fallback_min_cnt);
                 }
                 let pick_idx = (self.ah_round as usize).min(matches.len().saturating_sub(1));
                 if let Some(best) = matches.get(pick_idx) {

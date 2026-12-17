@@ -190,6 +190,14 @@ impl WorldTracker {
         self.chunks.len()
     }
 
+    #[cfg(test)]
+    pub fn insert_empty_chunk_for_test(&mut self, cx: i32, cz: i32) {
+        self.chunks.entry((cx, cz)).or_insert_with(|| ChunkColumn {
+            subchunks: HashMap::new(),
+            last_touch: 0,
+        });
+    }
+
     #[inline]
     pub fn has_chunk_at(&self, x: f64, z: f64) -> bool {
         let cx = (x.floor() as i32).div_euclid(16);
