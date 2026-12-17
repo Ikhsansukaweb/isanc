@@ -334,12 +334,14 @@ pub fn dispatch(core: &IsancCore, method: &str, raw_path: &str, body_str: &str) 
         let use_bot_id = req_id.or_else(|| saved_prof_id.clone());
         return match core.connect_bot(use_bot_id, cfg) {
             Ok(id) => {
-                // Apply profile flags (autoSell, autoPay, autoEat, autoReconnect, pacing, safety, automation) to live bot!
+                // Apply profile flags (autoSell, autoEat, autoReconnect, pacing, safety, automation) to live bot!
+                // NEVER auto-enable auto_pay on first bot launch — keep target pre-filled but OFF until user toggles ON!
                 if let Some(bot) = core.bots.read().unwrap().get(&id).cloned() {
                     let mut bs = bot.state.lock().unwrap();
                     bs.auto_sell = auto_sell;
                     bs.auto_sell_mode = auto_sell_mode;
-                    bs.auto_pay = auto_pay;
+                    bs.auto_pay = false;
+                    bs.auto_pay_next_ms = 0;
                     bs.auto_pay_target = auto_pay_target;
                     bs.auto_eat = auto_eat;
                     bs.auto_reconnect = auto_reconnect;
@@ -376,7 +378,30 @@ pub fn dispatch(core: &IsancCore, method: &str, raw_path: &str, body_str: &str) 
                 offline: p.offline,
                 proxy_id: p.proxy_id,
             };
-            if core.connect_bot(Some(p.id), cfg).is_ok() {
+            let p_auto_sell = p.auto_sell;
+            let p_auto_sell_mode = p.auto_sell_mode.clone();
+            let p_auto_pay_target = p.auto_pay_target.clone();
+            let p_auto_eat = p.auto_eat;
+            let p_auto_reconnect = p.auto_reconnect;
+            let p_afk = p.afk;
+            let p_pacing = p.pacing.clone();
+            let p_safety = p.safety.clone();
+            let p_automation = p.automation.clone();
+            if let Ok(bid) = core.connect_bot(Some(p.id), cfg) {
+                if let Some(bot) = core.bots.read().unwrap().get(&bid).cloned() {
+                    let mut bs = bot.state.lock().unwrap();
+                    bs.auto_sell = p_auto_sell;
+                    bs.auto_sell_mode = p_auto_sell_mode;
+                    bs.auto_pay = false; // Never auto-enable Auto-Pay on bot startup
+                    bs.auto_pay_next_ms = 0;
+                    bs.auto_pay_target = p_auto_pay_target;
+                    bs.auto_eat = p_auto_eat;
+                    bs.auto_reconnect = p_auto_reconnect;
+                    bs.afk = p_afk;
+                    bs.pacing = p_pacing;
+                    bs.safety = p_safety;
+                    bs.automation = p_automation;
+                }
                 started += 1;
             }
         }
@@ -937,7 +962,8 @@ pub fn dispatch(core: &IsancCore, method: &str, raw_path: &str, body_str: &str) 
                         st.auto_pay_target = t.trim().to_string();
                     }
                     if st.auto_pay && !st.auto_pay_target.is_empty() && (!was_on || st.auto_pay_next_ms == 0) {
-                        st.auto_pay_next_ms = chrono::Utc::now().timestamp_millis() + 1500;
+                        // Never auto-pay immediately when toggling ON — schedule full 10-minute interval!
+                        st.auto_pay_next_ms = chrono::Utc::now().timestamp_millis() + 10 * 60 * 1000;
                     }
                     let msg = if st.auto_pay {
                         if st.auto_pay_target.is_empty() {

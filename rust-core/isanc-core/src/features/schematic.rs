@@ -497,10 +497,15 @@ impl SchematicEngine {
                 built += 1;
                 continue;
             }
-            let is_wrong = world.is_solid(wx, wy, wz);
+            let is_foliage = !world.is_solid(wx, wy, wz)
+                && !matches!(
+                    cur_name.as_str(),
+                    "" | "air" | "cave_air" | "void_air" | "water" | "lava" | "flowing_water" | "flowing_lava"
+                );
+            let is_wrong = world.is_solid(wx, wy, wz) || is_foliage;
             if is_wrong {
                 wrong += 1;
-                if !self.easyplace.clear_wrong_blocks {
+                if !is_foliage && !self.easyplace.clear_wrong_blocks {
                     continue;
                 }
             }

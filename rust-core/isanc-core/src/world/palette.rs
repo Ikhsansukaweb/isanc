@@ -164,7 +164,13 @@ impl BlockPalette {
 
     #[inline]
     pub fn name(&self, runtime_id: u32) -> &str {
+        if runtime_id == self.air_runtime_id || runtime_id == self.air_hash {
+            return "air";
+        }
         let info = self.get(runtime_id);
+        if info.is_air() {
+            return "air";
+        }
         self.names
             .get(info.name_idx as usize)
             .map(|s| s.as_str())
@@ -354,7 +360,13 @@ impl SessionPalette {
 
     #[inline]
     pub fn name(&self, runtime_id: u32) -> &str {
+        if runtime_id == self.air_id {
+            return "air";
+        }
         let info = self.get(runtime_id);
+        if info.is_air() {
+            return "air";
+        }
         let idx = info.name_idx as usize;
         if let Some(nm) = PALETTE.names.get(idx) {
             return nm.as_str();
@@ -460,7 +472,7 @@ fn classify_custom_block(full_name: &str) -> (u8, u8) {
         flags |= 1u8 << 7;
     }
     if mat == 15 { flags = (1u8 << 3) | (1u8 << 5); } // water (non-solid, non-occluding)
-    if mat == 17 { flags = (1u8 << 4) | (1u8 << 2) | (1u8 << 5); } // lava
+    if short.contains("lava") { flags = (1u8 << 4) | (1u8 << 2) | (1u8 << 5); } // lava only (never fire/campfire!)
     (mat, flags)
 }
 

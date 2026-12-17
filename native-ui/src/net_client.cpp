@@ -312,6 +312,15 @@ bool BackendClient::parse_bots_json(const std::string& body, std::vector<BotSnap
             }
         }
 
+        const auto& sb = b.get("scoreboard");
+        if (sb.is_object()) {
+            s.scoreboardTitle = sb.get("title").as_str();
+            for (const auto& ln : sb.get("lines").arr) {
+                std::string txt = ln.is_object() ? ln.get("text").as_str() : ln.as_str();
+                if (!txt.empty()) s.scoreboardLines.push_back(std::move(txt));
+            }
+        }
+
         const auto& mf = b.get("modalForm");
         if (mf.is_object()) {
             s.modalForm.open = mf.get("open").as_bool();

@@ -48,6 +48,9 @@ pub mod id {
     pub const PLAYER_SKIN: u32 = 93;
     pub const MODAL_FORM_REQUEST: u32 = 100;
     pub const MODAL_FORM_RESPONSE: u32 = 101;
+    pub const REMOVE_OBJECTIVE: u32 = 106;
+    pub const SET_DISPLAY_OBJECTIVE: u32 = 107;
+    pub const SET_SCORE: u32 = 108;
     pub const UPDATE_BLOCK_SYNCED: u32 = 110;
     pub const MOVE_ENTITY_DELTA: u32 = 111;
     pub const SET_LOCAL_PLAYER_INITIALIZED: u32 = 113;
@@ -200,6 +203,7 @@ pub fn encode_subchunk_request(dimension: i32, origin: [i32; 3], offsets: &[[i8;
 pub fn encode_player_auth_input(
     pitch: f32,
     yaw: f32,
+    interact_rot: [f32; 2],
     position: [f32; 3],
     move_vec: [f32; 2],
     delta: [f32; 3],
@@ -293,8 +297,8 @@ pub fn encode_player_auth_input(
 
     w.write_var_u32(1); // input_mode = mouse
     w.write_var_u32(0); // play_mode = normal
-    w.write_zigzag32(1); // interaction_model = crosshair
-    w.write_vec2f([pitch, yaw]); // interact_rotation
+    w.write_zigzag32(1); // interaction_model = crosshair (zigzag32 in 1.26.60!)
+    w.write_vec2f(interact_rot); // interact_rotation
     w.write_var_u64(tick);
     w.write_vec3f(delta);
     if let Some(tx) = transaction_body {
@@ -488,13 +492,42 @@ pub fn encode_inventory_transaction_use_item_hand(
     click_pos: [f32; 3],
     block_runtime_id: u32,
 ) -> Vec<u8> {
+    encode_inventory_transaction_use_item_full(
+        action_type,
+        1, // trigger_type = player_input
+        block_pos,
+        face,
+        hotbar_slot,
+        hand,
+        held_item,
+        player_pos,
+        click_pos,
+        block_runtime_id,
+        0, // client_prediction = failure
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn encode_inventory_transaction_use_item_full(
+    action_type: i32,
+    trigger_type: u8,
+    block_pos: [i32; 3],
+    face: u8,
+    hotbar_slot: i32,
+    hand: u8,
+    held_item: ItemV4Ref<'_>,
+    player_pos: [f32; 3],
+    click_pos: [f32; 3],
+    block_runtime_id: u32,
+    client_prediction: u8,
+) -> Vec<u8> {
     let mut w = Writer::with_capacity(96);
     w.write_zigzag32(0); // legacy_request_id
     w.write_bool(false); // legacy_transactions = None
     w.write_var_u32(2); // item_use
     w.write_var_u32(0); // actions = empty
     w.write_zigzag32(action_type);
-    w.write_u8(1); // trigger_type = player_input
+    w.write_u8(trigger_type);
     w.write_zigzag32(block_pos[0]);
     w.write_zigzag32(block_pos[1]);
     w.write_zigzag32(block_pos[2]);
@@ -505,7 +538,7 @@ pub fn encode_inventory_transaction_use_item_hand(
     w.write_vec3f(player_pos);
     w.write_vec3f(click_pos);
     w.write_var_u32(block_runtime_id);
-    w.write_u8(0); // client_prediction = failure (proven live on GeyserMC/DonutSMP 1.26.60!)
+    w.write_u8(client_prediction);
     w.write_u8(0); // client_cooldown_state = off
     wrap_packet(id::INVENTORY_TRANSACTION, w.as_slice())
 }
@@ -1785,16 +1818,16 @@ pub fn decode_inventory_slot(body: &[u8]) -> Result<(i32, u32, DecodedItem)> {
     let mut r = Reader::new(body);
     let window_id = r.read_var_u32()? as i32;
     let slot = r.read_var_u32()?;
-    // option<FullContainerName>
+    // Official Bedrock v975 / 1.26.60 InventorySlotPacket layout:
+    // option<FullContainerName> + option<ItemV4 storage_item> + ItemV4 item
     if r.read_bool()? {
         let _cid = r.read_u8()?;
         if r.read_bool()? {
             r.skip(4)?; // dynamic_container_id
         }
     }
-    // option<ItemV4> storage_item
     if r.read_bool()? {
-        let _ = decode_item_v4(&mut r)?;
+        let _storage_item = decode_item_v4(&mut r)?;
     }
     let item = decode_item_v4(&mut r)?;
     Ok((window_id, slot, item))
@@ -1852,6 +1885,115 @@ pub fn decode_move_entity_delta(body: &[u8]) -> Result<DecodedMoveDelta> {
     })
 }
 
+#[derive(Debug, Clone)]
+pub struct DecodedDisplayObjective {
+    pub display_slot: String,
+    pub objective_name: String,
+    pub display_name: String,
+    pub criteria_name: String,
+    pub sort_order: i32,
+}
+
+#[derive(Debug, Clone)]
+pub struct DecodedScoreEntry {
+    pub entry_type: u32, // 0=remove, 1=player, 2=entity, 3=fake_player
+    pub scoreboard_id: i64,
+    pub objective_name: String,
+    pub score: i32,
+    pub custom_name: String,
+    pub entity_unique_id: i64,
+}
+
+pub fn decode_remove_objective(body: &[u8]) -> Result<String> {
+    let mut r = Reader::new(body);
+    r.read_string()
+}
+
+pub fn decode_set_display_objective(body: &[u8]) -> Result<DecodedDisplayObjective> {
+    let mut r = Reader::new(body);
+    let display_slot = r.read_string()?;
+    let objective_name = r.read_string()?;
+    let display_name = r.read_string()?;
+    let criteria_name = r.read_string()?;
+    let sort_order = r.read_zigzag32()?;
+    Ok(DecodedDisplayObjective {
+        display_slot,
+        objective_name,
+        display_name,
+        criteria_name,
+        sort_order,
+    })
+}
+
+/// Decode Bedrock 1.26.60+ (`v2168` and `v2168_hotfix4`) `set_score` (packet 108).
+pub fn decode_set_score(body: &[u8]) -> Result<Vec<DecodedScoreEntry>> {
+    decode_set_score_inner(body, false).or_else(|_| decode_set_score_inner(body, true))
+}
+
+fn decode_set_score_inner(body: &[u8], hotfix4_double_opt: bool) -> Result<Vec<DecodedScoreEntry>> {
+    let mut r = Reader::new(body);
+    let cnt = r.read_var_u32()?.min(256) as usize;
+    let mut out = Vec::with_capacity(cnt);
+    for _ in 0..cnt {
+        let entry_type = r.read_var_u32()?;
+        let _entry_type_name = r.read_string()?;
+        let scoreboard_id = r.read_zigzag64()?;
+        match entry_type {
+            0 => {
+                let objective_name = if hotfix4_double_opt {
+                    if r.read_bool()? && r.read_bool()? {
+                        r.read_string()?
+                    } else {
+                        String::new()
+                    }
+                } else if r.read_bool()? {
+                    r.read_string()?
+                } else {
+                    String::new()
+                };
+                out.push(DecodedScoreEntry {
+                    entry_type,
+                    scoreboard_id,
+                    objective_name,
+                    score: 0,
+                    custom_name: String::new(),
+                    entity_unique_id: 0,
+                });
+            }
+            3 => {
+                let objective_name = r.read_string()?;
+                let score = r.read_i32_le()?;
+                let custom_name = r.read_string()?;
+                out.push(DecodedScoreEntry {
+                    entry_type,
+                    scoreboard_id,
+                    objective_name,
+                    score,
+                    custom_name,
+                    entity_unique_id: 0,
+                });
+            }
+            _ => {
+                let objective_name = r.read_string()?;
+                let score = r.read_i32_le()?;
+                let entity_unique_id = r.read_zigzag64()?;
+                out.push(DecodedScoreEntry {
+                    entry_type,
+                    scoreboard_id,
+                    objective_name,
+                    score,
+                    custom_name: String::new(),
+                    entity_unique_id,
+                });
+            }
+        }
+    }
+    if r.remaining() != 0 {
+        anyhow::bail!("trailing {} bytes in set_score", r.remaining());
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1876,5 +2018,50 @@ mod tests {
         assert_eq!(decoded.1[1], "^^^^^^^^^^^^^^^");
         assert_eq!(decoded.1[2], "Enter Search");
         assert_eq!(decoded.1[3], "DonutSMP");
+    }
+
+    #[test]
+    fn scoreboard_packets_decode_cleanly() {
+        // 1) SET_DISPLAY_OBJECTIVE
+        let mut w = Writer::with_capacity(64);
+        w.write_string("sidebar");
+        w.write_string("donut_sb");
+        w.write_string("§b§lDonutSMP");
+        w.write_string("dummy");
+        w.write_zigzag32(1); // descending
+        let obj = decode_set_display_objective(w.as_slice()).unwrap();
+        assert_eq!(obj.display_slot, "sidebar");
+        assert_eq!(obj.objective_name, "donut_sb");
+        assert_eq!(obj.display_name, "§b§lDonutSMP");
+        assert_eq!(obj.sort_order, 1);
+
+        // 2) SET_SCORE (fake_player + remove)
+        let mut ws = Writer::with_capacity(128);
+        ws.write_var_u32(2);
+        // Entry 1: fake_player
+        ws.write_var_u32(3);
+        ws.write_string("fake_player");
+        ws.write_zigzag64(10);
+        ws.write_string("donut_sb");
+        ws.write_i32_le(5);
+        ws.write_string("§aMoney: §f$3M");
+        // Entry 2: remove
+        ws.write_var_u32(0);
+        ws.write_string("remove");
+        ws.write_zigzag64(11);
+        ws.write_bool(true);
+        ws.write_string("donut_sb");
+        let entries = decode_set_score(ws.as_slice()).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].entry_type, 3);
+        assert_eq!(entries[0].score, 5);
+        assert_eq!(entries[0].custom_name, "§aMoney: §f$3M");
+        assert_eq!(entries[1].entry_type, 0);
+        assert_eq!(entries[1].scoreboard_id, 11);
+
+        // 3) REMOVE_OBJECTIVE
+        let mut wr = Writer::with_capacity(16);
+        wr.write_string("donut_sb");
+        assert_eq!(decode_remove_objective(wr.as_slice()).unwrap(), "donut_sb");
     }
 }

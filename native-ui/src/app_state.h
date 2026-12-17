@@ -279,6 +279,8 @@ struct BotSnapshot {
     std::vector<InvSlot> containerSlots;
     SignEditorInfo signEditor;
     ModalFormInfo modalForm;
+    std::string scoreboardTitle;
+    std::vector<std::string> scoreboardLines;
 
     std::vector<NearbyPlayer> nearbyPlayers;
     BotPacing pacing;

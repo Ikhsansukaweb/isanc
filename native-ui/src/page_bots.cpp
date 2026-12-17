@@ -632,6 +632,47 @@ static void render_subtab_main(UiState& ui, const BotSnapshot& b, const BackendS
 
     ImGui::Spacing();
 
+    {
+        std::string sb_hdr = std::string(FA_LIST) + "  " + (b.scoreboardTitle.empty() ? "Server Scoreboard" : b.scoreboardTitle);
+        if (BeginCard("##bot_scoreboard", sb_hdr.c_str(), ImVec2(col_w, 0))) {
+            if (b.scoreboardLines.empty()) {
+                ImGui::TextColored(g_theme.text_muted, "No server scoreboard data yet.");
+            } else {
+                for (const auto& raw_line : b.scoreboardLines) {
+                    std::string low = raw_line;
+                    for (char& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                    ImVec4 col = g_theme.text_primary;
+                    if (low.find("money") != std::string::npos || low.find("balance") != std::string::npos || low.find('$') != std::string::npos) {
+                        col = g_theme.online;
+                    } else if (low.find("shard") != std::string::npos || low.find("coin") != std::string::npos || low.find("gem") != std::string::npos) {
+                        col = g_theme.accent_hover;
+                    } else if (low.find("death") != std::string::npos) {
+                        col = g_theme.danger;
+                    } else if (low.find("kill") != std::string::npos || low.find("playtime") != std::string::npos || low.find("time") != std::string::npos) {
+                        col = g_theme.warning;
+                    }
+                    auto sep = raw_line.find(':');
+                    if (sep != std::string::npos && sep > 0 && sep + 1 < raw_line.size()) {
+                        std::string k = raw_line.substr(0, sep);
+                        std::string v = raw_line.substr(sep + 1);
+                        while (!v.empty() && v.front() == ' ') v.erase(v.begin());
+                        ImGui::TextColored(g_theme.text_muted, "%s", k.c_str());
+                        float vw = ImGui::CalcTextSize(v.c_str()).x;
+                        float rx = ImGui::GetWindowContentRegionMax().x - vw;
+                        if (rx > ImGui::GetCursorPosX()) ImGui::SameLine(rx);
+                        else ImGui::SameLine();
+                        ImGui::TextColored(col, "%s", v.c_str());
+                    } else {
+                        ImGui::TextColored(col, "%s", raw_line.c_str());
+                    }
+                }
+            }
+        }
+        EndCard();
+    }
+
+    ImGui::Spacing();
+
     if (BeginCard("##bot_quick_prefs", FA_GEAR "  Automation", ImVec2(col_w, 0))) {
         float rx = ImGui::GetWindowContentRegionMax().x - 42.0f;
         auto trow = [&](const char* lbl, const char* id, bool val, auto on_toggle) {
@@ -3143,7 +3184,7 @@ static void render_subtab_profile(UiState& ui, const BotSnapshot& b, const Backe
                     p.obj["offline"] = mini_json::Value::make_bool(pr.offline);
                     if (!pr.proxyId.empty()) p.obj["proxyId"] = mini_json::Value::make_str(pr.proxyId);
                     p.obj["autoSell"] = mini_json::Value::make_bool(pr.autoSell);
-                    p.obj["autoPay"] = mini_json::Value::make_bool(pr.autoPay);
+                    p.obj["autoPay"] = mini_json::Value::make_bool(false); // Never enable Auto-Pay on initial bot launch
                     p.obj["autoPayTarget"] = mini_json::Value::make_str(pr.autoPayTarget);
                     g_backend.post_async("/api/bot/connect", p);
                     ui.show_toast(("Starting " + pr.username).c_str());
