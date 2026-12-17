@@ -230,6 +230,10 @@ impl SchematicEngine {
         }
     }
 
+    pub fn skip_pos(&mut self, pos: [i32; 3], until_ms: i64) {
+        self.skipped_until.insert(pos, until_ms);
+    }
+
     pub fn load_file(&mut self, schematics_dir: &Path, file_name: &str) -> Result<usize, String> {
         let safe_name = Path::new(file_name)
             .file_name()
@@ -639,7 +643,13 @@ impl SchematicEngine {
         // Pass A: Find a reachable candidate right now with valid AutoRotate Verified placement (or wrong block to clear)
         for cand in candidates.iter().filter(|c| c.has_material && c.dist_sq <= coarse_reach_sq) {
             if cand.is_wrong_block {
-                if cand.dist_sq > (max_reach + 0.5).powi(2) {
+                // Measure distance to the nearest point on the block AABB (matches start_break_task_ext face reach!)
+                // and require strictly <= max_reach - 0.12 so BreakWrong NEVER spams "out of reach" when blockReach=3.0!
+                let nx = bot_x.clamp(cand.world_pos[0] as f64, cand.world_pos[0] as f64 + 1.0);
+                let ny = bot_y.clamp(cand.world_pos[1] as f64, cand.world_pos[1] as f64 + 1.0);
+                let nz = bot_z.clamp(cand.world_pos[2] as f64, cand.world_pos[2] as f64 + 1.0);
+                let face_d = ((nx - bot_x).powi(2) + (ny - bot_y).powi(2) + (nz - bot_z).powi(2)).sqrt();
+                if face_d > (max_reach - 0.12).max(2.1) {
                     continue;
                 }
                 if self.easyplace.team_mode {
@@ -694,7 +704,7 @@ impl SchematicEngine {
             let [tx, ty, tz] = best.world_pos;
             let blk = &self.blocks[best.block_idx];
             let overlaps = overlaps_pos(bot_x, bot_y, bot_z, best.world_pos);
-            let stand = find_stand_for_block(self, world, tx, ty, tz, blk, bot_x, bot_y, bot_z, org.y, max_reach);
+            let stand = find_stand_for_block(self, world, tx, ty, tz, blk, best.is_wrong_block, bot_x, bot_y, bot_z, org.y, max_reach);
             let h_dist = ((stand.0 - bot_x).powi(2) + (stand.2 - bot_z).powi(2)).sqrt();
             let v_dist = ((stand.1 + 1.62) - bot_y).abs();
             // Only consider "already arrived" when genuinely centered on stand (<0.45m) AND not overlapping target!
@@ -739,7 +749,7 @@ impl SchematicEngine {
         if let Some(best) = candidates.iter().find(|c| c.has_material) {
             let [tx, ty, tz] = best.world_pos;
             let blk = &self.blocks[best.block_idx];
-            let stand = find_stand_for_block(self, world, tx, ty, tz, blk, bot_x, bot_y, bot_z, org.y, max_reach);
+            let stand = find_stand_for_block(self, world, tx, ty, tz, blk, best.is_wrong_block, bot_x, bot_y, bot_z, org.y, max_reach);
             let h_dist = ((stand.0 - bot_x).powi(2) + (stand.2 - bot_z).powi(2)).sqrt();
             if h_dist >= 0.45 {
                 self.last_action_ms = now_ms;
@@ -1206,6 +1216,7 @@ fn find_stand_for_block(
     ty: i32,
     tz: i32,
     blk: &SchematicBlock,
+    for_break: bool,
     bot_x: f64,
     bot_y: f64,
     bot_z: f64,
@@ -1238,14 +1249,21 @@ fn find_stand_for_block(
                         let cy_eye = sy as f64 + 1.62;
                         let cz = sz as f64 + 0.5;
                         // Never pick a stand cell whose center overlaps the target block!
-                        if overlaps_pos(cx, cy_eye, cz, [tx, ty, tz]) {
+                        if !for_break && overlaps_pos(cx, cy_eye, cz, [tx, ty, tz]) {
                             continue;
                         }
-                        let strict_ok = solve_autorotate_verified_ex(engine, world, [tx, ty, tz], blk, cx, cy_eye, cz, eff_reach, true).is_some();
-                        let loose_ok = if strict_ok {
-                            true
+                        let (strict_ok, loose_ok) = if for_break {
+                            let nx = cx.clamp(tx as f64, tx as f64 + 1.0);
+                            let ny = cy_eye.clamp(ty as f64, ty as f64 + 1.0);
+                            let nz = cz.clamp(tz as f64, tz as f64 + 1.0);
+                            let fd = ((nx - cx).powi(2) + (ny - cy_eye).powi(2) + (nz - cz).powi(2)).sqrt();
+                            let in_r = fd <= (eff_reach - 0.18).max(2.0);
+                            let los = in_r && has_clear_face_los(world, cx, cy_eye, cz, nx, ny, nz, [tx, ty, tz], [tx, ty, tz]);
+                            (los, in_r)
                         } else {
-                            solve_autorotate_verified_ex(engine, world, [tx, ty, tz], blk, cx, cy_eye, cz, eff_reach, false).is_some()
+                            let s_ok = solve_autorotate_verified_ex(engine, world, [tx, ty, tz], blk, cx, cy_eye, cz, eff_reach, true).is_some();
+                            let l_ok = s_ok || solve_autorotate_verified_ex(engine, world, [tx, ty, tz], blk, cx, cy_eye, cz, eff_reach, false).is_some();
+                            (s_ok, l_ok)
                         };
                         let d_bot = ((cx - bot_x).powi(2) + (cz - bot_z).powi(2)).sqrt();
                         let d_blk = ((cx - (tx as f64 + 0.5)).powi(2) + (cz - (tz as f64 + 0.5)).powi(2)).sqrt();
@@ -1816,5 +1834,40 @@ mod tests {
         let solved = solve_autorotate_verified(&eng, &world2, [0, 64, 0], &st, -1.5, 65.62, 0.5, 4.35)
             .expect("west side solves with 0 deg crosshair deviation");
         assert!((solved.aim_yaw - (-90.0)).abs() < 1.0);
+    }
+
+    #[test]
+    fn autobuilder_break_wrong_honors_3m_block_reach_without_out_of_reach_spam() {
+        let mut world = WorldTracker::new();
+        let stone = PALETTE.find_first_state("stone").unwrap_or(1);
+        let dirt = PALETTE.find_first_state("dirt").unwrap_or(2);
+        for x in 0..=6 {
+            for z in -2..=2 {
+                world.set_block(x, 63, z, stone);
+            }
+        }
+        // Wrong block occupying schematic cell (4, 64, 0)
+        world.set_block(4, 64, 0, dirt);
+        let mut eng = SchematicEngine::new();
+        eng.blocks = vec![SchematicBlock {
+            x: 0,
+            y: 0,
+            z: 0,
+            name: "cobblestone".into(),
+            props: HashMap::new(),
+        }];
+        eng.size = (1, 1, 1);
+        eng.origin = Some(SchematicOrigin { x: 4, y: 64, z: 0 });
+        eng.state = "building".into();
+        let avail = HashSet::new();
+
+        // Bot stands at x=0.5 (face distance to (4,64,0) is 3.5m > 3.0m blockReach!).
+        // MUST walk closer instead of emitting BreakWrong that would spam "out of reach"!
+        let act = eng.tick(1000, "bot1", &world, 0.5, 65.62, 0.5, 3.0, &avail, None);
+        assert!(matches!(act, AutoBuildAction::WalkTo(..)), "expected WalkTo closer for wrong block at 3.5m, got {:?}", act);
+
+        // Once bot walks to x=2.0 (face distance ~2.0m <= 2.88m), BreakWrong fires cleanly!
+        let act2 = eng.tick(2000, "bot1", &world, 2.0, 65.62, 0.5, 3.0, &avail, None);
+        assert!(matches!(act2, AutoBuildAction::BreakWrong([4, 64, 0])), "expected BreakWrong at 2.0m, got {:?}", act2);
     }
 }

@@ -2382,6 +2382,11 @@ async fn run_single_session(
                                                 format!("#{}", e.entity_unique_id)
                                             };
                                             if !label.is_empty() {
+                                                if label.contains('$') {
+                                                    if let Some(bal) = crate::features::autoorder::parse_money_text(&label) {
+                                                        st.autolava.on_balance_detected(bal);
+                                                    }
+                                                }
                                                 st.scoreboard.entries.insert(e.scoreboard_id, (e.score, label));
                                             }
                                         }
@@ -4674,7 +4679,9 @@ async fn run_single_session(
                                                 if ok && acquired > 0 {
                                                     st.autolava.stats.dirt_stacks_bought += 1;
                                                 } else {
-                                                    st.autolava.dirt_retry_after_ms = now_ms + 25_000;
+                                                    let low_bal = message.to_ascii_lowercase().contains("enough")
+                                                        || message.to_ascii_lowercase().contains("balance");
+                                                    st.autolava.dirt_retry_after_ms = now_ms + if low_bal { 180_000 } else { 60_000 };
                                                 }
                                                 st.autolava.status_text = message;
                                             }
@@ -4682,7 +4689,9 @@ async fn run_single_session(
                                                 if ok && acquired > 0 {
                                                     st.autolava.stats.food_stacks_bought += 1;
                                                 } else {
-                                                    st.autolava.food_retry_after_ms = now_ms + 25_000;
+                                                    let low_bal = message.to_ascii_lowercase().contains("enough")
+                                                        || message.to_ascii_lowercase().contains("balance");
+                                                    st.autolava.food_retry_after_ms = now_ms + if low_bal { 180_000 } else { 60_000 };
                                                 }
                                                 st.autolava.status_text = message;
                                             }
@@ -4764,10 +4773,21 @@ async fn run_single_session(
                                         }
                                     }
                                     AutoBuildAction::BreakWrong(pos) => {
-                                        if let Some(best_pick) = find_best_tool_in_hotbar(&st.inventory, "pickaxe") {
-                                            sync_hotbar_if_changed(&mut st, best_pick, &mut outgoing);
+                                        let bname = st.world.get_block_name(pos[0], pos[1], pos[2]).to_ascii_lowercase();
+                                        let tool_kind = if bname.contains("log") || bname.contains("plank") || bname.contains("wood") || bname.contains("chest") || bname.contains("fence") {
+                                            "axe"
+                                        } else if bname.contains("dirt") || bname.contains("grass_block") || bname.contains("sand") || bname.contains("gravel") || bname.contains("soul") || bname.contains("clay") {
+                                            "shovel"
+                                        } else {
+                                            "pickaxe"
+                                        };
+                                        if let Some(best_tool) = find_best_tool_in_hotbar(&st.inventory, tool_kind) {
+                                            sync_hotbar_if_changed(&mut st, best_tool, &mut outgoing);
                                         }
-                                        start_break_task_ext(&mut st, pos, None, now_ms, block_reach_cfg, false, &mut outgoing);
+                                        let started = start_break_task_ext(&mut st, pos, None, now_ms, block_reach_cfg, false, &mut outgoing);
+                                        if !started {
+                                            st.schematic.skip_pos(pos, now_ms + 2500);
+                                        }
                                     }
                                     AutoBuildAction::PlaceVerified(solved) => {
                                         let ret_slot = st.schematic.easyplace.return_hotbar_slot.min(8);
@@ -5013,7 +5033,7 @@ async fn run_single_session(
                                             reserve_balance: 0,
                                             collect_half_inventory: false,
                                             max_ah_listing_price: ac.max_food_stack_price,
-                                            preferred_ah_stack: 32,
+                                            preferred_ah_stack: 8,
                                             try_ah_first: true,
                                             ah_only: true,
                                         };
@@ -6029,6 +6049,10 @@ fn estimate_break_duration_ms(block_name: &str, held_name: &str) -> i64 {
         || b.contains("poppy")
         || b.contains("dead_bush")
         || b.contains("bush")
+        || b.contains("roots")
+        || b.contains("sprouts")
+        || b.contains("fungus")
+        || b.contains("mushroom")
         || b.contains("leaf_litter")
         || b.contains("sapling")
         || b.contains("torch")
@@ -6041,10 +6065,10 @@ fn estimate_break_duration_ms(block_name: &str, held_name: &str) -> i64 {
         return if is_pick && fast_tier { 200 } else { 450 };
     }
     if b.contains("grass_block") || b.contains("mycelium") || b.contains("podzol") {
-        return if is_shovel && fast_tier { 240 } else if is_shovel { 420 } else { 980 };
+        return if is_shovel && fast_tier { 240 } else if is_shovel { 420 } else { 1150 };
     }
     if b.contains("dirt") || b.contains("sand") || b.contains("gravel") || b.contains("clay") || b.contains("soul") {
-        return if is_shovel && fast_tier { 220 } else if is_shovel { 380 } else { 850 };
+        return if is_shovel && fast_tier { 220 } else if is_shovel { 380 } else { 1050 };
     }
     if b.contains("obsidian") || b.contains("ancient_debris") {
         return if is_pick && fast_tier { 9500 } else { 25000 };
@@ -6058,8 +6082,8 @@ fn estimate_break_duration_ms(block_name: &str, held_name: &str) -> i64 {
     if b.contains("stone") || b.contains("cobble") || b.contains("ore") || b.contains("brick") || b.contains("granite") || b.contains("andesite") || b.contains("diorite") || b.contains("tuff") || b.contains("basalt") || b.contains("terracotta") || b.contains("concrete") {
         return if is_pick && fast_tier { 420 } else if is_pick { 850 } else { 7500 };
     }
-    if b.contains("log") || b.contains("plank") || b.contains("wood") || b.contains("chest") || b.contains("fence") {
-        return if is_axe && fast_tier { 450 } else if is_axe { 850 } else { 2800 };
+    if b.contains("log") || b.contains("plank") || b.contains("wood") || b.contains("chest") || b.contains("fence") || b.contains("stem") {
+        return if is_axe && fast_tier { 450 } else if is_axe { 900 } else { 3350 };
     }
     if b.contains("leaves") || b.contains("wool") || b.contains("snow") {
         return 350;
@@ -6085,20 +6109,15 @@ fn start_break_task_ext(
     max_reach: f64,
     continuous_hold: bool,
     outgoing: &mut Vec<Vec<u8>>,
-) {
-    // Strict survival BlockReach (GeyserMC / Java compatible)
-    let reach = ((pos[0] as f64 + 0.5 - st.pos_x).powi(2)
-        + (pos[1] as f64 + 0.5 - st.pos_y).powi(2)
-        + (pos[2] as f64 + 0.5 - st.pos_z).powi(2))
-    .sqrt();
-    if reach > max_reach {
-        if !continuous_hold {
-            st.push_chat(true, "Break", &format!("Target ({},{},{}) is out of reach ({:.1}m > {:.1}m).", pos[0], pos[1], pos[2], reach, max_reach), vec![]);
-        }
-        return;
-    }
-    if !st.world.is_solid(pos[0], pos[1], pos[2]) {
-        return;
+) -> bool {
+    let bname_now = st.world.get_block_name(pos[0], pos[1], pos[2]);
+    let breakable = st.world.is_solid(pos[0], pos[1], pos[2])
+        || !matches!(
+            bname_now,
+            "" | "air" | "cave_air" | "void_air" | "water" | "lava" | "flowing_water" | "flowing_lava"
+        );
+    if !breakable {
+        return false;
     }
     let face = face_opt.filter(|&f| f <= 5).unwrap_or_else(|| pick_open_face(&st.world, pos, st.pos_x, st.pos_y, st.pos_z));
     let cpos = face_click_pos(face);
@@ -6106,11 +6125,20 @@ fn start_break_task_ext(
     let aim_y = pos[1] as f64 + cpos[1] as f64;
     let aim_z = pos[2] as f64 + cpos[2] as f64;
 
+    // Strict survival BlockReach measured to the clicked block face (matches real Java/Bedrock & queue_place_block_ext!)
+    let reach = ((aim_x - st.pos_x).powi(2) + (aim_y - st.pos_y).powi(2) + (aim_z - st.pos_z).powi(2)).sqrt();
+    if reach > max_reach + 0.08 {
+        if !continuous_hold {
+            st.push_chat(true, "Break", &format!("Target ({},{},{}) is out of reach ({:.1}m > {:.1}m).", pos[0], pos[1], pos[2], reach, max_reach), vec![]);
+        }
+        return false;
+    }
+
     if !continuous_hold && !has_line_of_sight(&st.world, st.pos_x, st.pos_y, st.pos_z, aim_x, aim_y, aim_z) {
         let msg = format!("no_los ({},{},{}) f={} bot=({:.2},{:.2},{:.2})", pos[0], pos[1], pos[2], face, st.pos_x, st.pos_y, st.pos_z);
         st.push_packet("out", "break_skip", &msg);
         st.log_runtime("BREAK_SKIP", &msg);
-        return;
+        return false;
     }
 
     let (dyaw, dpitch) = if continuous_hold && st.sell_axe_active {
@@ -6143,7 +6171,7 @@ fn start_break_task_ext(
     if st.world.is_water(st.pos_x.floor() as i32, st.pos_y.floor() as i32, st.pos_z.floor() as i32) {
         est_ms *= 5.0;
     }
-    let est_ms = (est_ms.ceil() as i64).clamp(180, 35_000);
+    let est_ms = (est_ms.ceil() as i64).clamp(120, 35_000);
 
     let turn_ticks = ((dyaw.max(dpitch) / 36.0).ceil() as i64).max(1);
     let aim_wait = if dyaw > 4.0 || dpitch > 4.0 { (turn_ticks * 55).clamp(110, 360) } else { 50 };
@@ -6163,6 +6191,7 @@ fn start_break_task_ext(
         deadline_ms: start_at + est_ms + 3500,
         continuous_hold,
     });
+    true
 }
 
 fn face_normal(face: u8) -> (f64, f64, f64) {
@@ -6436,13 +6465,16 @@ fn has_solid_footprint(world: &WorldTracker, x: f64, y: f64, z: f64) -> bool {
 /// Hard lava-fall guard for Auto-Lava: returns true if moving the player's AABB to `(x, feet_y, z)`
 /// would touch lava at body/feet level OR step off an unsupported edge above lava!
 fn is_lava_drop_unsafe(world: &WorldTracker, x: f64, feet_y: f64, z: f64) -> bool {
-    let r = 0.32;
+    let r = 0.34;
     let fy = (feet_y + 0.05).floor() as i32;
     let corners = [(x - r, z - r), (x + r, z - r), (x - r, z + r), (x + r, z + r), (x, z)];
     for &(cx, cz) in &corners {
         let bx = cx.floor() as i32;
         let bz = cz.floor() as i32;
-        if world.is_lava_any(bx, fy, bz) || world.is_lava_any(bx, fy + 1, bz) {
+        if world.is_lava_any(bx, fy, bz)
+            || world.is_lava_any(bx, fy + 1, bz)
+            || world.is_lava_any(bx, fy - 1, bz)
+        {
             return true;
         }
     }

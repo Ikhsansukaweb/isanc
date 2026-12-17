@@ -288,6 +288,11 @@ impl AutoLavaEngine {
         if self.cycle_start_balance == 0 {
             self.cycle_start_balance = bal;
         }
+        if bal >= 15_000 && self.stats.balance < 15_000 {
+            // Balance recovered (e.g. after /sell) -> allow dirt/food restock again!
+            self.dirt_retry_after_ms = 0;
+            self.food_retry_after_ms = 0;
+        }
         self.stats.balance = bal;
     }
 
@@ -588,9 +593,10 @@ impl AutoLavaEngine {
         }
         self.last_action_ms = now_ms;
 
-        // If inventory full of lava buckets or no empty buckets + have lava -> sell ONCE cleanly!
-        if (self.inv.free_slots == 0 && self.inv.lava_buckets > 0)
-            || (self.inv.empty_buckets == 0 && self.inv.lava_buckets >= 6)
+        // Sell safely BEFORE risking death with large stacks of lava buckets in the Nether!
+        if (self.inv.free_slots <= 2 && self.inv.lava_buckets > 0)
+            || self.inv.lava_buckets >= 12
+            || (self.inv.empty_buckets == 0 && self.inv.lava_buckets >= 4)
         {
             if now_ms - self.last_sell_trigger_ms >= 3500 {
                 self.last_sell_trigger_ms = now_ms;
@@ -602,10 +608,21 @@ impl AutoLavaEngine {
             return AutoLavaStep::Idle;
         }
 
-        // 1) Auto-Buy Golden Carrot from /ah if food low and we have free space
+        // Never open /ah GUIs while standing right on a lava edge (prevents burning to death in GUI!),
+        // and don't spam /ah dirt/food when known balance is too low (< $4,000)!
+        let cur_bx = bot_x.floor() as i32;
+        let cur_by = (bot_y - 1.62 + 0.05).floor() as i32;
+        let cur_bz = bot_z.floor() as i32;
+        let near_lava_danger = world.is_lava_any(cur_bx, cur_by, cur_bz)
+            || crate::features::pathfinder::has_adjacent_lava(world, cur_bx, cur_by, cur_bz);
+        let can_afford_ah_supply = self.stats.balance == 0 || self.stats.balance >= 4_000;
+
+        // 1) Auto-Buy Golden Carrot from /ah if food low, safe spot, affordable balance, and free space
         if self.config.auto_buy_food
+            && !near_lava_danger
+            && can_afford_ah_supply
             && self.inv.food_count < self.config.min_food_count.max(1)
-            && self.inv.free_slots >= 1
+            && self.inv.free_slots >= 2
             && now_ms >= self.food_retry_after_ms
         {
             self.state = "buying_food".into();
@@ -613,11 +630,13 @@ impl AutoLavaEngine {
             return AutoLavaStep::BuyAhFood;
         }
 
-        // 2) Auto-Buy Dirt from /ah if auto-bridge enabled and dirt low
+        // 2) Auto-Buy Dirt from /ah if auto-bridge enabled, safe spot, affordable balance, and dirt low
         if self.config.auto_bridge
             && self.config.auto_buy_dirt
+            && !near_lava_danger
+            && can_afford_ah_supply
             && self.inv.bridge_blocks < self.config.min_bridge_blocks.max(1)
-            && self.inv.free_slots >= 1
+            && self.inv.free_slots >= 2
             && now_ms >= self.dirt_retry_after_ms
         {
             self.state = "buying_dirt".into();

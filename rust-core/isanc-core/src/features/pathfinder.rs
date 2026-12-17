@@ -44,9 +44,11 @@ pub fn is_passable(world: &WorldTracker, x: i32, y: i32, z: i32) -> bool {
 
 #[inline]
 pub fn has_adjacent_lava(world: &WorldTracker, x: i32, y: i32, z: i32) -> bool {
+    let under_sunk = matches!(world.get_block_name(x, y - 1, z), "soul_sand" | "mud");
     for &(dx, dz) in &[(1, 0), (-1, 0), (0, 1), (0, -1)] {
         if world.is_lava_any(x + dx, y, z + dz)
             || world.is_lava_any(x + dx, y + 1, z + dz)
+            || (under_sunk && world.is_lava_any(x + dx, y - 1, z + dz))
         {
             return true;
         }
