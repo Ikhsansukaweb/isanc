@@ -56,7 +56,7 @@ void BackendClient::trigger_refresh() {
 }
 
 void BackendClient::post_async(const std::string& path, const mini_json::Value& body,
-                               std::function<void(const HttpResponse&)> cb) {
+                               std::function<void(const CoreResponse&)> cb) {
     std::string payload = mini_json::dump(body);
     {
         std::lock_guard<std::mutex> lk(op_mtx_);
@@ -65,7 +65,7 @@ void BackendClient::post_async(const std::string& path, const mini_json::Value& 
     op_cv_.notify_one();
 }
 
-void BackendClient::del_async(const std::string& path, std::function<void(const HttpResponse&)> cb) {
+void BackendClient::del_async(const std::string& path, std::function<void(const CoreResponse&)> cb) {
     {
         std::lock_guard<std::mutex> lk(op_mtx_);
         op_queue_.push(QueuedOp{ "DELETE", path, "", std::move(cb) });
@@ -73,9 +73,9 @@ void BackendClient::del_async(const std::string& path, std::function<void(const 
     op_cv_.notify_one();
 }
 
-HttpResponse BackendClient::request_sync(const std::string& method, const std::string& path,
-                                         const std::string& body, int /*timeout_ms*/) {
-    HttpResponse res;
+CoreResponse BackendClient::request_sync(const std::string& method, const std::string& path,
+                                         const std::string& body) {
+    CoreResponse res;
     int32_t status = 0;
     char* raw = isanc_core_request(method.c_str(), path.c_str(), body.c_str(), &status);
     if (!raw) {
@@ -108,7 +108,7 @@ void BackendClient::op_loop() {
             op = std::move(op_queue_.front());
             op_queue_.pop();
         }
-        HttpResponse r = request_sync(op.method, op.path, op.body, 0);
+        CoreResponse r = request_sync(op.method, op.path, op.body);
         if (op.cb) op.cb(r);
         refresh_now_.store(true);
     }
@@ -118,7 +118,7 @@ void BackendClient::poll_loop() {
     int tick = 0;
     while (running_.load()) {
         BackendSnapshot next = snapshot();
-        HttpResponse bots_r = request_sync("GET", "/api/bots", "", 0);
+        CoreResponse bots_r = request_sync("GET", "/api/bots");
         if (bots_r.ok) {
             next.backendOnline = true;
             next.lastError.clear();
@@ -155,7 +155,7 @@ void BackendClient::poll_loop() {
             if (need_ws && !fbot.empty()) {
                 std::string url = "/api/bot/" + fbot + "/worldslice?halfSize=" + std::to_string(whs) + "&yOffset=" + std::to_string(yoff);
                 if (lock_y) url += "&fixedY=" + std::to_string(locked_y);
-                HttpResponse ws_r = request_sync("GET", url, "", 0);
+                CoreResponse ws_r = request_sync("GET", url);
                 if (ws_r.ok) parse_worldslice_json(ws_r.body, fbot, next.worldSlice);
             }
             if (need_w3d && !fbot.empty()) {
@@ -169,22 +169,22 @@ void BackendClient::poll_loop() {
             }
 
             if (tick % 4 == 0 || refresh_now_.exchange(false)) {
-                HttpResponse px_r = request_sync("GET", "/api/proxies", "", 0);
+                CoreResponse px_r = request_sync("GET", "/api/proxies");
                 if (px_r.ok) parse_proxies_json(px_r.body, next.proxies);
 
-                HttpResponse pr_r = request_sync("GET", "/api/profiles", "", 0);
+                CoreResponse pr_r = request_sync("GET", "/api/profiles");
                 if (pr_r.ok) parse_profiles_json(pr_r.body, next.profiles);
 
-                HttpResponse sc_r = request_sync("GET", "/api/scripts", "", 0);
+                CoreResponse sc_r = request_sync("GET", "/api/scripts");
                 if (sc_r.ok) parse_scripts_json(sc_r.body, next);
 
-                HttpResponse ec_r = request_sync("GET", "/api/economy?hours=24", "", 0);
+                CoreResponse ec_r = request_sync("GET", "/api/economy?hours=24");
                 if (ec_r.ok) parse_economy_json(ec_r.body, next.economy);
 
-                HttpResponse cfg_r = request_sync("GET", "/api/settings/app", "", 0);
+                CoreResponse cfg_r = request_sync("GET", "/api/settings/app");
                 if (cfg_r.ok) parse_app_config_json(cfg_r.body, next.appConfig);
 
-                HttpResponse sch_r = request_sync("GET", "/api/schematics", "", 0);
+                CoreResponse sch_r = request_sync("GET", "/api/schematics");
                 if (sch_r.ok) parse_schematics_json(sch_r.body, next.schematicFiles);
             }
         }

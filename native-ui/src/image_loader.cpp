@@ -90,7 +90,7 @@ void free_ui_texture(UiTexture& tex) {
     tex.height = 0;
 }
 
-void UiArtAssets::load(const std::string& asset_dir, const std::string& project_root) {
+void UiArtAssets::load(const std::string& asset_dir) {
     // Load from embedded Rust binary assets first (100% standalone, zero external assets folder needed!)
     if (!load_embedded_png_texture("isanc_logo.png", logo)) {
         load_png_texture(asset_dir + "/images/isanc_logo.png", logo);
@@ -101,11 +101,8 @@ void UiArtAssets::load(const std::string& asset_dir, const std::string& project_
 
     namespace fs = std::filesystem;
     std::error_code ec;
-    if (!project_root.empty() && fs::exists(project_root + "/public/assets/mc-items", ec)) {
-        items_dir = project_root + "/public/assets/mc-items";
-    } else if (!asset_dir.empty() && fs::exists(asset_dir + "/mc-items", ec)) {
-        items_dir = asset_dir + "/mc-items";
-    }
+    const auto icons = fs::path(asset_dir) / "mc-items";
+    items_dir = !asset_dir.empty() && fs::is_directory(icons, ec) ? icons.string() : "";
 }
 
 static std::string normalize_item_key(const std::string& raw) {

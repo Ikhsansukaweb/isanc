@@ -57,7 +57,7 @@ fn err_json(status: i32, msg: impl Into<String>) -> (i32, String) {
     (status, json!({ "ok": false, "error": msg.into() }).to_string())
 }
 
-/// Pure in-process RPC dispatcher replacing the old local HTTP server (`127.0.0.1:3003`).
+/// Dispatch commands from the native UI in the same process.
 pub fn dispatch(core: &IsancCore, method: &str, raw_path: &str, body_str: &str) -> (i32, String) {
     let (path, query) = parse_query(raw_path);
     let body: Value = if body_str.trim().is_empty() {

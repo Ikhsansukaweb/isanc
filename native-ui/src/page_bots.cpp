@@ -613,7 +613,7 @@ static void render_subtab_main(UiState& ui, const BotSnapshot& b, const BackendS
         if (!b.offline) {
             ImGui::Spacing();
             if (SubtleButton(FA_COPY "  Copy Account Token JSON", ImVec2(-1, 30))) {
-                HttpResponse r = g_backend.request_sync("GET", "/api/auth/export-token/" + b.username, "", 0);
+                CoreResponse r = g_backend.request_sync("GET", "/api/auth/export-token/" + b.username);
                 mini_json::Value j;
                 if (r.ok && mini_json::parse(r.body, j)) {
                     std::string tok = j.get("token").as_str();
@@ -3124,7 +3124,7 @@ static void render_subtab_profile(UiState& ui, const BotSnapshot& b, const Backe
                         break;
                     }
                 }
-                g_backend.post_async("/api/profiles", payload, [&ui](const HttpResponse& r) {
+                g_backend.post_async("/api/profiles", payload, [&ui](const CoreResponse& r) {
                     if (r.ok) {
                         ui.show_toast("Profile saved");
                     } else {
@@ -3143,7 +3143,7 @@ static void render_subtab_profile(UiState& ui, const BotSnapshot& b, const Backe
                         break;
                     }
                 }
-                g_backend.post_async("/api/profiles", payload, [&ui](const HttpResponse& r) {
+                g_backend.post_async("/api/profiles", payload, [&ui](const CoreResponse& r) {
                     if (!r.ok) {
                         ui.show_toast(r.error.empty() ? "Failed to save profile" : r.error.c_str());
                     }

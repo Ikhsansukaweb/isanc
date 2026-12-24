@@ -1,7 +1,7 @@
 use once_cell::sync::Lazy;
 use std::collections::{HashMap, HashSet};
 
-static PALETTE_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/palette_1_26_60.bin"));
+static PALETTE_BYTES: &[u8] = include_bytes!("../../assets/palette_1_26_60.bin");
 
 #[derive(Debug, Clone, Copy)]
 pub struct BlockStateInfo {
@@ -507,10 +507,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn palette_loads_non_empty() {
-        assert!(!PALETTE.names.is_empty());
-        assert!(!PALETTE.states.is_empty());
-        assert!(!PALETTE.hash_to_state.is_empty());
+    fn bedrock_1_26_60_palette_is_complete() {
+        assert_eq!(PALETTE.names.len(), 1_480);
+        assert_eq!(PALETTE.states.len(), 23_960);
+        assert_eq!(PALETTE.hash_to_state.len(), PALETTE.states.len());
+        assert!(PALETTE.get(PALETTE.find_first_state("stone").unwrap()).is_solid());
+        assert!(PALETTE.get(PALETTE.find_first_state("lava").unwrap()).is_lava_source());
         let air = PALETTE.get(PALETTE.air_runtime_id);
         assert!(air.is_air());
         assert!(!air.is_solid());

@@ -33,7 +33,7 @@ typedef struct IsancBuffer {
     size_t cap;
 } IsancBuffer;
 
-// Lifecycle (zero local TCP/UDP ports, zero Node.js)
+// Embedded core lifecycle
 int32_t isanc_core_init(const char* data_dir);
 void isanc_core_shutdown(void);
 
@@ -57,11 +57,11 @@ IsancBuffer isanc_decode_png_file(const char* path, int32_t* out_w, int32_t* out
 IsancBuffer isanc_get_embedded_asset(const char* name);
 IsancBuffer isanc_decode_embedded_png(const char* name, int32_t* out_w, int32_t* out_h);
 
-// Unified in-process RPC (direct memory call — replaces HTTP 127.0.0.1:3003!)
+// In-process RPC
 // method: "GET" | "POST" | "DELETE"
-// path:   same API routes ("/api/bots", "/api/bot/<id>/connect", "/api/friends", etc.)
+// path:   command paths ("/api/bots", "/api/bot/<id>/connect", "/api/friends", etc.)
 // body:   JSON string or empty
-// Returns heap-allocated JSON string (free with isanc_free_string), writes HTTP-like status to *out_status.
+// Returns heap-allocated JSON string (free with isanc_free_string), writes status code to *out_status.
 char* isanc_core_request(const char* method, const char* path, const char* body, int32_t* out_status);
 
 // Direct Zero-Copy-Style Binary Voxels & Skin RGBA Fetchers (no Base64 overhead!)

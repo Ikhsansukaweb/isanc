@@ -1,73 +1,53 @@
-# ISANC — Minecraft Bedrock AFK Client (Web)
+# ISANC — Minecraft Bedrock AFK Client
 
-Web app buat konek & kontrol bot Minecraft Bedrock (AFK client). Backend
-Express + `bedrock-protocol`, frontend 1 file HTML (Tailwind CDN). Tema
-merah-hitam ala Netflix, mobile-friendly.
+Aplikasi desktop untuk Linux dan Windows. UI C++17 (Dear ImGui, SDL2, OpenGL)
+memanggil core Rust melalui antarmuka C dalam satu proses. Aplikasi tidak
+membuka port untuk server kontrol lokal. Port di profil dipakai untuk
+koneksi ke server Bedrock atau proxy.
 
-## Instalasi
+## Build dan jalankan di Linux
+
+Siapkan Rust dan Cargo, compiler C++17, CMake 3.16+, serta header pengembangan
+SDL2 dan OpenGL. Jalankan dari direktori utama repo.
 
 ```bash
-npm install
-npm start
+cargo build --locked --release --workspace
+cmake -S native-ui -B native-ui/build -DCMAKE_BUILD_TYPE=Release
+cmake --build native-ui/build --parallel
+./native-ui/build/isanc-desktop --root "$PWD" --check
+./native-ui/build/isanc-desktop --root "$PWD"
 ```
 
-Buka `http://localhost:3000` (atau port lain lewat env `PORT`).
+Opsi `--check` memeriksa inisialisasi core tanpa membuka jendela.
+Dengan `--root "$PWD"`, aplikasi membaca ikon dari `native-ui/assets/mc-items/`
+dan menyimpan profil, cache login, schematic, serta skrip Rhai di `data/`.
+Jangan bagikan cache login atau konfigurasi pribadi.
 
-## Kenapa auth kadang "keliatan gagal" sebelumnya
+Jalankan tes Rust dengan `cargo test --locked --workspace`.
 
-`bedrock-protocol` punya ping tambahan buat auto-deteksi versi server
-sebelum connect beneran — ping ini **selalu** pakai backend `raknet-native`
-secara hardcoded di source-nya (`src/createClient.js`), terlepas dari
-`raknetBackend` yang kita pilih. Ping ini yang sempat bikin crash
-`cb is not a function` walau login Microsoft-nya sendiri sudah sukses.
-Fix-nya: `skipPing: true` di opsi connect (`lib/botManager.js`), jadi
-proses connect langsung pakai versi yang kamu isi di form (atau versi
-default library kalau field-nya dikosongin), tanpa lewat ping itu.
+## Rilis
 
-## Kenapa gerak/pukul/taruh block sebelumnya tidak ngaruh
+- `scripts/build_release_linux.sh` menaruh aplikasi di `dist/linux/` dan
+  alat lisensi di `dist/tools/`. Jika `~/.local/bin/` tersedia, skrip juga
+  memasang aplikasi dan GUI lisensi ke direktori tersebut.
+- `scripts/build_release_windows.sh` melakukan cross-compile untuk
+  `x86_64-pc-windows-gnullvm` dengan LLVM-MinGW dan SDL2 MinGW.
+  Hasilnya ada di `dist/windows/` dan `dist/tools/`.
 
-Semua versi Bedrock modern pakai **server-authoritative movement & block
-breaking** — artinya packet client->server seperti `move_player` dan
-`player_action` (start_break/stop_break) itu diabaikan server. Satu-satunya
-packet yang beneran didengarkan server buat input pemain (jalan, lompat,
-sneak, mecah block) adalah `player_auth_input`, dan itu **wajib dikirim
-tiap tick** (termasuk saat diam). Field-nya sudah disesuaikan persis
-dengan skema resmi di `lib/botManager.js` (ada link referensinya di
-komentar file itu), sumbernya:
-- https://github.com/PrismarineJS/minecraft-data/blob/master/data/bedrock/latest/proto.yml
-- https://github.com/PrismarineJS/minecraft-data/blob/master/data/bedrock/latest/types.yml
-- https://github.com/PrismarineJS/bedrock-protocol/discussions/566
+Sesuaikan lokasi toolchain di skrip rilis, `.cargo/config.toml`, dan
+`native-ui/cmake/` jika membangun di mesin lain.
 
-## Fitur
+## Palet blok Bedrock 1.26.60
 
-- Custom host & port, versi manual/auto, mode offline.
-- Login Microsoft kode 6 digit — modal muncul otomatis dari polling status.
-- Simpan/load server (JSON di `data/servers.json`).
-- Gerak (maju/mundur/kiri/kanan), sneak (hold), lompat, lihat arah.
-- Pukul: entity di jangkauan -> diserang langsung; kalau tidak ada -> mulai
-  mecah block di depan (nahan ± 1.5 detik tiap tekan, ulang tekan kalau
-  belum pecah).
-- Taruh block di depan.
-- Mode AFK (jitter nolah + lompat berkala anti-kick).
-- Chat in-game dua arah.
+Core menyertakan `rust-core/isanc-core/assets/palette_1_26_60.bin` saat
+kompilasi. Palet ini berisi 1.480 nama dan 23.960 state blok. Data diambil
+dari palet yang identik pada rilis native Linux dan Windows ISANC.
 
-## Struktur
+Untuk membuat ulang palet, gunakan `blockStates.json` Bedrock 1.26.60 dari
+PrismarineJS/minecraft-data. Langkah ini hanya diperlukan saat memperbarui data.
 
+```bash
+cargo run --locked -p isanc-core --example build_palette -- \
+  /path/to/blockStates.json rust-core/isanc-core/assets/palette_1_26_60.bin
+cargo test --locked -p isanc-core world::palette
 ```
-server.js          -> Express + REST API (polling based, tanpa WebSocket)
-lib/botManager.js   -> Bot & wrapper bedrock-protocol (auth, gerak, chat, dll)
-public/index.html   -> Frontend 1 file, polling GET /api/bot/:id tiap 1 detik
-data/servers.json   -> "Database" JSON server tersimpan
-data/auth/<username> -> Token cache Microsoft per username (auto-generate)
-```
-
-## Batasan yang perlu kamu tahu
-
-- Field packet pukul/taruh block (`inventory_transaction`) & gerak
-  (`player_auth_input`) mengikuti skema "latest" dari minecraft-data. Kalau
-  server tujuan versinya jauh lebih lama, kemungkinan ada field yang beda —
-  cek proto.yml/types.yml versi yang sesuai di link di atas.
-- `raknet-native` (dependency `bedrock-protocol`) perlu compile native
-  (C++) saat `npm install` — butuh `build-essential`/`python3` + akses
-  internet normal. Runtime kita sendiri default pakai `jsp-raknet` (pure
-  JS, di-set lewat `raknetBackend` opsional di `lib/botManager.js`).

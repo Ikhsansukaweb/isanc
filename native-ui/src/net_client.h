@@ -9,15 +9,14 @@
 #include <string>
 #include <thread>
 
-struct HttpResponse {
+struct CoreResponse {
     bool ok = false;
     int status = 0;
     std::string body;
     std::string error;
 };
 
-// ISANC v3.0: 100% Zero-Port In-Process Native Bridge (Direct C-FFI to Rust libisanc_core.a)
-// ZERO local TCP/UDP ports, ZERO HTTP, ZERO Node.js runtime!
+// Sends commands directly to the embedded Rust core through its C API.
 class BackendClient {
 public:
     BackendClient();
@@ -32,11 +31,11 @@ public:
     void trigger_refresh();
 
     void post_async(const std::string& path, const mini_json::Value& body = mini_json::Value::make_obj(),
-                    std::function<void(const HttpResponse&)> cb = nullptr);
-    void del_async(const std::string& path, std::function<void(const HttpResponse&)> cb = nullptr);
+                    std::function<void(const CoreResponse&)> cb = nullptr);
+    void del_async(const std::string& path, std::function<void(const CoreResponse&)> cb = nullptr);
 
-    HttpResponse request_sync(const std::string& method, const std::string& path,
-                              const std::string& body = "", int timeout_ms = 2500);
+    CoreResponse request_sync(const std::string& method, const std::string& path,
+                              const std::string& body = "");
 
 private:
     std::string data_dir_;
@@ -64,7 +63,7 @@ private:
         std::string method;
         std::string path;
         std::string body;
-        std::function<void(const HttpResponse&)> cb;
+        std::function<void(const CoreResponse&)> cb;
     };
     std::mutex op_mtx_;
     std::condition_variable op_cv_;

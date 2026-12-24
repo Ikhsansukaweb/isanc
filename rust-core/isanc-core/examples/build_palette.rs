@@ -3,7 +3,6 @@ use std::collections::HashMap;
 use std::env;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
-use std::path::PathBuf;
 
 #[derive(Deserialize)]
 struct BlockStateEntry {
@@ -806,13 +805,14 @@ fn compute_block_state_hash(clean_name: &str, states: &HashMap<String, serde_jso
 }
 
 fn main() {
-    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
-    let repo_root = manifest_dir.parent().unwrap().parent().unwrap();
-    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
-
-    let bs_path = repo_root
-        .join("node_modules/minecraft-data/minecraft-data/data/bedrock/1.26.60/blockStates.json");
-    println!("cargo:rerun-if-changed={}", bs_path.display());
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    let [input, output] = args.as_slice() else {
+        panic!("Usage: build_palette <blockStates.json> <palette.bin>");
+    };
+    let raw = fs::read_to_string(input).expect("read blockStates.json");
+    let entries: Vec<BlockStateEntry> =
+        serde_json::from_str(&raw).expect("parse blockStates.json");
+    assert_eq!(entries.len(), 23_960, "expected Bedrock 1.26.60 block states");
 
     // Compact binary format (v3 with 64 mats + non_occluding + low_collision flags):
     // u32 name_count
@@ -820,116 +820,103 @@ fn main() {
     // u32 state_count
     // [u16 name_idx, u8 mat_id, u8 flags, u32 fnv1a_hash] * state_count
     //   flags: bit0=is_air, bit1=is_solid, bit2=is_lava_source, bit3=is_water,
-    //          bit4=is_lava, bit5=is_non_occluding, bit6=is_low_collision
-    let out_path = out_dir.join("palette_1_26_60.bin");
-    let mut w = BufWriter::new(File::create(&out_path).expect("create palette bin"));
+    //          bit4=is_lava, bit5=is_non_occluding, bit6=is_low_collision, bit7=is_unclimbable
+    let mut name_to_idx: HashMap<String, u16> = HashMap::new();
+    let mut names: Vec<String> = Vec::new();
+    let mut packed_states: Vec<(u16, u8, u8, u32)> = Vec::with_capacity(entries.len());
 
-    if let Ok(raw) = fs::read_to_string(&bs_path) {
-        let entries: Vec<BlockStateEntry> =
-            serde_json::from_str(&raw).expect("parse blockStates.json");
-        let mut name_to_idx: HashMap<String, u16> = HashMap::new();
-        let mut names: Vec<String> = Vec::new();
-        let mut packed_states: Vec<(u16, u8, u8, u32)> = Vec::with_capacity(entries.len());
+    for e in entries {
+        let clean = e
+            .name
+            .strip_prefix("minecraft:")
+            .unwrap_or(&e.name)
+            .to_ascii_lowercase();
+        let name_idx = if let Some(&idx) = name_to_idx.get(&clean) {
+            idx
+        } else {
+            let idx = names.len() as u16;
+            name_to_idx.insert(clean.clone(), idx);
+            names.push(clean.clone());
+            idx
+        };
+        let mat_id = classify_mat_3d(&clean);
+        let is_air = matches!(
+            clean.as_str(),
+            "air" | "cave_air" | "void_air" | "structure_void"
+        );
+        let open_bit = e
+            .states
+            .get("open_bit")
+            .and_then(|v| v.get("value").and_then(|x| x.as_i64()).or_else(|| v.as_i64()))
+            .unwrap_or(0);
+        let is_open_passage = open_bit != 0
+            && (clean.contains("fence_gate")
+                || clean.ends_with("_door")
+                || clean == "wooden_door"
+                || clean == "iron_door");
+        let snow_h = e
+            .states
+            .get("height")
+            .and_then(|v| v.get("value").and_then(|x| x.as_i64()).or_else(|| v.as_i64()))
+            .unwrap_or(0);
+        let is_thin_snow = clean == "snow_layer" && snow_h <= 1;
+        let is_solid = !is_air && !is_open_passage && !is_thin_snow && !is_non_solid_name(&clean);
+        let is_water = clean.contains("water");
+        let is_lava = clean == "lava" || clean == "flowing_lava";
+        let liquid_depth = e
+            .states
+            .get("liquid_depth")
+            .and_then(|v| v.get("value").and_then(|x| x.as_i64()).or_else(|| v.as_i64()))
+            .unwrap_or(0);
+        let is_lava_source = clean == "lava" && liquid_depth == 0;
+        let is_non_occluding = is_air || is_non_occluding_name(&clean);
+        let is_low_collision = (clean == "snow_layer" && snow_h >= 2 && snow_h <= 3)
+            || (clean != "snow_layer" && is_low_collision_name(&clean));
+        let is_unclimbable = is_solid && is_unclimbable_name(&clean);
+        let state_hash = compute_block_state_hash(&clean, &e.states);
 
-        for e in entries {
-            let clean = e
-                .name
-                .strip_prefix("minecraft:")
-                .unwrap_or(&e.name)
-                .to_ascii_lowercase();
-            let name_idx = if let Some(&idx) = name_to_idx.get(&clean) {
-                idx
-            } else {
-                let idx = names.len() as u16;
-                name_to_idx.insert(clean.clone(), idx);
-                names.push(clean.clone());
-                idx
-            };
-            let mat_id = classify_mat_3d(&clean);
-            let is_air = matches!(
-                clean.as_str(),
-                "air" | "cave_air" | "void_air" | "structure_void"
-            );
-            let open_bit = e
-                .states
-                .get("open_bit")
-                .and_then(|v| v.get("value").and_then(|x| x.as_i64()).or_else(|| v.as_i64()))
-                .unwrap_or(0);
-            let is_open_passage = open_bit != 0
-                && (clean.contains("fence_gate")
-                    || clean.ends_with("_door")
-                    || clean == "wooden_door"
-                    || clean == "iron_door");
-            let snow_h = e
-                .states
-                .get("height")
-                .and_then(|v| v.get("value").and_then(|x| x.as_i64()).or_else(|| v.as_i64()))
-                .unwrap_or(0);
-            let is_thin_snow = clean == "snow_layer" && snow_h <= 1;
-            let is_solid = !is_air && !is_open_passage && !is_thin_snow && !is_non_solid_name(&clean);
-            let is_water = clean.contains("water");
-            let is_lava = clean == "lava" || clean == "flowing_lava";
-            let liquid_depth = e
-                .states
-                .get("liquid_depth")
-                .and_then(|v| v.get("value").and_then(|x| x.as_i64()).or_else(|| v.as_i64()))
-                .unwrap_or(0);
-            let is_lava_source = clean == "lava" && liquid_depth == 0;
-            let is_non_occluding = is_air || is_non_occluding_name(&clean);
-            let is_low_collision = (clean == "snow_layer" && snow_h >= 2 && snow_h <= 3)
-                || (clean != "snow_layer" && is_low_collision_name(&clean));
-            let is_unclimbable = is_solid && is_unclimbable_name(&clean);
-            let state_hash = compute_block_state_hash(&clean, &e.states);
-
-            let mut flags: u8 = 0;
-            if is_air {
-                flags |= 1 << 0;
-            }
-            if is_solid {
-                flags |= 1 << 1;
-            }
-            if is_lava_source {
-                flags |= 1 << 2;
-            }
-            if is_water {
-                flags |= 1 << 3;
-            }
-            if is_lava {
-                flags |= 1 << 4;
-            }
-            if is_non_occluding {
-                flags |= 1 << 5;
-            }
-            if is_low_collision {
-                flags |= 1 << 6;
-            }
-            if is_unclimbable {
-                flags |= 1 << 7;
-            }
-            packed_states.push((name_idx, mat_id, flags, state_hash));
+        let mut flags: u8 = 0;
+        if is_air {
+            flags |= 1 << 0;
         }
+        if is_solid {
+            flags |= 1 << 1;
+        }
+        if is_lava_source {
+            flags |= 1 << 2;
+        }
+        if is_water {
+            flags |= 1 << 3;
+        }
+        if is_lava {
+            flags |= 1 << 4;
+        }
+        if is_non_occluding {
+            flags |= 1 << 5;
+        }
+        if is_low_collision {
+            flags |= 1 << 6;
+        }
+        if is_unclimbable {
+            flags |= 1 << 7;
+        }
+        packed_states.push((name_idx, mat_id, flags, state_hash));
+    }
 
-        w.write_all(&(names.len() as u32).to_le_bytes()).unwrap();
-        for nm in &names {
-            let b = nm.as_bytes();
-            w.write_all(&(b.len() as u16).to_le_bytes()).unwrap();
-            w.write_all(b).unwrap();
-        }
-        w.write_all(&(packed_states.len() as u32).to_le_bytes())
-            .unwrap();
-        for (nidx, mat, fl, shash) in packed_states {
-            w.write_all(&nidx.to_le_bytes()).unwrap();
-            w.write_all(&[mat, fl]).unwrap();
-            w.write_all(&shash.to_le_bytes()).unwrap();
-        }
-    } else {
-        w.write_all(&1u32.to_le_bytes()).unwrap();
-        w.write_all(&3u16.to_le_bytes()).unwrap();
-        w.write_all(b"air").unwrap();
-        w.write_all(&1u32.to_le_bytes()).unwrap();
-        w.write_all(&0u16.to_le_bytes()).unwrap();
-        w.write_all(&[0u8, (1u8 << 0) | (1u8 << 5)]).unwrap();
-        w.write_all(&0u32.to_le_bytes()).unwrap();
+    assert_eq!(names.len(), 1_480, "expected Bedrock 1.26.60 block names");
+    let mut w = BufWriter::new(File::create(output).expect("create palette bin"));
+    w.write_all(&(names.len() as u32).to_le_bytes()).unwrap();
+    for nm in &names {
+        let b = nm.as_bytes();
+        w.write_all(&(b.len() as u16).to_le_bytes()).unwrap();
+        w.write_all(b).unwrap();
+    }
+    w.write_all(&(packed_states.len() as u32).to_le_bytes())
+        .unwrap();
+    for (nidx, mat, fl, shash) in packed_states {
+        w.write_all(&nidx.to_le_bytes()).unwrap();
+        w.write_all(&[mat, fl]).unwrap();
+        w.write_all(&shash.to_le_bytes()).unwrap();
     }
     w.flush().unwrap();
 }

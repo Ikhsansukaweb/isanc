@@ -15,7 +15,7 @@ struct UiArtAssets {
     std::string items_dir;
     std::unordered_map<std::string, UiTexture> item_cache;
 
-    void load(const std::string& asset_dir, const std::string& project_root = "");
+    void load(const std::string& asset_dir);
     const UiTexture* get_item_icon(const std::string& item_name);
     void shutdown();
 };

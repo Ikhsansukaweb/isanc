@@ -1,5 +1,5 @@
 // ISANC v3.0 — 100% Standalone Native Desktop App (Linux ELF + Windows PE32+ .exe)
-// Zero local IP/port, Zero Node.js runtime — Powered by embedded Rust Bedrock 1.26.60 Core
+// Embedded Rust Bedrock 1.26.60 core
 // + Offline 30-Day Ed25519 HWID Licenser + Procedural SDL2 SFX + Smooth Animations
 
 #include "app_state.h"
@@ -1110,7 +1110,7 @@ int main(int argc, char** argv) {
             isanc_guard::tick(20.0);
             IsancLicenseInfo info{};
             isanc_license_check(&info);
-            std::cout << "ISANC v3.0 Standalone Native Core OK (zero-port, zero-node)\n"
+            std::cout << "ISANC v3.0 Standalone Native Core OK\n"
                       << "  data_dir : " << data_dir << "\n"
                       << "  hwid     : " << info.hwid << "\n"
                       << "  licensed : " << (info.valid ? "YES" : "NO")
@@ -1200,7 +1200,7 @@ int main(int argc, char** argv) {
     ImGui_ImplSDL2_InitForOpenGL(window, gl_ctx);
     isanc_clip::install_native_clipboard_handlers(window);
     ImGui_ImplOpenGL3_Init(glsl_version);
-    ui.art.load(ui.asset_dir, ui.project_root);
+    ui.art.load(ui.asset_dir);
 
     AppAnimState anim;
     bool running = true;

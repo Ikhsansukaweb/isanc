@@ -601,7 +601,7 @@ where
         }
     }
 
-    // Build client identity chain link JWT (matching bedrock-protocol/src/handshake/login.js)
+    // Build the client identity chain link JWT.
     let hdr = serde_json::json!({ "alg": "ES384", "x5u": pub_b64 });
     let link_pay = serde_json::json!({
         "identityPublicKey": mojang_root_pubkey(),

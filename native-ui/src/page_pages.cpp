@@ -146,7 +146,7 @@ void render_add_bot_modal(UiState& ui, const BackendSnapshot& snap) {
                             if (ui.add_proxy_combo > 0 && ui.add_proxy_combo <= static_cast<int>(snap.proxies.size())) {
                                 p.obj["proxyId"] = mini_json::Value::make_str(snap.proxies[ui.add_proxy_combo - 1].id);
                             }
-                            g_backend.post_async("/api/bot/connect", p, [&ui](const HttpResponse& r) {
+                            g_backend.post_async("/api/bot/connect", p, [&ui](const CoreResponse& r) {
                                 if (!r.ok) {
                                     ui.show_toast(r.error.empty() ? "Failed to add bot" : r.error.c_str());
                                 }
@@ -1266,7 +1266,7 @@ void render_page_settings(UiState& ui, const BackendSnapshot& snap) {
                     push_app_config_save(ui);
                     auto p = mini_json::Value::make_obj();
                     p.obj["discordWebhookUrl"] = mini_json::Value::make_str(ui.discord_url_buf);
-                    g_backend.post_async("/api/settings/discord/test", p, [&ui](const HttpResponse& r) {
+                    g_backend.post_async("/api/settings/discord/test", p, [&ui](const CoreResponse& r) {
                         if (r.ok) {
                             ui.show_toast("Test webhook sent");
                         } else {
